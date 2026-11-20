@@ -1,0 +1,5 @@
+# Non-MIT permissive notices allowed by tools/license_gate.sh --allow (plan P1c 2.2).
+# path  sha256-of-first-comment-block  id  reason
+# The notice must travel with binaries: data/licenses/radeon_dcn/THIRD-PARTY-NOTICES.
+upstream/linux/include/drm/display/drm_dp.h 4e5360f713fa53fb74ba3d534c51fd8ecc803952558023d87c6373a002e5971d HPND-sell-variant Keith-Packard-2008-DPCD-constants
+upstream/linux/include/drm/display/drm_dp_helper.h 4e5360f713fa53fb74ba3d534c51fd8ecc803952558023d87c6373a002e5971d HPND-sell-variant Keith-Packard-2008-aux-structs

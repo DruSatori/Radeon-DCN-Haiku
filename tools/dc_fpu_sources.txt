@@ -1,0 +1,13 @@
+drivers/gpu/drm/amd/display/dc/dml/display_mode_lib.c
+drivers/gpu/drm/amd/display/dc/dml/display_mode_vba.c
+drivers/gpu/drm/amd/display/dc/dml/dml1_frl_cap_chk.c
+drivers/gpu/drm/amd/display/dc/dml/calcs/dcn_calcs.c
+drivers/gpu/drm/amd/display/dc/dml/calcs/dcn_calc_math.c
+drivers/gpu/drm/amd/display/dc/dml/dcn20/dcn20_fpu.c
+drivers/gpu/drm/amd/display/dc/dml/dcn30/dcn30_fpu.c
+drivers/gpu/drm/amd/display/dc/dml/dcn30/display_mode_vba_30.c
+drivers/gpu/drm/amd/display/dc/dml/dcn31/dcn31_fpu.c
+drivers/gpu/drm/amd/display/dc/dml/dcn314/dcn314_fpu.c
+drivers/gpu/drm/amd/display/dc/dml/dcn314/display_mode_vba_314.c
+drivers/gpu/drm/amd/display/dc/dml/dcn314/display_rq_dlg_calc_314.c
+drivers/gpu/drm/amd/display/dc/dml/dsc/rc_calc_fpu.c

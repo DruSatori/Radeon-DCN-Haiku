@@ -1,0 +1,1098 @@
+--- a/drivers/gpu/drm/amd/display/dc/core/dc_resource.c
++++ b/drivers/gpu/drm/amd/display/dc/core/dc_resource.c
+@@ -280,124 +280,8 @@
+ {
+ 	struct resource_pool *res_pool = NULL;
+ 
+-	switch (dc_version) {
+-#if defined(CONFIG_DRM_AMD_DC_SI)
+-	case DCE_VERSION_6_0:
+-		res_pool = dce60_create_resource_pool(
+-			init_data->num_virtual_links, dc);
+-		break;
+-	case DCE_VERSION_6_1:
+-		res_pool = dce61_create_resource_pool(
+-			init_data->num_virtual_links, dc);
+-		break;
+-	case DCE_VERSION_6_4:
+-		res_pool = dce64_create_resource_pool(
+-			init_data->num_virtual_links, dc);
+-		break;
+-#endif
+-#if defined(CONFIG_DRM_AMD_DC_DCE)
+-	case DCE_VERSION_8_0:
+-		res_pool = dce80_create_resource_pool(
+-				(uint8_t)init_data->num_virtual_links, dc);
+-		break;
+-	case DCE_VERSION_8_1:
+-		res_pool = dce81_create_resource_pool(
+-				(uint8_t)init_data->num_virtual_links, dc);
+-		break;
+-	case DCE_VERSION_8_3:
+-		res_pool = dce83_create_resource_pool(
+-				(uint8_t)init_data->num_virtual_links, dc);
+-		break;
+-	case DCE_VERSION_10_0:
+-		res_pool = dce100_create_resource_pool(
+-				(uint8_t)init_data->num_virtual_links, dc);
+-		break;
+-	case DCE_VERSION_11_0:
+-		res_pool = dce110_create_resource_pool(
+-				(uint8_t)init_data->num_virtual_links, dc,
+-				init_data->asic_id);
+-		break;
+-	case DCE_VERSION_11_2:
+-	case DCE_VERSION_11_22:
+-		res_pool = dce112_create_resource_pool(
+-				(uint8_t)init_data->num_virtual_links, dc);
+-		break;
+-	case DCE_VERSION_12_0:
+-	case DCE_VERSION_12_1:
+-		res_pool = dce120_create_resource_pool(
+-				(uint8_t)init_data->num_virtual_links, dc);
+-		break;
+-#endif
+-
+-#if defined(CONFIG_DRM_AMD_DC_FP)
+-	case DCN_VERSION_1_0:
+-	case DCN_VERSION_1_01:
+-		res_pool = dcn10_create_resource_pool(init_data, dc);
+-		break;
+-	case DCN_VERSION_2_0:
+-		res_pool = dcn20_create_resource_pool(init_data, dc);
+-		break;
+-	case DCN_VERSION_2_1:
+-		res_pool = dcn21_create_resource_pool(init_data, dc);
+-		break;
+-	case DCN_VERSION_2_01:
+-		res_pool = dcn201_create_resource_pool(init_data, dc);
+-		break;
+-	case DCN_VERSION_3_0:
+-		res_pool = dcn30_create_resource_pool(init_data, dc);
+-		break;
+-	case DCN_VERSION_3_01:
+-		res_pool = dcn301_create_resource_pool(init_data, dc);
+-		break;
+-	case DCN_VERSION_3_02:
+-		res_pool = dcn302_create_resource_pool(init_data, dc);
+-		break;
+-	case DCN_VERSION_3_03:
+-		res_pool = dcn303_create_resource_pool(init_data, dc);
+-		break;
+-	case DCN_VERSION_3_1:
+-		res_pool = dcn31_create_resource_pool(init_data, dc);
+-		break;
+-	case DCN_VERSION_3_14:
++	if (dc_version == DCN_VERSION_3_14)
+ 		res_pool = dcn314_create_resource_pool(init_data, dc);
+-		break;
+-	case DCN_VERSION_3_15:
+-		res_pool = dcn315_create_resource_pool(init_data, dc);
+-		break;
+-	case DCN_VERSION_3_16:
+-		res_pool = dcn316_create_resource_pool(init_data, dc);
+-		break;
+-	case DCN_VERSION_3_2:
+-		res_pool = dcn32_create_resource_pool(init_data, dc);
+-		break;
+-	case DCN_VERSION_3_21:
+-		res_pool = dcn321_create_resource_pool(init_data, dc);
+-		break;
+-	case DCN_VERSION_3_5:
+-		res_pool = dcn35_create_resource_pool(init_data, dc);
+-		break;
+-	case DCN_VERSION_3_51:
+-		res_pool = dcn351_create_resource_pool(init_data, dc);
+-		break;
+-	case DCN_VERSION_3_6:
+-		res_pool = dcn36_create_resource_pool(init_data, dc);
+-		break;
+-	case DCN_VERSION_4_01:
+-		res_pool = dcn401_create_resource_pool(init_data, dc);
+-		break;
+-	case DCN_VERSION_4_2:
+-		res_pool = dcn42_create_resource_pool(init_data, dc);
+-		break;
+-	case DCN_VERSION_4_2B:
+-		res_pool = dcn42b_create_resource_pool(init_data, dc);
+-		break;
+-	case DCN_VERSION_6_0:
+-		res_pool = dcn60_create_resource_pool(init_data, dc);
+-		break;
+-#endif /* CONFIG_DRM_AMD_DC_FP */
+-	default:
+-		break;
+-	}
+ 
+ 	if (res_pool != NULL) {
+ 		if (dc->ctx->dc_bios->fw_info_valid) {
+--- a/drivers/gpu/drm/amd/display/dc/clk_mgr/clk_mgr.c
++++ b/drivers/gpu/drm/amd/display/dc/clk_mgr/clk_mgr.c
+@@ -153,260 +153,13 @@
+ {
+ 	struct hw_asic_id asic_id = ctx->asic_id;
+ 
+-	switch (asic_id.chip_family) {
+-#if defined(CONFIG_DRM_AMD_DC_DCE)
+-	case FAMILY_SI:
+-	case FAMILY_CI:
+-	case FAMILY_KV: {
+-		struct clk_mgr_internal *clk_mgr = kzalloc_obj(*clk_mgr);
++	{
++	struct clk_mgr_dcn314 *clk_mgr = kzalloc_obj(*clk_mgr);
+ 
+-		if (clk_mgr == NULL) {
+-			BREAK_TO_DEBUGGER();
+-			return NULL;
+-		}
+-		dce_clk_mgr_construct(ctx, clk_mgr);
+-		return &clk_mgr->base;
+-	}
+-	case FAMILY_CZ: {
+-		struct clk_mgr_internal *clk_mgr = kzalloc_obj(*clk_mgr);
+-
+-		if (clk_mgr == NULL) {
+-			BREAK_TO_DEBUGGER();
+-			return NULL;
+-		}
+-		dce110_clk_mgr_construct(ctx, clk_mgr);
+-		return &clk_mgr->base;
+-	}
+-	case FAMILY_VI: {
+-		struct clk_mgr_internal *clk_mgr = kzalloc_obj(*clk_mgr);
+-
+-		if (clk_mgr == NULL) {
+-			BREAK_TO_DEBUGGER();
+-			return NULL;
+-		}
+-		if (ASIC_REV_IS_TONGA_P(asic_id.hw_internal_rev) ||
+-				ASIC_REV_IS_FIJI_P(asic_id.hw_internal_rev)) {
+-			dce_clk_mgr_construct(ctx, clk_mgr);
+-			return &clk_mgr->base;
+-		}
+-		if (ASIC_REV_IS_POLARIS10_P(asic_id.hw_internal_rev) ||
+-				ASIC_REV_IS_POLARIS11_M(asic_id.hw_internal_rev) ||
+-				ASIC_REV_IS_POLARIS12_V(asic_id.hw_internal_rev)) {
+-			dce112_clk_mgr_construct(ctx, clk_mgr);
+-			return &clk_mgr->base;
+-		}
+-		if (ASIC_REV_IS_VEGAM(asic_id.hw_internal_rev)) {
+-			dce112_clk_mgr_construct(ctx, clk_mgr);
+-			return &clk_mgr->base;
+-		}
+-		return &clk_mgr->base;
+-	}
+-	case FAMILY_AI: {
+-		struct clk_mgr_internal *clk_mgr = kzalloc_obj(*clk_mgr);
+-
+-		if (clk_mgr == NULL) {
+-			BREAK_TO_DEBUGGER();
+-			return NULL;
+-		}
+-		if (ASICREV_IS_VEGA20_P(asic_id.hw_internal_rev))
+-			dce121_clk_mgr_construct(ctx, clk_mgr);
+-		else
+-			dce120_clk_mgr_construct(ctx, clk_mgr);
+-		return &clk_mgr->base;
+-	}
+-#endif
+-#if defined(CONFIG_DRM_AMD_DC_FP)
+-	case FAMILY_RV: {
+-		struct clk_mgr_internal *clk_mgr = kzalloc_obj(*clk_mgr);
+-
+-		if (clk_mgr == NULL) {
+-			BREAK_TO_DEBUGGER();
+-			return NULL;
+-		}
+-
+-		if (ASICREV_IS_RENOIR(asic_id.hw_internal_rev)) {
+-			rn_clk_mgr_construct(ctx, clk_mgr, pp_smu, dccg);
+-			return &clk_mgr->base;
+-		}
+-
+-		if (ASICREV_IS_GREEN_SARDINE(asic_id.hw_internal_rev)) {
+-			rn_clk_mgr_construct(ctx, clk_mgr, pp_smu, dccg);
+-			return &clk_mgr->base;
+-		}
+-		if (ASICREV_IS_RAVEN2(asic_id.hw_internal_rev)) {
+-			rv2_clk_mgr_construct(ctx, clk_mgr, pp_smu);
+-			return &clk_mgr->base;
+-		}
+-		if (ASICREV_IS_RAVEN(asic_id.hw_internal_rev) ||
+-				ASICREV_IS_PICASSO(asic_id.hw_internal_rev)) {
+-			rv1_clk_mgr_construct(ctx, clk_mgr, pp_smu);
+-			return &clk_mgr->base;
+-		}
+-		return &clk_mgr->base;
+-	}
+-	case FAMILY_NV: {
+-		struct clk_mgr_internal *clk_mgr = kzalloc_obj(*clk_mgr);
+-
+-		if (clk_mgr == NULL) {
+-			BREAK_TO_DEBUGGER();
+-			return NULL;
+-		}
+-		if (ctx->dce_version == DCN_VERSION_2_01) {
+-			dcn201_clk_mgr_construct(ctx, clk_mgr, pp_smu, dccg);
+-			return &clk_mgr->base;
+-		}
+-		if (ASICREV_IS_SIENNA_CICHLID_P(asic_id.hw_internal_rev)) {
+-			dcn3_clk_mgr_construct(ctx, clk_mgr, pp_smu, dccg);
+-			return &clk_mgr->base;
+-		}
+-		if (ASICREV_IS_DIMGREY_CAVEFISH_P(asic_id.hw_internal_rev)) {
+-			dcn3_clk_mgr_construct(ctx, clk_mgr, pp_smu, dccg);
+-			return &clk_mgr->base;
+-		}
+-		if (ASICREV_IS_BEIGE_GOBY_P(asic_id.hw_internal_rev)) {
+-			dcn3_clk_mgr_construct(ctx, clk_mgr, pp_smu, dccg);
+-			return &clk_mgr->base;
+-		}
+-		dcn20_clk_mgr_construct(ctx, clk_mgr, pp_smu, dccg);
+-		return &clk_mgr->base;
+-	}
+-	case FAMILY_VGH:
+-		if (ASICREV_IS_VANGOGH(asic_id.hw_internal_rev)) {
+-			struct clk_mgr_vgh *clk_mgr = kzalloc_obj(*clk_mgr);
+-
+-			if (clk_mgr == NULL) {
+-				BREAK_TO_DEBUGGER();
+-				return NULL;
+-			}
+-			vg_clk_mgr_construct(ctx, clk_mgr, pp_smu, dccg);
+-			return &clk_mgr->base.base;
+-		}
+-		break;
+-
+-	case FAMILY_YELLOW_CARP: {
+-		struct clk_mgr_dcn31 *clk_mgr = kzalloc_obj(*clk_mgr);
+-
+-		if (clk_mgr == NULL) {
+-			BREAK_TO_DEBUGGER();
+-			return NULL;
+-		}
+-
+-		dcn31_clk_mgr_construct(ctx, clk_mgr, pp_smu, dccg);
+-		return &clk_mgr->base.base;
+-	}
+-		break;
+-	case AMDGPU_FAMILY_GC_10_3_6: {
+-		struct clk_mgr_dcn315 *clk_mgr = kzalloc_obj(*clk_mgr);
+-
+-		if (clk_mgr == NULL) {
+-			BREAK_TO_DEBUGGER();
+-			return NULL;
+-		}
+-
+-		dcn315_clk_mgr_construct(ctx, clk_mgr, pp_smu, dccg);
+-		return &clk_mgr->base.base;
+-	}
+-		break;
+-	case AMDGPU_FAMILY_GC_10_3_7: {
+-		struct clk_mgr_dcn316 *clk_mgr = kzalloc_obj(*clk_mgr);
+-
+-		if (clk_mgr == NULL) {
+-			BREAK_TO_DEBUGGER();
+-			return NULL;
+-		}
+-
+-		dcn316_clk_mgr_construct(ctx, clk_mgr, pp_smu, dccg);
+-		return &clk_mgr->base.base;
+-	}
+-		break;
+-	case AMDGPU_FAMILY_GC_11_0_0: {
+-		struct clk_mgr_internal *clk_mgr = kzalloc_obj(*clk_mgr);
+-
+-		if (clk_mgr == NULL) {
+-			BREAK_TO_DEBUGGER();
+-			return NULL;
+-		}
+-		dcn32_clk_mgr_construct(ctx, clk_mgr, pp_smu, dccg);
+-		return &clk_mgr->base;
+-	}
+-
+-	case AMDGPU_FAMILY_GC_11_0_1: {
+-		struct clk_mgr_dcn314 *clk_mgr = kzalloc_obj(*clk_mgr);
+-
+-		if (clk_mgr == NULL) {
+-			BREAK_TO_DEBUGGER();
+-			return NULL;
+-		}
+-
+-		dcn314_clk_mgr_construct(ctx, clk_mgr, pp_smu, dccg);
+-		return &clk_mgr->base.base;
+-	}
+-	break;
+-
+-	case AMDGPU_FAMILY_GC_11_5_0: {
+-		if (ctx->dce_version == DCN_VERSION_4_2B) {
+-			struct clk_mgr_dcn42 *clk_mgr = kzalloc_obj(*clk_mgr);
+-
+-			if (clk_mgr == NULL) {
+-				BREAK_TO_DEBUGGER();
+-				return NULL;
+-			}
+-			dcn42b_clk_mgr_construct(ctx, clk_mgr, pp_smu, dccg);
+-			return &clk_mgr->base.base;
+-		}
+-		struct clk_mgr_dcn35 *clk_mgr = kzalloc_obj(*clk_mgr);
+-
+-		if (clk_mgr == NULL) {
+-			BREAK_TO_DEBUGGER();
+-			return NULL;
+-		}
+-		if (ctx->dce_version == DCN_VERSION_3_51)
+-			dcn351_clk_mgr_construct(ctx, clk_mgr, pp_smu, dccg);
+-		else
+-			dcn35_clk_mgr_construct(ctx, clk_mgr, pp_smu, dccg);
+-
+-		return &clk_mgr->base.base;
+-	}
+-	break;
+-
+-	case AMDGPU_FAMILY_GC_12_0_0: {
+-		struct clk_mgr_internal *clk_mgr = dcn401_clk_mgr_construct(ctx, dccg);
+-
+-		if (clk_mgr == NULL) {
+-			BREAK_TO_DEBUGGER();
+-			return NULL;
+-		}
+-
+-		return &clk_mgr->base;
+-	}
+-	break;
+-	case AMDGPU_FAMILY_GC_11_5_4: {
+-		struct clk_mgr_dcn42 *clk_mgr = kzalloc_obj(*clk_mgr);
+-
+-		if (clk_mgr == NULL) {
+-			BREAK_TO_DEBUGGER();
+-			return NULL;
+-		}
+-
+-		dcn42_clk_mgr_construct(ctx, clk_mgr, pp_smu, dccg);
+-		return &clk_mgr->base.base;
+-	}
+-	break;
+-	case AMDGPU_FAMILY_GC_13_0_1: {
+-		struct clk_mgr_internal *clk_mgr = dcn60_clk_mgr_construct(ctx, dccg);
+-
+-		if (clk_mgr == NULL) {
+-			BREAK_TO_DEBUGGER();
+-			return NULL;
+-		}
+-
+-		return &clk_mgr->base;
+-	}
+-
+-#endif	/* CONFIG_DRM_AMD_DC_FP */
+-	default:
+-		ASSERT(0); /* Unknown Asic */
+-		break;
++	if (clk_mgr == NULL)
++		return NULL;
++	dcn314_clk_mgr_construct(ctx, clk_mgr, pp_smu, dccg);
++	return &clk_mgr->base.base;
+ 	}
+ 
+ 	return NULL;
+@@ -417,63 +170,7 @@
+ 	struct clk_mgr_internal *clk_mgr = TO_CLK_MGR_INTERNAL(clk_mgr_base);
+ 
+ #ifdef CONFIG_DRM_AMD_DC_FP
+-	switch (clk_mgr_base->ctx->asic_id.chip_family) {
+-	case FAMILY_NV:
+-		if (ASICREV_IS_SIENNA_CICHLID_P(clk_mgr_base->ctx->asic_id.hw_internal_rev)) {
+-			dcn3_clk_mgr_destroy(clk_mgr);
+-		} else if (ASICREV_IS_DIMGREY_CAVEFISH_P(clk_mgr_base->ctx->asic_id.hw_internal_rev)) {
+-			dcn3_clk_mgr_destroy(clk_mgr);
+-		}
+-		if (ASICREV_IS_BEIGE_GOBY_P(clk_mgr_base->ctx->asic_id.hw_internal_rev)) {
+-			dcn3_clk_mgr_destroy(clk_mgr);
+-		}
+-		break;
+-
+-	case FAMILY_VGH:
+-		if (ASICREV_IS_VANGOGH(clk_mgr_base->ctx->asic_id.hw_internal_rev))
+-			vg_clk_mgr_destroy(clk_mgr);
+-		break;
+-
+-	case FAMILY_YELLOW_CARP:
+-		dcn31_clk_mgr_destroy(clk_mgr);
+-		break;
+-
+-	case AMDGPU_FAMILY_GC_10_3_6:
+-		dcn315_clk_mgr_destroy(clk_mgr);
+-		break;
+-
+-	case AMDGPU_FAMILY_GC_10_3_7:
+-		dcn316_clk_mgr_destroy(clk_mgr);
+-		break;
+-
+-	case AMDGPU_FAMILY_GC_11_0_0:
+-		dcn32_clk_mgr_destroy(clk_mgr);
+-		break;
+-
+-	case AMDGPU_FAMILY_GC_11_0_1:
+-		dcn314_clk_mgr_destroy(clk_mgr);
+-		break;
+-
+-	case AMDGPU_FAMILY_GC_11_5_0:
+-		if (clk_mgr_base->ctx->dce_version == DCN_VERSION_4_2B) {
+-			dcn42_clk_mgr_destroy(clk_mgr);
+-			break;
+-		}
+-		dcn35_clk_mgr_destroy(clk_mgr);
+-		break;
+-	case AMDGPU_FAMILY_GC_12_0_0:
+-		dcn401_clk_mgr_destroy(clk_mgr);
+-		break;
+-	case AMDGPU_FAMILY_GC_11_5_4:
+-		dcn42_clk_mgr_destroy(clk_mgr);
+-		break;
+-	case AMDGPU_FAMILY_GC_13_0_1:
+-		dcn60_clk_mgr_destroy(clk_mgr);
+-		break;
+-
+-	default:
+-		break;
+-	}
++	dcn314_clk_mgr_destroy(clk_mgr);
+ #endif /* CONFIG_DRM_AMD_DC_FP */
+ 
+ 	kfree(clk_mgr);
+--- a/drivers/gpu/drm/amd/display/dc/gpio/hw_factory.c
++++ b/drivers/gpu/drm/amd/display/dc/gpio/hw_factory.c
+@@ -65,78 +65,9 @@
+ 	enum dce_environment dce_environment)
+ {
+ 	(void)dce_environment;
+-	switch (dce_version) {
+-#if defined(CONFIG_DRM_AMD_DC_SI)
+-	case DCE_VERSION_6_0:
+-	case DCE_VERSION_6_1:
+-	case DCE_VERSION_6_4:
+-		dal_hw_factory_dce60_init(factory);
+-		return true;
+-#endif
+-#if defined(CONFIG_DRM_AMD_DC_DCE)
+-	case DCE_VERSION_8_0:
+-	case DCE_VERSION_8_1:
+-	case DCE_VERSION_8_3:
+-		dal_hw_factory_dce80_init(factory);
+-		return true;
+-
+-	case DCE_VERSION_10_0:
+-		dal_hw_factory_dce110_init(factory);
+-		return true;
+-	case DCE_VERSION_11_0:
+-	case DCE_VERSION_11_2:
+-	case DCE_VERSION_11_22:
+-		dal_hw_factory_dce110_init(factory);
+-		return true;
+-	case DCE_VERSION_12_0:
+-	case DCE_VERSION_12_1:
+-		dal_hw_factory_dce120_init(factory);
+-		return true;
+-#endif
+-	case DCN_VERSION_1_0:
+-	case DCN_VERSION_1_01:
+-		dal_hw_factory_dcn10_init(factory);
+-		return true;
+-	case DCN_VERSION_2_0:
+-		dal_hw_factory_dcn20_init(factory);
+-		return true;
+-	case DCN_VERSION_2_01:
+-	case DCN_VERSION_2_1:
+-		dal_hw_factory_dcn21_init(factory);
+-		return true;
+-	case DCN_VERSION_3_0:
+-	case DCN_VERSION_3_01:
+-	case DCN_VERSION_3_02:
+-	case DCN_VERSION_3_03:
+-	case DCN_VERSION_3_1:
+-	case DCN_VERSION_3_14:
+-	case DCN_VERSION_3_16:
++	if (dce_version == DCN_VERSION_3_14) {
+ 		dal_hw_factory_dcn30_init(factory);
+ 		return true;
+-	case DCN_VERSION_3_15:
+-		dal_hw_factory_dcn315_init(factory);
+-		return true;
+-	case DCN_VERSION_3_2:
+-	case DCN_VERSION_3_21:
+-	case DCN_VERSION_3_5:
+-	case DCN_VERSION_3_51:
+-	case DCN_VERSION_3_6:
+-		dal_hw_factory_dcn32_init(factory);
+-		return true;
+-	case DCN_VERSION_4_01:
+-		dal_hw_factory_dcn401_init(factory);
+-		return true;
+-	case DCN_VERSION_4_2:
+-		dal_hw_factory_dcn42_init(factory);
+-		return true;
+-	case DCN_VERSION_4_2B:
+-		dal_hw_factory_dcn42b_init(factory);
+-		return true;
+-	case DCN_VERSION_6_0:
+-		dal_hw_factory_dcn60_init(factory);
+-		return true;
+-	default:
+-		ASSERT_CRITICAL(false);
+-		return false;
+ 	}
++	return false;
+ }
+--- a/drivers/gpu/drm/amd/display/dc/gpio/hw_translate.c
++++ b/drivers/gpu/drm/amd/display/dc/gpio/hw_translate.c
+@@ -69,77 +69,11 @@
+ 	enum dce_environment dce_environment)
+ {
+ 	(void)dce_environment;
+-	switch (dce_version) {
+-#if defined(CONFIG_DRM_AMD_DC_SI)
+-	case DCE_VERSION_6_0:
+-	case DCE_VERSION_6_1:
+-	case DCE_VERSION_6_4:
+-		dal_hw_translate_dce60_init(translate);
+-		return true;
+-#endif
+-#if defined(CONFIG_DRM_AMD_DC_DCE)
+-	case DCE_VERSION_8_0:
+-	case DCE_VERSION_8_1:
+-	case DCE_VERSION_8_3:
+-		dal_hw_translate_dce80_init(translate);
+-		return true;
+-	case DCE_VERSION_10_0:
+-	case DCE_VERSION_11_0:
+-	case DCE_VERSION_11_2:
+-	case DCE_VERSION_11_22:
+-		dal_hw_translate_dce110_init(translate);
+-		return true;
+-	case DCE_VERSION_12_0:
+-	case DCE_VERSION_12_1:
+-		dal_hw_translate_dce120_init(translate);
+-		return true;
+-#endif
+-	case DCN_VERSION_1_0:
+-	case DCN_VERSION_1_01:
+-		dal_hw_translate_dcn10_init(translate);
+-		return true;
+-	case DCN_VERSION_2_0:
+-		dal_hw_translate_dcn20_init(translate);
+-		return true;
+-	case DCN_VERSION_2_01:
+-	case DCN_VERSION_2_1:
+-		dal_hw_translate_dcn21_init(translate);
+-		return true;
+-	case DCN_VERSION_3_0:
+-	case DCN_VERSION_3_01:
+-	case DCN_VERSION_3_02:
+-	case DCN_VERSION_3_03:
+-	case DCN_VERSION_3_1:
+-	case DCN_VERSION_3_14:
+-	case DCN_VERSION_3_16:
++	if (dce_version == DCN_VERSION_3_14) {
+ 		dal_hw_translate_dcn30_init(translate);
+ 		return true;
+-	case DCN_VERSION_3_15:
+-		dal_hw_translate_dcn315_init(translate);
+-		return true;
+-	case DCN_VERSION_3_2:
+-	case DCN_VERSION_3_21:
+-	case DCN_VERSION_3_5:
+-	case DCN_VERSION_3_51:
+-	case DCN_VERSION_3_6:
+-		dal_hw_translate_dcn32_init(translate);
+-		return true;
+-	case DCN_VERSION_4_01:
+-		dal_hw_translate_dcn401_init(translate);
+-		return true;
+-	case DCN_VERSION_4_2:
+-		dal_hw_translate_dcn42_init(translate);
+-		return true;
+-	case DCN_VERSION_4_2B:
+-		dal_hw_translate_dcn42b_init(translate);
+-		return true;
+-	case DCN_VERSION_6_0:
+-		dal_hw_translate_dcn60_init(translate);
+-		return true;
+-	default:
+-		BREAK_TO_DEBUGGER();
+-		return false;
+ 	}
++	return false;
+ }
+ 
+ bool dal_hw_translate_gpio_offset_to_id(
+--- a/drivers/gpu/drm/amd/display/dc/bios/command_table_helper2.c
++++ b/drivers/gpu/drm/amd/display/dc/bios/command_table_helper2.c
+@@ -36,66 +36,8 @@
+ 	const struct command_table_helper **h,
+ 	enum dce_version dce)
+ {
+-	switch (dce) {
+-#if defined(CONFIG_DRM_AMD_DC_SI)
+-	case DCE_VERSION_6_0:
+-	case DCE_VERSION_6_1:
+-	case DCE_VERSION_6_4:
+-		*h = dal_cmd_tbl_helper_dce60_get_table();
+-		return true;
+-#endif
+-
+-#if defined(CONFIG_DRM_AMD_DC_DCE)
+-	case DCE_VERSION_8_0:
+-	case DCE_VERSION_8_1:
+-	case DCE_VERSION_8_3:
+-		*h = dal_cmd_tbl_helper_dce80_get_table();
+-		return true;
+-
+-	case DCE_VERSION_10_0:
+-		*h = dal_cmd_tbl_helper_dce110_get_table();
+-		return true;
+-
+-	case DCE_VERSION_11_0:
+-		*h = dal_cmd_tbl_helper_dce110_get_table();
+-		return true;
+-#endif
+-
+-	case DCE_VERSION_11_2:
+-	case DCE_VERSION_11_22:
+-	case DCE_VERSION_12_0:
+-	case DCE_VERSION_12_1:
+-		*h = dal_cmd_tbl_helper_dce112_get_table2();
+-		return true;
+-	case DCN_VERSION_1_0:
+-	case DCN_VERSION_1_01:
+-	case DCN_VERSION_2_0:
+-	case DCN_VERSION_2_1:
+-	case DCN_VERSION_2_01:
+-	case DCN_VERSION_3_0:
+-	case DCN_VERSION_3_01:
+-	case DCN_VERSION_3_02:
+-	case DCN_VERSION_3_03:
+-	case DCN_VERSION_3_1:
+-	case DCN_VERSION_3_14:
+-	case DCN_VERSION_3_15:
+-	case DCN_VERSION_3_16:
+-	case DCN_VERSION_3_2:
+-	case DCN_VERSION_3_21:
+-	case DCN_VERSION_3_5:
+-	case DCN_VERSION_3_51:
+-	case DCN_VERSION_3_6:
+-	case DCN_VERSION_4_01:
+-	case DCN_VERSION_4_2:
+-	case DCN_VERSION_4_2B:
+-	case DCN_VERSION_6_0:
+-		*h = dal_cmd_tbl_helper_dce112_get_table2();
+-		return true;
+-
+-	default:
+-		*h = dal_cmd_tbl_helper_dce112_get_table2();
+-		return false;
+-	}
++	*h = dal_cmd_tbl_helper_dce112_get_table2();
++	return true;
+ }
+ 
+ /* real implementations */
+--- a/drivers/gpu/drm/amd/display/dc/dml/display_mode_lib.c
++++ b/drivers/gpu/drm/amd/display/dc/dml/display_mode_lib.c
+@@ -98,34 +98,7 @@
+ 	lib->soc = *soc_bb;
+ 	lib->ip = *ip_params;
+ 	lib->project = project;
+-	switch (project) {
+-	case DML_PROJECT_NAVI10:
+-	case DML_PROJECT_DCN201:
+-		lib->funcs = dml20_funcs;
+-		break;
+-	case DML_PROJECT_NAVI10v2:
+-		lib->funcs = dml20v2_funcs;
+-		break;
+-        case DML_PROJECT_DCN21:
+-                lib->funcs = dml21_funcs;
+-                break;
+-	case DML_PROJECT_DCN30:
+-		lib->funcs = dml30_funcs;
+-		break;
+-	case DML_PROJECT_DCN31:
+-	case DML_PROJECT_DCN315:
+-		lib->funcs = dml31_funcs;
+-		break;
+-	case DML_PROJECT_DCN314:
+-		lib->funcs = dml314_funcs;
+-		break;
+-	case DML_PROJECT_DCN32:
+-		lib->funcs = dml32_funcs;
+-		break;
+-
+-	default:
+-		break;
+-	}
++	lib->funcs = dml314_funcs;
+ }
+ 
+ const char *dml_get_status_message(enum dm_validation_status status)
+--- a/drivers/gpu/drm/amd/display/dmub/src/dmub_srv.c
++++ b/drivers/gpu/drm/amd/display/dmub/src/dmub_srv.c
+@@ -213,73 +213,6 @@
+ 	enum dmub_inbox_cmd_interface_type default_inbox_type = DMUB_CMD_INTERFACE_DEFAULT;
+ 
+ 	switch (asic) {
+-	case DMUB_ASIC_DCN20:
+-	case DMUB_ASIC_DCN21:
+-	case DMUB_ASIC_DCN30:
+-	case DMUB_ASIC_DCN301:
+-	case DMUB_ASIC_DCN302:
+-	case DMUB_ASIC_DCN303:
+-		dmub->regs = &dmub_srv_dcn20_regs;
+-
+-		funcs->reset = dmub_dcn20_reset;
+-		funcs->reset_release = dmub_dcn20_reset_release;
+-		funcs->backdoor_load = dmub_dcn20_backdoor_load;
+-		funcs->setup_windows = dmub_dcn20_setup_windows;
+-		funcs->setup_mailbox = dmub_dcn20_setup_mailbox;
+-		funcs->get_inbox1_wptr = dmub_dcn20_get_inbox1_wptr;
+-		funcs->get_inbox1_rptr = dmub_dcn20_get_inbox1_rptr;
+-		funcs->set_inbox1_wptr = dmub_dcn20_set_inbox1_wptr;
+-		funcs->is_supported = dmub_dcn20_is_supported;
+-		funcs->is_hw_init = dmub_dcn20_is_hw_init;
+-		funcs->set_gpint = dmub_dcn20_set_gpint;
+-		funcs->is_gpint_acked = dmub_dcn20_is_gpint_acked;
+-		funcs->get_gpint_response = dmub_dcn20_get_gpint_response;
+-		funcs->get_fw_status = dmub_dcn20_get_fw_boot_status;
+-		funcs->enable_dmub_boot_options = dmub_dcn20_enable_dmub_boot_options;
+-		funcs->skip_dmub_panel_power_sequence = dmub_dcn20_skip_dmub_panel_power_sequence;
+-		funcs->get_current_time = dmub_dcn20_get_current_time;
+-
+-		// Out mailbox register access functions for RN and above
+-		funcs->setup_out_mailbox = dmub_dcn20_setup_out_mailbox;
+-		funcs->get_outbox1_wptr = dmub_dcn20_get_outbox1_wptr;
+-		funcs->set_outbox1_rptr = dmub_dcn20_set_outbox1_rptr;
+-
+-		//outbox0 call stacks
+-		funcs->setup_outbox0 = dmub_dcn20_setup_outbox0;
+-		funcs->get_outbox0_wptr = dmub_dcn20_get_outbox0_wptr;
+-		funcs->set_outbox0_rptr = dmub_dcn20_set_outbox0_rptr;
+-
+-		funcs->get_diagnostic_data = dmub_dcn20_get_diagnostic_data;
+-
+-		if (asic == DMUB_ASIC_DCN21)
+-			dmub->regs = &dmub_srv_dcn21_regs;
+-
+-		if (asic == DMUB_ASIC_DCN30) {
+-			dmub->regs = &dmub_srv_dcn30_regs;
+-
+-			funcs->backdoor_load = dmub_dcn30_backdoor_load;
+-			funcs->setup_windows = dmub_dcn30_setup_windows;
+-		}
+-		if (asic == DMUB_ASIC_DCN301) {
+-			dmub->regs = &dmub_srv_dcn301_regs;
+-
+-			funcs->backdoor_load = dmub_dcn30_backdoor_load;
+-			funcs->setup_windows = dmub_dcn30_setup_windows;
+-		}
+-		if (asic == DMUB_ASIC_DCN302) {
+-			dmub->regs = &dmub_srv_dcn302_regs;
+-
+-			funcs->backdoor_load = dmub_dcn30_backdoor_load;
+-			funcs->setup_windows = dmub_dcn30_setup_windows;
+-		}
+-		if (asic == DMUB_ASIC_DCN303) {
+-			dmub->regs = &dmub_srv_dcn303_regs;
+-
+-			funcs->backdoor_load = dmub_dcn30_backdoor_load;
+-			funcs->setup_windows = dmub_dcn30_setup_windows;
+-		}
+-		break;
+-
+ 	case DMUB_ASIC_DCN31:
+ 	case DMUB_ASIC_DCN31B:
+ 	case DMUB_ASIC_DCN314:
+@@ -328,258 +261,6 @@
+ 
+ 		break;
+ 
+-	case DMUB_ASIC_DCN32:
+-	case DMUB_ASIC_DCN321:
+-		dmub->regs_dcn32 = &dmub_srv_dcn32_regs;
+-		funcs->configure_dmub_in_system_memory = dmub_dcn32_configure_dmub_in_system_memory;
+-		funcs->send_inbox0_cmd = dmub_dcn32_send_inbox0_cmd;
+-		funcs->clear_inbox0_ack_register = dmub_dcn32_clear_inbox0_ack_register;
+-		funcs->read_inbox0_ack_register = dmub_dcn32_read_inbox0_ack_register;
+-		funcs->subvp_save_surf_addr = dmub_dcn32_save_surf_addr;
+-		funcs->reset = dmub_dcn32_reset;
+-		funcs->reset_release = dmub_dcn32_reset_release;
+-		funcs->backdoor_load = dmub_dcn32_backdoor_load;
+-		funcs->backdoor_load_zfb_mode = dmub_dcn32_backdoor_load_zfb_mode;
+-		funcs->setup_windows = dmub_dcn32_setup_windows;
+-		funcs->setup_mailbox = dmub_dcn32_setup_mailbox;
+-		funcs->get_inbox1_wptr = dmub_dcn32_get_inbox1_wptr;
+-		funcs->get_inbox1_rptr = dmub_dcn32_get_inbox1_rptr;
+-		funcs->set_inbox1_wptr = dmub_dcn32_set_inbox1_wptr;
+-		funcs->setup_out_mailbox = dmub_dcn32_setup_out_mailbox;
+-		funcs->get_outbox1_wptr = dmub_dcn32_get_outbox1_wptr;
+-		funcs->set_outbox1_rptr = dmub_dcn32_set_outbox1_rptr;
+-		funcs->is_supported = dmub_dcn32_is_supported;
+-		funcs->is_hw_init = dmub_dcn32_is_hw_init;
+-		funcs->set_gpint = dmub_dcn32_set_gpint;
+-		funcs->is_gpint_acked = dmub_dcn32_is_gpint_acked;
+-		funcs->get_gpint_response = dmub_dcn32_get_gpint_response;
+-		funcs->get_gpint_dataout = dmub_dcn32_get_gpint_dataout;
+-		funcs->get_fw_status = dmub_dcn32_get_fw_boot_status;
+-		funcs->enable_dmub_boot_options = dmub_dcn32_enable_dmub_boot_options;
+-		funcs->skip_dmub_panel_power_sequence = dmub_dcn32_skip_dmub_panel_power_sequence;
+-
+-		/* outbox0 call stacks */
+-		funcs->setup_outbox0 = dmub_dcn32_setup_outbox0;
+-		funcs->get_outbox0_wptr = dmub_dcn32_get_outbox0_wptr;
+-		funcs->set_outbox0_rptr = dmub_dcn32_set_outbox0_rptr;
+-		funcs->get_current_time = dmub_dcn32_get_current_time;
+-		funcs->get_diagnostic_data = dmub_dcn32_get_diagnostic_data;
+-		funcs->init_reg_offsets = dmub_srv_dcn32_regs_init;
+-
+-		break;
+-
+-	case DMUB_ASIC_DCN35:
+-	case DMUB_ASIC_DCN351:
+-	case DMUB_ASIC_DCN36:
+-			dmub->regs_dcn35 = &dmub_srv_dcn35_regs;
+-			funcs->configure_dmub_in_system_memory = dmub_dcn35_configure_dmub_in_system_memory;
+-			funcs->send_inbox0_cmd = dmub_dcn35_send_inbox0_cmd;
+-			funcs->clear_inbox0_ack_register = dmub_dcn35_clear_inbox0_ack_register;
+-			funcs->read_inbox0_ack_register = dmub_dcn35_read_inbox0_ack_register;
+-			funcs->reset = dmub_dcn35_reset;
+-			funcs->reset_release = dmub_dcn35_reset_release;
+-			funcs->backdoor_load = dmub_dcn35_backdoor_load;
+-			funcs->backdoor_load_zfb_mode = dmub_dcn35_backdoor_load_zfb_mode;
+-			funcs->setup_windows = dmub_dcn35_setup_windows;
+-			funcs->setup_mailbox = dmub_dcn35_setup_mailbox;
+-			funcs->get_inbox1_wptr = dmub_dcn35_get_inbox1_wptr;
+-			funcs->get_inbox1_rptr = dmub_dcn35_get_inbox1_rptr;
+-			funcs->set_inbox1_wptr = dmub_dcn35_set_inbox1_wptr;
+-			funcs->setup_out_mailbox = dmub_dcn35_setup_out_mailbox;
+-			funcs->get_outbox1_wptr = dmub_dcn35_get_outbox1_wptr;
+-			funcs->set_outbox1_rptr = dmub_dcn35_set_outbox1_rptr;
+-			funcs->is_supported = dmub_dcn35_is_supported;
+-			funcs->is_hw_init = dmub_dcn35_is_hw_init;
+-			funcs->set_gpint = dmub_dcn35_set_gpint;
+-			funcs->is_gpint_acked = dmub_dcn35_is_gpint_acked;
+-			funcs->get_gpint_response = dmub_dcn35_get_gpint_response;
+-			funcs->get_gpint_dataout = dmub_dcn35_get_gpint_dataout;
+-			funcs->get_fw_status = dmub_dcn35_get_fw_boot_status;
+-			funcs->get_fw_boot_option = dmub_dcn35_get_fw_boot_option;
+-			funcs->enable_dmub_boot_options = dmub_dcn35_enable_dmub_boot_options;
+-			funcs->skip_dmub_panel_power_sequence = dmub_dcn35_skip_dmub_panel_power_sequence;
+-			//outbox0 call stacks
+-			funcs->setup_outbox0 = dmub_dcn35_setup_outbox0;
+-			funcs->get_outbox0_wptr = dmub_dcn35_get_outbox0_wptr;
+-			funcs->set_outbox0_rptr = dmub_dcn35_set_outbox0_rptr;
+-
+-			funcs->get_current_time = dmub_dcn35_get_current_time;
+-			funcs->get_diagnostic_data = dmub_dcn35_get_diagnostic_data;
+-			funcs->get_preos_fw_info = dmub_dcn35_get_preos_fw_info;
+-
+-			funcs->init_reg_offsets = dmub_srv_dcn35_regs_init;
+-			if (asic == DMUB_ASIC_DCN351)
+-				funcs->init_reg_offsets = dmub_srv_dcn351_regs_init;
+-			if (asic == DMUB_ASIC_DCN36)
+-				funcs->init_reg_offsets = dmub_srv_dcn36_regs_init;
+-
+-			funcs->is_hw_powered_up = dmub_dcn35_is_hw_powered_up;
+-			funcs->should_detect = dmub_dcn35_should_detect;
+-			break;
+-	case DMUB_ASIC_DCN42:
+-	case DMUB_ASIC_DCN42B:
+-			dmub->regs_dcn42 = &dmub_srv_dcn42_regs;
+-			funcs->configure_dmub_in_system_memory = dmub_dcn42_configure_dmub_in_system_memory;
+-			funcs->send_inbox0_cmd = dmub_dcn42_send_inbox0_cmd;
+-			funcs->clear_inbox0_ack_register = dmub_dcn42_clear_inbox0_ack_register;
+-			funcs->read_inbox0_ack_register = dmub_dcn42_read_inbox0_ack_register;
+-			funcs->reset = dmub_dcn42_reset;
+-			funcs->reset_release = dmub_dcn42_reset_release;
+-			funcs->backdoor_load = dmub_dcn42_backdoor_load;
+-			funcs->backdoor_load_zfb_mode = dmub_dcn42_backdoor_load_zfb_mode;
+-			funcs->setup_windows = dmub_dcn42_setup_windows;
+-			funcs->setup_mailbox = dmub_dcn42_setup_mailbox;
+-			funcs->get_inbox1_wptr = dmub_dcn42_get_inbox1_wptr;
+-			funcs->get_inbox1_rptr = dmub_dcn42_get_inbox1_rptr;
+-			funcs->set_inbox1_wptr = dmub_dcn42_set_inbox1_wptr;
+-			funcs->setup_out_mailbox = dmub_dcn42_setup_out_mailbox;
+-			funcs->get_outbox1_wptr = dmub_dcn42_get_outbox1_wptr;
+-			funcs->set_outbox1_rptr = dmub_dcn42_set_outbox1_rptr;
+-			funcs->is_supported = dmub_dcn42_is_supported;
+-			funcs->is_hw_init = dmub_dcn42_is_hw_init;
+-			funcs->set_gpint = dmub_dcn42_set_gpint;
+-			funcs->is_gpint_acked = dmub_dcn42_is_gpint_acked;
+-			funcs->get_gpint_response = dmub_dcn42_get_gpint_response;
+-			funcs->get_gpint_dataout = dmub_dcn42_get_gpint_dataout;
+-			funcs->get_fw_status = dmub_dcn42_get_fw_boot_status;
+-			funcs->get_fw_boot_option = dmub_dcn42_get_fw_boot_option;
+-			funcs->enable_dmub_boot_options = dmub_dcn42_enable_dmub_boot_options;
+-			funcs->skip_dmub_panel_power_sequence = dmub_dcn42_skip_dmub_panel_power_sequence;
+-			/*outbox0 call stacks*/
+-			funcs->setup_outbox0 = dmub_dcn42_setup_outbox0;
+-			funcs->get_outbox0_wptr = dmub_dcn42_get_outbox0_wptr;
+-			funcs->set_outbox0_rptr = dmub_dcn42_set_outbox0_rptr;
+-
+-			funcs->get_current_time = dmub_dcn42_get_current_time;
+-			funcs->get_diagnostic_data = dmub_dcn42_get_diagnostic_data;
+-			funcs->get_preos_fw_info = dmub_dcn42_get_preos_fw_info;
+-
+-			/*carried from dcn401*/
+-			funcs->send_reg_inbox0_cmd_msg = dmub_dcn42_send_reg_inbox0_cmd_msg;
+-			funcs->read_reg_inbox0_rsp_int_status = dmub_dcn42_read_reg_inbox0_rsp_int_status;
+-			funcs->read_reg_inbox0_cmd_rsp = dmub_dcn42_read_reg_inbox0_cmd_rsp;
+-			funcs->write_reg_inbox0_rsp_int_ack = dmub_dcn42_write_reg_inbox0_rsp_int_ack;
+-			funcs->clear_reg_inbox0_rsp_int_ack = dmub_dcn42_clear_reg_inbox0_rsp_int_ack;
+-			funcs->enable_reg_inbox0_rsp_int = dmub_dcn42_enable_reg_inbox0_rsp_int;
+-			default_inbox_type = DMUB_CMD_INTERFACE_FB; /*still default to FB for now*/
+-
+-			funcs->write_reg_outbox0_rdy_int_ack = dmub_dcn42_write_reg_outbox0_rdy_int_ack;
+-			funcs->read_reg_outbox0_msg = dmub_dcn42_read_reg_outbox0_msg;
+-			funcs->write_reg_outbox0_rsp = dmub_dcn42_write_reg_outbox0_rsp;
+-			funcs->read_reg_outbox0_rdy_int_status = dmub_dcn42_read_reg_outbox0_rdy_int_status;
+-			funcs->read_reg_outbox0_rsp_int_status = dmub_dcn42_read_reg_outbox0_rsp_int_status;
+-			funcs->enable_reg_inbox0_rsp_int = dmub_dcn42_enable_reg_inbox0_rsp_int;
+-			funcs->enable_reg_outbox0_rdy_int = dmub_dcn42_enable_reg_outbox0_rdy_int;
+-			funcs->init_reg_offsets = dmub_srv_dcn42_regs_init;
+-			if (asic == DMUB_ASIC_DCN42B)
+-				funcs->init_reg_offsets = dmub_srv_dcn42b_regs_init;
+-
+-			funcs->is_hw_powered_up = dmub_dcn42_is_hw_powered_up;
+-			funcs->should_detect = dmub_dcn42_should_detect;
+-			break;
+-
+-	case DMUB_ASIC_DCN401:
+-		dmub->regs_dcn401 = &dmub_srv_dcn401_regs;
+-		funcs->configure_dmub_in_system_memory = dmub_dcn401_configure_dmub_in_system_memory;
+-		funcs->send_inbox0_cmd = dmub_dcn401_send_inbox0_cmd;
+-		funcs->clear_inbox0_ack_register = dmub_dcn401_clear_inbox0_ack_register;
+-		funcs->read_inbox0_ack_register = dmub_dcn401_read_inbox0_ack_register;
+-		funcs->reset = dmub_dcn401_reset;
+-		funcs->reset_release = dmub_dcn401_reset_release;
+-		funcs->backdoor_load = dmub_dcn401_backdoor_load;
+-		funcs->backdoor_load_zfb_mode = dmub_dcn401_backdoor_load_zfb_mode;
+-		funcs->setup_windows = dmub_dcn401_setup_windows;
+-		funcs->setup_mailbox = dmub_dcn401_setup_mailbox;
+-		funcs->get_inbox1_wptr = dmub_dcn401_get_inbox1_wptr;
+-		funcs->get_inbox1_rptr = dmub_dcn401_get_inbox1_rptr;
+-		funcs->set_inbox1_wptr = dmub_dcn401_set_inbox1_wptr;
+-		funcs->setup_out_mailbox = dmub_dcn401_setup_out_mailbox;
+-		funcs->get_outbox1_wptr = dmub_dcn401_get_outbox1_wptr;
+-		funcs->set_outbox1_rptr = dmub_dcn401_set_outbox1_rptr;
+-		funcs->is_supported = dmub_dcn401_is_supported;
+-		funcs->is_hw_init = dmub_dcn401_is_hw_init;
+-		funcs->set_gpint = dmub_dcn401_set_gpint;
+-		funcs->is_gpint_acked = dmub_dcn401_is_gpint_acked;
+-		funcs->get_gpint_response = dmub_dcn401_get_gpint_response;
+-		funcs->get_gpint_dataout = dmub_dcn401_get_gpint_dataout;
+-		funcs->get_fw_status = dmub_dcn401_get_fw_boot_status;
+-		funcs->enable_dmub_boot_options = dmub_dcn401_enable_dmub_boot_options;
+-		funcs->skip_dmub_panel_power_sequence = dmub_dcn401_skip_dmub_panel_power_sequence;
+-		//outbox0 call stacks
+-		funcs->setup_outbox0 = dmub_dcn401_setup_outbox0;
+-		funcs->get_outbox0_wptr = dmub_dcn401_get_outbox0_wptr;
+-		funcs->set_outbox0_rptr = dmub_dcn401_set_outbox0_rptr;
+-
+-		funcs->get_current_time = dmub_dcn401_get_current_time;
+-		funcs->get_diagnostic_data = dmub_dcn401_get_diagnostic_data;
+-
+-		funcs->send_reg_inbox0_cmd_msg = dmub_dcn401_send_reg_inbox0_cmd_msg;
+-		funcs->read_reg_inbox0_rsp_int_status = dmub_dcn401_read_reg_inbox0_rsp_int_status;
+-		funcs->read_reg_inbox0_cmd_rsp = dmub_dcn401_read_reg_inbox0_cmd_rsp;
+-		funcs->write_reg_inbox0_rsp_int_ack = dmub_dcn401_write_reg_inbox0_rsp_int_ack;
+-		funcs->clear_reg_inbox0_rsp_int_ack = dmub_dcn401_clear_reg_inbox0_rsp_int_ack;
+-		funcs->enable_reg_inbox0_rsp_int = dmub_dcn401_enable_reg_inbox0_rsp_int;
+-		default_inbox_type = DMUB_CMD_INTERFACE_FB; // still default to FB for now
+-
+-		funcs->write_reg_outbox0_rdy_int_ack = dmub_dcn401_write_reg_outbox0_rdy_int_ack;
+-		funcs->read_reg_outbox0_msg = dmub_dcn401_read_reg_outbox0_msg;
+-		funcs->write_reg_outbox0_rsp = dmub_dcn401_write_reg_outbox0_rsp;
+-		funcs->read_reg_outbox0_rdy_int_status = dmub_dcn401_read_reg_outbox0_rdy_int_status;
+-		funcs->read_reg_outbox0_rsp_int_status = dmub_dcn401_read_reg_outbox0_rsp_int_status;
+-		funcs->enable_reg_inbox0_rsp_int = dmub_dcn401_enable_reg_inbox0_rsp_int;
+-		funcs->enable_reg_outbox0_rdy_int = dmub_dcn401_enable_reg_outbox0_rdy_int;
+-		break;
+-	case DMUB_ASIC_DCN60:
+-		dmub->regs_dcn60 = &dmub_srv_dcn60_regs;
+-		funcs->configure_dmub_in_system_memory = dmub_dcn60_configure_dmub_in_system_memory;
+-		funcs->send_inbox0_cmd = dmub_dcn60_send_inbox0_cmd;
+-		funcs->clear_inbox0_ack_register = dmub_dcn60_clear_inbox0_ack_register;
+-		funcs->read_inbox0_ack_register = dmub_dcn60_read_inbox0_ack_register;
+-		funcs->reset = dmub_dcn60_reset;
+-		funcs->reset_release = dmub_dcn60_reset_release;
+-		funcs->backdoor_load = dmub_dcn60_backdoor_load;
+-		funcs->backdoor_load_zfb_mode = dmub_dcn60_backdoor_load_zfb_mode;
+-		funcs->setup_windows = dmub_dcn60_setup_windows;
+-		funcs->setup_mailbox = dmub_dcn60_setup_mailbox;
+-		funcs->get_inbox1_wptr = dmub_dcn60_get_inbox1_wptr;
+-		funcs->get_inbox1_rptr = dmub_dcn60_get_inbox1_rptr;
+-		funcs->set_inbox1_wptr = dmub_dcn60_set_inbox1_wptr;
+-		funcs->setup_out_mailbox = dmub_dcn60_setup_out_mailbox;
+-		funcs->get_outbox1_wptr = dmub_dcn60_get_outbox1_wptr;
+-		funcs->set_outbox1_rptr = dmub_dcn60_set_outbox1_rptr;
+-		funcs->is_supported = dmub_dcn60_is_supported;
+-		funcs->is_hw_init = dmub_dcn60_is_hw_init;
+-		funcs->set_gpint = dmub_dcn60_set_gpint;
+-		funcs->is_gpint_acked = dmub_dcn60_is_gpint_acked;
+-		funcs->get_gpint_response = dmub_dcn60_get_gpint_response;
+-		funcs->get_gpint_dataout = dmub_dcn60_get_gpint_dataout;
+-		funcs->get_fw_status = dmub_dcn60_get_fw_boot_status;
+-		funcs->enable_dmub_boot_options = dmub_dcn60_enable_dmub_boot_options;
+-		funcs->skip_dmub_panel_power_sequence = dmub_dcn60_skip_dmub_panel_power_sequence;
+-		//outbox0 call stacks
+-		funcs->setup_outbox0 = dmub_dcn60_setup_outbox0;
+-		funcs->get_outbox0_wptr = dmub_dcn60_get_outbox0_wptr;
+-		funcs->set_outbox0_rptr = dmub_dcn60_set_outbox0_rptr;
+-
+-		funcs->get_current_time = dmub_dcn60_get_current_time;
+-		funcs->get_diagnostic_data = dmub_dcn60_get_diagnostic_data;
+-
+-		funcs->send_reg_inbox0_cmd_msg = dmub_dcn60_send_reg_inbox0_cmd_msg;
+-		funcs->read_reg_inbox0_rsp_int_status = dmub_dcn60_read_reg_inbox0_rsp_int_status;
+-		funcs->read_reg_inbox0_cmd_rsp = dmub_dcn60_read_reg_inbox0_cmd_rsp;
+-		funcs->write_reg_inbox0_rsp_int_ack = dmub_dcn60_write_reg_inbox0_rsp_int_ack;
+-		funcs->clear_reg_inbox0_rsp_int_ack = dmub_dcn60_clear_reg_inbox0_rsp_int_ack;
+-		funcs->enable_reg_inbox0_rsp_int = dmub_dcn60_enable_reg_inbox0_rsp_int;
+-		default_inbox_type = DMUB_CMD_INTERFACE_FB; // still default to FB for now
+-
+-		funcs->write_reg_outbox0_rdy_int_ack = dmub_dcn60_write_reg_outbox0_rdy_int_ack;
+-		funcs->read_reg_outbox0_msg = dmub_dcn60_read_reg_outbox0_msg;
+-		funcs->write_reg_outbox0_rsp = dmub_dcn60_write_reg_outbox0_rsp;
+-		funcs->read_reg_outbox0_rdy_int_status = dmub_dcn60_read_reg_outbox0_rdy_int_status;
+-		funcs->read_reg_outbox0_rsp_int_status = dmub_dcn60_read_reg_outbox0_rsp_int_status;
+-		funcs->enable_reg_inbox0_rsp_int = dmub_dcn60_enable_reg_inbox0_rsp_int;
+-		funcs->enable_reg_outbox0_rdy_int = dmub_dcn60_enable_reg_outbox0_rdy_int;
+-		break;
+ 	default:
+ 		return false;
+ 	}
+--- a/drivers/gpu/drm/amd/display/dc/soc_and_ip_translator/soc_and_ip_translator.c
++++ b/drivers/gpu/drm/amd/display/dc/soc_and_ip_translator/soc_and_ip_translator.c
+@@ -11,22 +11,8 @@
+ static void dc_construct_soc_and_ip_translator(struct soc_and_ip_translator *soc_and_ip_translator,
+ 		enum dce_version dc_version)
+ {
+-	switch (dc_version) {
+-	case DCN_VERSION_4_01:
+-		dcn401_construct_soc_and_ip_translator(soc_and_ip_translator);
+-		break;
+-	case DCN_VERSION_4_2:
+-		dcn42_construct_soc_and_ip_translator(soc_and_ip_translator);
+-		break;
+-	case DCN_VERSION_4_2B:
+-		dcn42b_construct_soc_and_ip_translator(soc_and_ip_translator);
+-		break;
+-	case DCN_VERSION_6_0:
+-		dcn60_construct_soc_and_ip_translator(soc_and_ip_translator);
+-		break;
+-	default:
+-		break;
+-	}
++	(void)soc_and_ip_translator;
++	(void)dc_version;
+ }
+ 
+ struct soc_and_ip_translator *dc_create_soc_and_ip_translator(enum dce_version dc_version)

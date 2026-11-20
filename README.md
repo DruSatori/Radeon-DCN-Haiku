@@ -43,6 +43,33 @@ tools/license_gate.sh driver tools
 tools/fetch_firmware.sh firmware
 ```
 
+## Cross build of `radeon_dcn` (P1c, on the dev PC)
+
+The DC-based add-on is cross-compiled in WSL Ubuntu 24.04 (no root needed);
+see `docs/AMDGPU-P1C-PLAN.md` section 3 and `UPSTREAM.md`.
+
+```
+# one time
+tools/setup_toolchain.sh ~/xtools                    # Ubuntu gcc-13 x86_64 cross + meson (apt-get download, venv)
+tools/sync_haiku_sysroot.sh haiku780 SYSROOT         # from a shell with ssh to the box; scp only, read-only
+. ~/xtools/env.sh
+tools/fetch_regs.py ~/rdcn-regs                      # 37 register headers, sha256-verified (kernel.org)
+# build
+meson setup ~/build/rdcn --cross-file tools/haiku-x86_64.ini -Dhaiku_sysroot=SYSROOT -Dlinux_regs=$HOME/rdcn-regs
+ninja -C ~/build/rdcn                                # radeon_dcn, radeon_dcn_p1b (parity build)
+REGS=~/rdcn-regs tools/check_build.sh ~/build/rdcn SYSROOT [box-built radeon_dcn_p1b]
+```
+
+| Path | What |
+|---|---|
+| `include/dcn_backend.h` | the display-backend boundary (19 ops + host ops) |
+| `upstream/` | unmodified Linux DC/DMUB subset (`MANIFEST.txt`, `EXCLUDED.txt`) |
+| `overlay/` | our stand-ins for dead-path and unlicensed upstream functions |
+| `shim/` | clean-room Linux API subset for DC (`hdcn_linux.h`, `hdcn_os.h`) |
+| `backend/dc/` | dm-lite (the 44 DM callbacks), FPU wrapper, atom-lite, backend #1 |
+| `src/kernel/` | host: driver hooks, register gate/trace, carve-out, DC worker, shim impl |
+| `patches/` | generated diff of the single-ASIC transform (review only) |
+
 ## Licence
 
 Our code is MIT (`LICENSE`, Copyright 2026 Druware). Any code taken from Linux

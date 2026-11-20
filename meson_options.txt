@@ -1,0 +1,4 @@
+option('haiku_sysroot', type: 'string', value: '',
+  description: 'Haiku headers + lib/_KERNEL_ copied from the box (tools/sync_haiku_sysroot.sh)')
+option('linux_regs', type: 'string', value: '',
+  description: 'directory holding the 37 hash-verified register headers (tools/fetch_regs.py)')

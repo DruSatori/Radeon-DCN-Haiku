@@ -1,0 +1,10 @@
+# Files in the DC closure that are deliberately NOT vendored (plan P1c 2.2).
+# One path per line (relative to the Linux tree); the reason is the comment above it.
+# No licence grant ("Copyright (C) 2022 Advanced Micro Devices, Inc. All rights
+# reserved." only). Replaced by overlay/stubs/dmub_abm_cacp_stub.c and
+# overlay/include/dce/dmub_abm_cacp.h (our own prototypes).
+drivers/gpu/drm/amd/display/dc/dce/dmub_abm_cacp.c
+drivers/gpu/drm/amd/display/dc/dce/dmub_abm_cacp.h
+# Not in the closure; listed so a future regen never picks it up silently.
+drivers/gpu/drm/amd/display/dc/dc_memory_pool.c
+drivers/gpu/drm/amd/display/dc/dc_memory_pool.h

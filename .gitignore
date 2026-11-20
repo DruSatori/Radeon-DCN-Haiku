@@ -3,6 +3,13 @@ objects*/
 build*/
 *.o
 *.hpkg
+*.su
+*.ci
+
+# Fetched, never committed: register headers (tools/fetch_regs.py) and the
+# Haiku sysroot (tools/sync_haiku_sysroot.sh)
+upstream-regs/
+sysroot/
 
 # Firmware blobs are fetched, never committed
 firmware/amdgpu/*.bin

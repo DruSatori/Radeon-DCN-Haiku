@@ -14,16 +14,22 @@
  */
 #include "dm_lite.h"
 #include "atom_lite.h"
+#include "dmub_host.h"
 
 #include "dc.h"
+#include "dc_dmub_srv.h"
 #include "dal_asic_id.h"
 #include "core_types.h"
+#include "clk_mgr_internal.h"
+#include "dc_bios_types.h"
 
 struct dcn_backend {
 	struct dm_lite dm;
 	struct dc_init_data init;
 	struct dc *dc;
-	status_t status;
+	struct dmub_host dmub;
+	uint32 stop;
+	int dmub_status;
 };
 
 struct call {
@@ -40,27 +46,63 @@ static void do_create(void *arg)
 	b->dc = dc_create(&b->init);
 }
 
+/* P1c.1a: firmware phase only (dm_dmub_sw_init + dm_dmub_hw_init, no DC) */
+static void do_dmub(void *arg)
+{
+	struct dcn_backend *b = arg;
+
+	b->dmub_status = dmub_host_sw_init(&b->dm, &b->dmub);
+	if (b->dmub_status == 0)
+		b->dmub_status = dmub_host_hw_init(&b->dm, &b->dmub, NULL);
+	if (b->dmub_status == 0)
+		b->dmub_status = dmub_host_smoke(&b->dm, &b->dmub);
+}
+
+static void free_backend(struct dcn_backend *b)
+{
+	atom_lite_destroy(b->dm.adev.mode_info.atom_context);
+	kfree(b);
+}
+
 static status_t dcb_create(const dcn_host_ops *ops, void *host, struct dcn_backend **out)
 {
-	struct dcn_backend *b = kzalloc_obj(*b);
+	struct dcn_backend *b;
 	status_t st;
 
 	*out = NULL;
+	if (ops->create_stop != DCN_CREATE_STOP_AFTER_FW
+		&& ops->create_stop != DCN_CREATE_STOP_AFTER_CORE)
+		return B_UNSUPPORTED;	/* full bring-up is P1c.2 */
+	b = kzalloc_obj(*b);
 	if (b == NULL)
 		return B_NO_MEMORY;
 	if (dm_lite_init(&b->dm, ops, host) != 0) {
 		kfree(b);
 		return B_BAD_VALUE;
 	}
+	b->stop = ops->create_stop;
+
+	if (b->stop == DCN_CREATE_STOP_AFTER_FW) {
+		st = ops->run_big_stack(host, do_dmub, b);
+		if (st == B_OK && b->dmub_status != 0)
+			st = B_IO_ERROR;
+		if (st != B_OK) {
+			ops->log("dc backend: DMUB takeover failed (%d)\n", b->dmub_status);
+			dmub_host_fini(&b->dm, &b->dmub);
+			free_backend(b);
+			return st;
+		}
+		*out = b;
+		return B_OK;
+	}
+
 	/* mirrors amdgpu_dm_init (amdgpu_dm.c:511-597), plan 4.3 */
 	b->init.asic_id.chip_family = AMDGPU_FAMILY_GC_11_0_1;
 	b->init.asic_id.chip_id = ops->pci_device;
 	b->init.asic_id.pci_revision_id = ops->pci_revision;
-	/*
-	 * Linux: external_rev_id = rev_id + 0x1 (soc21.c, GC 11.0.1), where rev_id
-	 * is the NBIO strap, not the PCI revision. P1c.1b prints both (open item).
-	 */
-	b->init.asic_id.hw_internal_rev = ops->pci_revision + 0x1;
+	/* adev->external_rev_id = rev_id + 0x1 for GC 11.0.1 (soc21.c:620-644),
+	 * rev_id = NBIO strap (amdgpu_device.c:943-946, nbio_v7_7.c:38-47) */
+	b->init.asic_id.hw_internal_rev = ops->hw_rev_id + 0x1;
 	b->init.asic_id.atombios_base_address = (void *)ops->vbios;
 	b->init.driver = &b->dm.adev;
 	b->init.cgs_device = &b->dm.cgs;
@@ -77,13 +119,12 @@ static status_t dcb_create(const dcn_host_ops *ops, void *host, struct dcn_backe
 		st = B_ERROR;
 	if (st != B_OK) {
 		ops->log("dc backend: dc_create failed (%d)\n", (int)st);
-		atom_lite_destroy(b->dm.adev.mode_info.atom_context);
-		kfree(b);
+		free_backend(b);
 		return st;
 	}
 	b->dm.dc = b->dc;
-	ops->log("dc backend: dc_create ok: dce_version %d, %u links, %u pipes\n",
-		(int)b->dc->ctx->dce_version, b->dc->link_count, b->dc->res_pool->pipe_count);
+	/* as amdgpu_dm_init after dc_create (amdgpu_dm.c:687-693) */
+	b->dc->debug.ignore_cable_id = true;
 	*out = b;
 	return B_OK;
 }
@@ -92,22 +133,22 @@ static void do_destroy(void *arg)
 {
 	struct dcn_backend *b = arg;
 
-	dc_destroy(&b->dc);
+	if (b->dc != NULL)
+		dc_destroy(&b->dc);
+	dmub_host_fini(&b->dm, &b->dmub);
 }
 
 static void dcb_destroy(struct dcn_backend *b)
 {
 	if (b == NULL)
 		return;
-	if (b->dc != NULL)
-		b->dm.ops->run_big_stack(b->dm.host, do_destroy, b);
-	atom_lite_destroy(b->dm.adev.mode_info.atom_context);
-	kfree(b);
+	b->dm.ops->run_big_stack(b->dm.host, do_destroy, b);
+	free_backend(b);
 }
 
 static uint32 dcb_connector_count(struct dcn_backend *b)
 {
-	return b->dc->link_count;
+	return b->dc != NULL ? b->dc->link_count : 0;
 }
 
 static uint32 kind_of(enum signal_type s)
@@ -134,6 +175,8 @@ static status_t dcb_connector_info(struct dcn_backend *b, uint32 conn, dcn_conne
 {
 	struct dc_link *link;
 
+	if (b->dc == NULL)
+		return B_NO_INIT;
 	if (conn >= b->dc->link_count)
 		return B_BAD_INDEX;
 	link = b->dc->links[conn];
@@ -165,6 +208,8 @@ static status_t dcb_detect(struct dcn_backend *b, uint32 conn, dcn_connection *o
 	struct call c = { b, conn, out, B_ERROR };
 	status_t st;
 
+	if (b->dc == NULL)
+		return B_NO_INIT;
 	if (conn >= b->dc->link_count)
 		return B_BAD_INDEX;
 	st = b->dm.ops->run_big_stack(b->dm.host, do_detect, &c);
@@ -175,6 +220,8 @@ static status_t dcb_read_edid(struct dcn_backend *b, uint32 conn, uint8 *buf, si
 {
 	struct dc_sink *sink;
 
+	if (b->dc == NULL)
+		return B_NO_INIT;
 	if (conn >= b->dc->link_count)
 		return B_BAD_INDEX;
 	sink = b->dc->links[conn]->local_sink;
@@ -187,11 +234,83 @@ static status_t dcb_read_edid(struct dcn_backend *b, uint32 conn, uint8 *buf, si
 	return B_OK;
 }
 
+static const char *signal_name(enum signal_type s)
+{
+	switch (s) {
+	case SIGNAL_TYPE_NONE: return "none";
+	case SIGNAL_TYPE_DVI_SINGLE_LINK: return "DVI";
+	case SIGNAL_TYPE_DVI_DUAL_LINK: return "DVI-DL";
+	case SIGNAL_TYPE_HDMI_TYPE_A: return "HDMI";
+	case SIGNAL_TYPE_LVDS: return "LVDS";
+	case SIGNAL_TYPE_RGB: return "RGB";
+	case SIGNAL_TYPE_DISPLAY_PORT: return "DP";
+	case SIGNAL_TYPE_DISPLAY_PORT_MST: return "DP-MST";
+	case SIGNAL_TYPE_EDP: return "eDP";
+	case SIGNAL_TYPE_VIRTUAL: return "virtual";
+	default: return "?";
+	}
+}
+
+/* state summary for the report (P1c.1b exit criteria, plan 8 table) */
 static status_t dcb_dump(struct dcn_backend *b, char *buf, size_t len)
 {
-	snprintf(buf, len, "dc: %u links, reg reads %u writes %u, dm stubs hit %u,"
-		" atom exec %u, warnings %u\n", b->dc->link_count, b->dm.reg_reads,
-		b->dm.reg_writes, b->dm.stub_hits, atom_lite_exec_count(), hdcn_warn_count());
+	size_t n = 0;
+	struct dc *dc = b->dc;
+
+#define P(...) do { if (n < len) n += snprintf(buf + n, len - n, __VA_ARGS__); } while (0)
+	P("dm: reg reads %u writes %u, dm stubs hit %u, atom exec %u, warnings %u\n",
+		b->dm.reg_reads, b->dm.reg_writes, b->dm.stub_hits, atom_lite_exec_count(),
+		hdcn_warn_count());
+	if (b->dmub.sw_up)
+		P("dmub: fw 0x%08x bo MC 0x%llx size 0x%x hw_up %d\n", b->dmub.fw_version,
+			(unsigned long long)b->dmub.fb_mc, b->dmub.fb_size, b->dmub.hw_up);
+	if (dc == NULL) {
+		P("dc: not created\n");
+		return B_OK;
+	}
+	P("dc: dce_version %d (DCN_VERSION_3_14 = %d), hw_internal_rev 0x%x, chip 0x%x rev 0x%x\n",
+		(int)dc->ctx->dce_version, (int)DCN_VERSION_3_14,
+		dc->ctx->asic_id.hw_internal_rev, dc->ctx->asic_id.chip_id,
+		dc->ctx->asic_id.pci_revision_id);
+	P("dc: caps max_streams %u max_links %u max_audios %u max_planes %u max_cursor %u"
+		" i2c %u kHz is_apu %d dmcub_support %d zstate %d ips %d dp_hpo %d\n",
+		dc->caps.max_streams, dc->caps.max_links, dc->caps.max_audios, dc->caps.max_planes,
+		dc->caps.max_cursor_size, dc->caps.i2c_speed_in_khz, dc->caps.is_apu,
+		dc->caps.dmcub_support, dc->caps.zstate_support, dc->caps.ips_support,
+		dc->caps.dp_hpo);
+	if (dc->res_pool != NULL)
+		P("dc: res_pool pipes %u stream_enc %u audio %u clk_src %u dpia %u\n",
+			dc->res_pool->pipe_count, dc->res_pool->stream_enc_count,
+			dc->res_pool->audio_count, dc->res_pool->clk_src_count,
+			dc->res_pool->usb4_dpia_count);
+	if (dc->clk_mgr != NULL) {
+		struct clk_mgr_internal *ci = TO_CLK_MGR_INTERNAL(dc->clk_mgr);
+
+		P("dc: clk_mgr smu_present %d smu_ver 0x%x dprefclk %d kHz dentist_vco %d kHz\n",
+			ci->smu_present, ci->smu_ver, dc->clk_mgr->dprefclk_khz,
+			dc->clk_mgr->dentist_vco_freq_khz);
+	}
+	if (dc->ctx->dc_bios != NULL) {
+		struct dc_bios *bios = dc->ctx->dc_bios;
+
+		if (bios->fw_info_valid)
+			P("vbios: crystal %u kHz, display engine pll %u kHz, max pixel clock %u kHz,"
+				" smu_gpu_pll %u kHz\n", bios->fw_info.pll_info.crystal_frequency,
+				bios->fw_info.default_display_engine_pll_frequency,
+				bios->fw_info.max_pixel_clock, bios->fw_info.smu_gpu_pll_output_freq);
+		if (bios->integrated_info != NULL)
+			P("vbios: integrated_info memory_type %u\n", bios->integrated_info->memory_type);
+	}
+	for (uint32 i = 0; i < dc->link_count; i++) {
+		struct dc_link *l = dc->links[i];
+
+		P("link %u: signal %s, connector object id 0x%x enum %u type %u, ddc_hw_inst %d,"
+			" hpd irq %d, link_enc_hw_inst %u, internal %d\n", i,
+			signal_name(l->connector_signal), l->link_id.id, l->link_id.enum_id,
+			l->link_id.type, (int)l->ddc_hw_inst, (int)l->irq_source_hpd,
+			l->link_enc_hw_inst, l->is_internal_display);
+	}
+#undef P
 	return B_OK;
 }
 

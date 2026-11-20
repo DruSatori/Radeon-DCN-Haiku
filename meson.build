@@ -132,10 +132,11 @@ ours = ['-Wall', '-Wextra', '-Wno-unused-parameter', '-Wno-missing-field-initial
   '-Wno-sign-compare', '-Werror']
 backend_lib = static_library('backend_dc',
   'backend/dc/dm_lite.c', 'backend/dc/dc_backend.c', 'backend/dc/fpu.c', 'backend/dc/atom_lite.c',
+  'backend/dc/dmub_host.c',
   c_args: dc_args + dc_nofpu + ours)
 host_lib = static_library('host',
   'src/kernel/host.c', 'src/kernel/shim_impl.c', 'src/kernel/worker.c',
-  'src/kernel/trace.c', 'src/kernel/carve.c',
+  'src/kernel/trace.c', 'src/kernel/carve.c', 'src/kernel/psp.c', 'src/kernel/probe.c',
   c_args: addon_args + haiku_inc + haiku_kernel_inc + dc_nofpu + ours + [
     '-I' + meson.project_source_root() / 'include', '-I' + meson.project_source_root() / 'shim'])
 

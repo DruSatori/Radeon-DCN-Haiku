@@ -1,12 +1,21 @@
 /*
  * Copyright 2026 Druware. Distributed under the terms of the MIT License.
  *
- * radeon_dcn (P1c.0): the host and the driver hooks. Loading is read-only:
- * find the GPU, map BAR5 and the carve-out alias, copy the VBIOS out of the
- * ACPI VFCT table, read the DMUB firmware file, run the P1a scanout gate,
- * and report. It writes no register and no VRAM, starts no thread and does
- * not create the backend (dc_create is P1c.1b, after review). Publishes
- * /dev/misc/radeon_dcn; read() returns the report.
+ * radeon_dcn (P1c.1): the host and the driver hooks. Loading is read-only:
+ * find the GPU, map BAR5 and the carve-out alias, read the NBIO revision
+ * strap, copy the VBIOS out of the ACPI VFCT table, read the DMUB firmware
+ * and PSP TOC, run the P1a scanout gate and the read-only connector probe,
+ * and report. It writes no register and no VRAM and starts no thread.
+ * Publishes /dev/misc/radeon_dcn; read() returns the report; write() takes
+ * one command (each writes to the GPU except selftest; at most one of
+ * dmub/create per boot, no retry, reboot to start over):
+ *   selftest  P1c.1c: worker, big stack, FPU wrapper; no GPU access
+ *   dmub      P1c.1a: PSP loads the DMCUB (psp.c), then the vendored dmub_srv
+ *             takes over (sw_init, hw_init, NULL + QUERY_FEATURE_CAPS);
+ *             write gate = P1b's set (DMCUB, DMUIF reset, MP0 mailbox)
+ *   create    P1c.1b: dc_create only (no dc_hardware_init); write gate = the
+ *             3 MP1 SMU mailbox registers with allowlisted messages
+ * After each: the write trace (refused writes per register) and the state.
  *
  * Reused from driver/p1b (unchanged logic): the carve-out alias mapping
  * (p1b init_driver), the VFCT parse (p1b load_vbios), the report buffer.
@@ -31,12 +40,14 @@
 
 #define EXPORT		__attribute__((visibility("default")))
 #define REPORT_SIZE	65536
-#define FW_PATH		"/boot/system/non-packaged/data/firmware/amdgpu/dcn_3_1_4_dmcub.bin"
-#define FW_MAX_SIZE	(4u << 20)
-#define CARVE_OFFSET	(64ull << 20)	/* as P1b: VRAM offset of our buffers */
-#define CARVE_MAP	(4ull << 20)
-#define DC_CARVE_OFF	0x380000	/* DC's slice: after P1b's PSP buffers (end 0x359000) */
-#define DC_CARVE_SIZE	0x80000
+/*
+ * NBIO 7.7 RCC_STRAP0_RCC_DEV0_EPF0_STRAP0 (nbio_7_7_0_offset.h:3506-3507,
+ * dword 0x15, BASE_IDX 2; NBIO seg2 0xd20 from this box's IP discovery),
+ * STRAP_ATI_REV_ID_DEV0_F0 bits 27:24 (nbio_7_7_0_sh_mask.h:29844, 29852);
+ * read by nbio_v7_7_get_rev_id (nbio_v7_7.c:38-47).
+ */
+#define NBIO_STRAP0		((0xd20 + 0x15) * 4)
+#define STRAP_ATI_REV_ID(v)	(((v) >> 24) & 0xf)
 
 /* the backend status codes restated in dcn_backend.h must equal Haiku's */
 _Static_assert(B_UNSUPPORTED == (INT32_MIN + 0x6000 + 14), "B_UNSUPPORTED");
@@ -50,7 +61,10 @@ struct host gHost;
 static pci_module_info* sPci;
 static area_id sMmioArea = -1, sCarveArea = -1;
 static uint64 sBar0, sBar0Size;
-static uint8* sFw;
+static struct dcn_backend* sBackend;
+static int32 sCommandRan;
+static bool sReady;
+static int64 sHaikuOff = -1;
 static spinlock sReportLock = B_SPINLOCK_INITIALIZER;
 static char sReport[REPORT_SIZE];
 static size_t sReportLen;
@@ -150,34 +164,6 @@ out:
 	return ok;
 }
 
-/* DMUB firmware image, read only; parsing and the PSP load stay in P1b's code */
-static bool
-load_firmware(void)
-{
-	struct stat st;
-	int fd = open(FW_PATH, O_RDONLY);
-	if (fd < 0 || fstat(fd, &st) != 0 || st.st_size < 0x30 || st.st_size > FW_MAX_SIZE) {
-		report("fw: %s: %s\n", FW_PATH, fd < 0 ? strerror(errno) : "bad size");
-		if (fd >= 0)
-			close(fd);
-		return false;
-	}
-	sFw = malloc(st.st_size);
-	ssize_t n = sFw != NULL ? read_pos(fd, 0, sFw, st.st_size) : -1;
-	close(fd);
-	if (n != st.st_size || le32(sFw) != (uint32)st.st_size) {
-		report("fw: read/size mismatch\n");
-		return false;
-	}
-	gHost.fw.image = sFw;
-	gHost.fw.image_size = st.st_size;
-	gHost.fw.ucode_version = le32(sFw + 16);
-	gHost.fw.psp_loaded = false;
-	report("fw: %s 0x%lx bytes, ucode_version 0x%08x\n", FW_PATH,
-		(unsigned long)st.st_size, gHost.fw.ucode_version);
-	return true;
-}
-
 static void
 map_carve_out(void)
 {
@@ -215,6 +201,9 @@ map_carve_out(void)
 static void
 free_all(void)
 {
+	if (sBackend != NULL)
+		kBackends[0]->destroy(sBackend);
+	sBackend = NULL;
 	worker_stop();
 	if (sCarveArea >= 0)
 		delete_area(sCarveArea);
@@ -223,9 +212,8 @@ free_all(void)
 	sCarveArea = sMmioArea = -1;
 	gHost.carve = NULL;
 	gHost.mmio = NULL;
-	free(sFw);
+	psp_free();
 	free(gHost.vbios);
-	sFw = NULL;
 	gHost.vbios = NULL;
 	if (sPci != NULL)
 		put_module(B_PCI_MODULE_NAME);
@@ -268,7 +256,7 @@ init_driver(void)
 		return B_ERROR;
 	}
 	gHost.gate = GATE_CLOSED;
-	report("P1c.0 GPU %04x:%04x rev %02x at %u:%u:%u (load is read-only; write gate"
+	report("P1c.1 GPU %04x:%04x rev %02x at %u:%u:%u (load is read-only; write gate"
 		" closed)\n", gHost.pci.vendor_id, gHost.pci.device_id, gHost.pci.revision,
 		gHost.pci.bus, gHost.pci.device, gHost.pci.function);
 	for (size_t i = 0; i < sizeof(kBackends) / sizeof(kBackends[0]); i++)
@@ -297,14 +285,21 @@ init_driver(void)
 	gHost.mmio_size = bar5Size;
 	map_carve_out();
 
+	uint32 strap = rd(NBIO_STRAP0);
+	gHost.hw_rev_id = STRAP_ATI_REV_ID(strap);
+	report("nbio: RCC_DEV0_EPF0_STRAP0 [0x%05x] 0x%08x -> ATI_REV_ID 0x%x, hw_internal_rev"
+		" (rev_id + 1, soc21.c GC 11.0.1) 0x%x\n", NBIO_STRAP0, strap, gHost.hw_rev_id,
+		gHost.hw_rev_id + 1);
+
 	struct frame_buffer_boot_info* fb = get_boot_item(FRAME_BUFFER_BOOT_INFO, NULL);
-	int64 haikuOff = p1a_haiku_vram_offset(rd, report, sBar0, sBar0Size,
+	sHaikuOff = p1a_haiku_vram_offset(rd, report, sBar0, sBar0Size,
 		fb != NULL ? fb->physical_frame_buffer : 0);
 	struct p1a_gate g;
 	memset(&g, 0, sizeof(g));
-	bool gate = p1a_check_gate(rd, report, sBar0Size, haikuOff, &g);
+	bool gate = p1a_check_gate(rd, report, sBar0Size, sHaikuOff, &g);
 	bool vbios = load_vbios();
-	bool fw = load_firmware();
+	bool fw = psp_prepare();
+	probe_connectors();
 
 	gHost.ops = (dcn_host_ops){
 		.rd32 = host_rd32,
@@ -320,18 +315,106 @@ init_driver(void)
 		.post_event = NULL,
 		.pci_device = gHost.pci.device_id,
 		.pci_revision = gHost.pci.revision,
+		.hw_rev_id = gHost.hw_rev_id,
 		.fb_mc_base = gHost.fb_mc_base,
 		.fb_phys_base = gHost.carve_phys - gHost.carve_vram_off,
 	};
-	report("P1c.0 ready: scanout gate %s, VBIOS %s, firmware %s; backend not created"
-		" (P1c.1b)\n", gate ? "PASS" : "FAIL", vbios ? "ok" : "missing",
-		fw ? "ok" : "missing");
+	sReady = gate && vbios && fw && gHost.carve != NULL;
+	report("P1c.1 ready: scanout gate %s, VBIOS %s, firmware %s; commands selftest,"
+		" dmub, create: %s\n", gate ? "PASS" : "FAIL", vbios ? "ok" : "missing",
+		fw ? "ok" : "missing", sReady ? "allowed" : "REFUSED");
 	return B_OK;
+}
+
+static void
+report_state(const char* s)
+{
+	static char buf[8192];
+	struct p1a_gate g;
+	memset(&g, 0, sizeof(g));
+	if (sBackend != NULL && kBackends[0]->dump(sBackend, buf, sizeof(buf)) == B_OK) {
+		/* report() lines are at most 255 bytes */
+		for (char* l = buf; *l != '\0';) {
+			char* e = strchr(l, '\n');
+			size_t n = e != NULL ? (size_t)(e - l) : strlen(l);
+			report("%s: %.*s\n", s, (int)(n < 230 ? n : 230), l);
+			l += n + (e != NULL);
+		}
+	}
+	report("%s: worker stack high water %u of 131072 bytes; register writes done %u"
+		" refused %u out-of-BAR %u\n", s, worker_stack_high_water(), gHost.writes_done,
+		gHost.writes_dropped, gHost.oob);
+	report("%s: scanout gate after: %s\n", s,
+		p1a_check_gate(rd, report, sBar0Size, sHaikuOff, &g) ? "PASS" : "FAIL");
+}
+
+/* P1c.1a: PSP firmware load, then dmub_srv takes over (no DC) */
+static status_t
+cmd_dmub(void)
+{
+	struct p1a_gate g;
+	memset(&g, 0, sizeof(g));
+	report("--- dmub (P1c.1a)\n");
+	if (!p1a_check_gate(rd, report, sBar0Size, sHaikuOff, &g) || !psp_checks(&g)) {
+		report("dmub: refused: checks failed now (nothing written)\n");
+		return B_NOT_ALLOWED;
+	}
+	status_t st = worker_start();
+	if (st != B_OK)
+		return st;
+	uint32 seq = trace_seq();
+	gHost.gate = GATE_DMUB;
+	st = psp_load_dmcub();
+	if (st == B_OK) {
+		gHost.ops.create_stop = DCN_CREATE_STOP_AFTER_FW;
+		st = kBackends[0]->create(&gHost.ops, &gHost, &sBackend);
+	}
+	gHost.gate = GATE_CLOSED;
+	trace_report(seq, true);
+	report_state("dmub");
+	report("dmub: %s\n", st == B_OK ? "DONE" : "FAILED (no retry; reboot)");
+	return st;
+}
+
+/* P1c.1b: dc_create with only the SMU mailbox open */
+static status_t
+cmd_create(void)
+{
+	report("--- create (P1c.1b)\n");
+	status_t st = worker_start();
+	if (st != B_OK)
+		return st;
+	uint32 seq = trace_seq();
+	gHost.gate = GATE_SMU;
+	gHost.ops.create_stop = DCN_CREATE_STOP_AFTER_CORE;
+	bigtime_t t0 = system_time();
+	st = kBackends[0]->create(&gHost.ops, &gHost, &sBackend);
+	gHost.gate = GATE_CLOSED;
+	report("create: dc_create %s after %lld us\n", st == B_OK ? "returned a dc" : "FAILED",
+		(long long)(system_time() - t0));
+	trace_report(seq, false);
+	report_state("create");
+	if (sBackend != NULL) {
+		uint32 n = kBackends[0]->connector_count(sBackend);
+		for (uint32 i = 0; i < n; i++) {
+			dcn_connector_info ci;
+			if (kBackends[0]->connector_info(sBackend, i, &ci) == B_OK)
+				report("create: connector %u %s kind %u flags 0x%x\n", i, ci.name,
+					ci.kind, ci.flags);
+		}
+	}
+	return st;
 }
 
 EXPORT void
 uninit_driver(void)
 {
+	/* do not leave the PSP pointing at our ring (as P1b) */
+	if (gHost.mmio != NULL) {
+		gHost.gate = GATE_DMUB;
+		psp_ring_stop("unload");
+		gHost.gate = GATE_CLOSED;
+	}
 	free_all();
 }
 
@@ -386,8 +469,37 @@ rdcn_read(void* cookie, off_t pos, void* buf, size_t* len)
 static status_t
 rdcn_write(void* cookie, off_t pos, const void* buf, size_t* len)
 {
-	*len = 0;
-	return B_NOT_ALLOWED;	/* no commands in P1c.0 */
+	char cmd[16];
+	size_t n = *len < sizeof(cmd) - 1 ? *len : sizeof(cmd) - 1;
+	if (user_memcpy(cmd, buf, n) != B_OK) {
+		*len = 0;
+		return B_BAD_ADDRESS;
+	}
+	cmd[n] = '\0';
+	while (n > 0 && (cmd[n - 1] == '\n' || cmd[n - 1] == ' '))
+		cmd[--n] = '\0';
+	if (strcmp(cmd, "selftest") == 0) {
+		worker_selftest();
+		return B_OK;
+	}
+	if (strcmp(cmd, "dmub") != 0 && strcmp(cmd, "create") != 0) {
+		*len = 0;
+		return B_BAD_VALUE;
+	}
+	if (!sReady) {
+		report("%s: refused: load-time checks failed\n", cmd);
+		*len = 0;
+		return B_NOT_ALLOWED;
+	}
+	if (atomic_test_and_set(&sCommandRan, 1, 0) != 0) {
+		report("%s: refused: dmub/create already ran this boot (reboot)\n", cmd);
+		*len = 0;
+		return B_BUSY;
+	}
+	status_t st = strcmp(cmd, "dmub") == 0 ? cmd_dmub() : cmd_create();
+	if (st != B_OK)
+		*len = 0;
+	return st;
 }
 
 static device_hooks sHooks = {

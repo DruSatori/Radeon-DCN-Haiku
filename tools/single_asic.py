@@ -11,7 +11,9 @@
 A semantic edit: each named function's `switch` is found by regex and its
 brace-matched body replaced, so it survives line drift on a new tag. An
 `assert` fails loudly if a function or switch moved (then re-check the site).
-Measured result: 8 files, +17 / -989 lines (DC-SHIM-MEASUREMENT.md section 1).
+Measured: 8 files, +17 / -989 lines (DC-SHIM-MEASUREMENT.md section 1); pruning
+the 3.1.5/3.1.6 arms of dmub_srv.c's DCN31 block (needed once P1c.1a links
+dmub_srv_create) removes 6 more.
 """
 import argparse
 import difflib
@@ -58,8 +60,19 @@ def clk(t):
 def dmub(t):
     m = re.search(r'\tcase DMUB_ASIC_DCN31:.*?\n(?=\tcase DMUB_ASIC_DCN32:)', t, re.S)
     assert m, 'DMUB_ASIC_DCN31 case block not found'
+    blk = m.group(0)
+    # The shared block also names the 3.1.5/3.1.6 register tables (dmub_dcn315.c,
+    # dmub_dcn316.c, not vendored); it links once dmub_srv_create does (P1c.1a).
+    # Keep only the 3.1.4 and 3.1 arms.
+    dead = re.compile(r'\t\t\} else if \(asic == DMUB_ASIC_DCN315\) \{\n.*?(?=\t\t\} else \{\n)',
+                      re.S)
+    assert dead.search(blk), 'DCN315/316 arms of the DCN31 block not found'
+    blk = dead.sub('', blk, count=1)
+    for c in ('\tcase DMUB_ASIC_DCN315:\n', '\tcase DMUB_ASIC_DCN316:\n'):
+        assert c in blk, c
+        blk = blk.replace(c, '')
     return replace_switch(t, r'^static bool dmub_srv_hw_setup', r'switch \(asic\)',
-        'switch (asic) {\n' + m.group(0) + '\tdefault:\n\t\treturn false;\n\t}')
+        'switch (asic) {\n' + blk + '\tdefault:\n\t\treturn false;\n\t}')
 
 
 EDITS = [

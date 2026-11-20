@@ -736,7 +736,7 @@
  const char *dml_get_status_message(enum dm_validation_status status)
 --- a/drivers/gpu/drm/amd/display/dmub/src/dmub_srv.c
 +++ b/drivers/gpu/drm/amd/display/dmub/src/dmub_srv.c
-@@ -213,73 +213,6 @@
+@@ -213,85 +213,12 @@
  	enum dmub_inbox_cmd_interface_type default_inbox_type = DMUB_CMD_INTERFACE_DEFAULT;
  
  	switch (asic) {
@@ -810,7 +810,19 @@
  	case DMUB_ASIC_DCN31:
  	case DMUB_ASIC_DCN31B:
  	case DMUB_ASIC_DCN314:
-@@ -328,258 +261,6 @@
+-	case DMUB_ASIC_DCN315:
+-	case DMUB_ASIC_DCN316:
+ 		if (asic == DMUB_ASIC_DCN314) {
+ 			dmub->regs_dcn31 = &dmub_srv_dcn314_regs;
+ 			funcs->is_psrsu_supported = dmub_dcn314_is_psrsu_supported;
+-		} else if (asic == DMUB_ASIC_DCN315) {
+-			dmub->regs_dcn31 = &dmub_srv_dcn315_regs;
+-		} else if (asic == DMUB_ASIC_DCN316) {
+-			dmub->regs_dcn31 = &dmub_srv_dcn316_regs;
+ 		} else {
+ 			dmub->regs_dcn31 = &dmub_srv_dcn31_regs;
+ 			funcs->is_psrsu_supported = dmub_dcn31_is_psrsu_supported;
+@@ -328,258 +255,6 @@
  
  		break;
  

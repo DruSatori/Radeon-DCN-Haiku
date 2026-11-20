@@ -91,6 +91,13 @@ struct dcn_fw_state {
 
 struct dcn_backend;
 
+/* bring-up staging (plan P1c 8): how far create goes; host policy, set per run */
+enum {
+	DCN_CREATE_FULL = 0,		/* everything (P1c.2 on; not implemented yet) */
+	DCN_CREATE_STOP_AFTER_FW = 1,	/* display firmware up (DMUB), no display core */
+	DCN_CREATE_STOP_AFTER_CORE = 2,	/* display core created, no hardware init */
+};
+
 typedef struct dcn_host_ops {		/* host -> backend */
 	/* BAR5 dword offsets; out of range is reported and returns ~0, never wraps */
 	uint32 (*rd32)(void* h, uint32 dword_off);
@@ -107,6 +114,8 @@ typedef struct dcn_host_ops {		/* host -> backend */
 	bigtime_t (*now_ns)(void);
 	void (*post_event)(void* h, const dcn_event* e);	/* P1e; polled before that */
 	uint16 pci_device, pci_revision;
+	uint32 hw_rev_id;		/* NBIO strap STRAP_ATI_REV_ID (Linux adev->rev_id) */
+	uint32 create_stop;		/* DCN_CREATE_* */
 	uint64 fb_mc_base, fb_phys_base;
 } dcn_host_ops;
 

@@ -17,10 +17,18 @@
 #define DRIVER_NAME	"radeon_dcn"
 #define DEVICE_NAME	"misc/" DRIVER_NAME
 
+/* carve-out (as P1b): 4 MiB of the FB_OFFSET alias at VRAM 64 MiB */
+#define CARVE_OFFSET	(64ull << 20)
+#define CARVE_MAP	(4ull << 20)
+/* DC/DMUB slice [0, 2 MiB): the first allocation (the DMUB bo) lands at 0, where P1b had it */
+#define DC_CARVE_OFF	0
+#define DC_CARVE_SIZE	0x200000	/* PSP buffers start at 0x200000 (psp.c) */
+
 /* write gate stages (plan 8.4) */
 enum {
 	GATE_CLOSED,	/* P1c.0 / 2a: every write dropped, logged, counted */
-	GATE_SMU,	/* P1c.1b: only MP1_SMN_C2PMSG_67/83/91 */
+	GATE_DMUB,	/* P1c.1a: PSP mailbox + DMCUB/DMUIF registers (P1b's set) */
+	GATE_SMU,	/* P1c.1b: only MP1_SMN_C2PMSG_67/83/91, allowlisted messages */
 	GATE_OPEN,	/* P1c.2b: all but the deny list */
 };
 
@@ -36,6 +44,7 @@ struct host {
 	struct dcn_fw_state fw;
 	int gate;
 	uint32 writes_dropped, writes_done, oob;
+	uint32 hw_rev_id;		/* NBIO strap ATI_REV_ID (soc21 adev->rev_id) */
 	dcn_host_ops ops;
 };
 
@@ -47,6 +56,24 @@ size_t report_read(off_t pos, void* buf, size_t len);
 /* trace.c: the only register write path */
 uint32 host_rd32(void* h, uint32 dword);
 void host_wr32(void* h, uint32 dword, uint32 v, const char* who);
+
+uint32 trace_seq(void);
+/* reports the writes since seq: totals, refused per register (with caller), SMU messages */
+void trace_report(uint32 since, bool list);
+
+/* psp.c: the firmware loading phase (P1b S0/S1) */
+struct p1a_gate;
+bool psp_prepare(void);
+bool psp_checks(struct p1a_gate* g);
+status_t psp_load_dmcub(void);
+void psp_ring_stop(const char* s);
+void psp_free(void);
+
+/* probe.c: read-only connector probe (VBIOS object table + DIG/HPD state) */
+void probe_connectors(void);
+
+/* worker.c self-test (P1c.1c, no GPU access) */
+void worker_selftest(void);
 
 /* carve.c: sub-allocator over the DC part of the carve-out mapping */
 void carve_init(uint8* base, uint64 mc, size_t size);

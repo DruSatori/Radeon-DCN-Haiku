@@ -1,0 +1,1 @@
+Build/run on Haiku: gcc -O2 -Wall -I/boot/system/develop/headers/private -o amdgpu_ipdisc amdgpu_ipdisc.c && ./amdgpu_ipdisc -o discovery.bin [-p <carve-out phys base> | -m]   (-m = opt-in MM_INDEX/MM_DATA read; writes MM_INDEX/MM_INDEX_HI only)

@@ -1,0 +1,3 @@
+Build/run on Haiku (read-only; needs /dev/misc/poke and /dev/graphics/framebuffer):
+  gcc -O2 -Wall -I/boot/system/develop/headers/private -o dcn_survey dcn_survey.c && ./dcn_survey
+Exit status: 0 = GATE PASS, 2 = GATE FAIL, 1 = fatal error.

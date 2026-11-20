@@ -1,0 +1,22 @@
+# Build output
+objects*/
+build*/
+*.o
+*.hpkg
+
+# Firmware blobs are fetched, never committed
+firmware/amdgpu/*.bin
+
+# AI agent files — local only, never commit
+CLAUDE.md
+CLAUDE.local.md
+AGENTS.md
+AGENTS.local.md
+GEMINI.md
+.claude/
+.codex/
+.cursor/
+.cursorrules
+.windsurf/
+.aider*
+.mcp.json

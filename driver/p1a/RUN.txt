@@ -1,0 +1,57 @@
+radeon_dcn_p1a: P1a GOP plane flip test. Run these from the dev PC.
+Loading the driver only reads. The flip in step 4 is the only step that writes
+to the GPU: it writes the two HUBP0 surface address registers, and the driver
+writes them back by itself after 5 s.
+
+0. Build check (on the box, read-only)
+   ssh haiku780 'cd ~/radeon_dcn/p1a && make && gcc -O2 -Wall -I/boot/system/develop/headers/private -o p1a_dryrun p1a_dryrun.c && ./p1a_dryrun'
+   Expect "gate PASS", "buffer check PASS", "dry run: flips would be ALLOWED".
+   Stop here if it says REFUSED.
+
+1. Install loose (reversible) and load
+   ssh haiku780 'D=/boot/system/non-packaged/add-ons/kernel/drivers; cp ~/radeon_dcn/p1a/objects.*/radeon_dcn_p1a $D/bin/ && mkdir -p $D/dev/misc && ln -sf ../../bin/radeon_dcn_p1a $D/dev/misc/radeon_dcn_p1a && rescan radeon_dcn_p1a && ls -l /dev/misc/radeon_dcn_p1a'
+
+2. Second terminal: live log (leave it running)
+   ssh haiku780 'tail -f /var/log/syslog | grep radeon_dcn_p1a'
+
+3. Read the load-time report
+   ssh haiku780 'cat /dev/misc/radeon_dcn_p1a'
+   Expect "boot frame buffer: phys 0x7c00000000 1920x1080 depth 32",
+   "BAR0 alias, VRAM offset 0", "gate PASS", the DMCUB windows (REG4, CW3-CW6
+   near VRAM offset 0xffe00000), "buffer check PASS" and "flips ALLOWED".
+   If it says "flips REFUSED", the lines starting with "gate FAIL:" or
+   "buffer FAIL" give the reason. Do not go on to step 4.
+
+4. Flip (watch the panel)
+   ssh haiku780 'echo flip > /dev/misc/radeon_dcn_p1a; echo exit=$?'
+   You should see: the desktop with a 400x200 magenta box with a white
+   border in the middle of the screen for about 5 s, then the normal desktop.
+   The box is drawn on a copy of the desktop made at the moment of the flip,
+   so anything that changes on screen during those 5 s will not show.
+   exit=0 means the hardware confirmed the flip. If the write fails
+   (sh prints an error, exit != 0), the driver has already put the original
+   address back.
+
+5. Read the result (wait at least 6 s after step 4)
+   ssh haiku780 'cat /dev/misc/radeon_dcn_p1a'
+   Expected lines, in order:
+     "flip: saved ADDRESS_HIGH 0x00000080 ADDRESS 0x00000000 ... wrote
+      ADDRESS_HIGH 0x00000080 then ADDRESS 0x02000000 (MC 0x8002000000)"
+     "flip confirmed after N us: EARLIEST_INUSE 0x8002000000"  (N = flip
+      latency, expect < 20000 at 60 Hz)
+     "timer: restored ADDRESS_HIGH 0x00000080 ADDRESS 0x00000000"
+     "timer restore check 0: EARLIEST_INUSE 0x8000000000 ... -> restored"
+   A line with "NOT confirmed" means the hardware did not latch the new
+   address within 100 ms, and the driver restored the original right away.
+   You can repeat step 4. A "flip" sent while the box is still on screen is
+   refused, and the original is restored at once.
+
+6. Uninstall (unloading also restores the address if a flip is still active)
+   ssh haiku780 'D=/boot/system/non-packaged/add-ons/kernel/drivers; rm -f $D/dev/misc/radeon_dcn_p1a $D/bin/radeon_dcn_p1a && rescan radeon_dcn_p1a'
+
+Recovery: if the screen stays wrong (the magenta box stays, or the screen is
+black or garbled), run step 6 over ssh and then reboot:
+   ssh haiku780 'shutdown -r'
+Nothing is written to disk or to persistent GPU state, so a reboot brings back
+the normal GOP frame buffer. If ssh also stops responding, use the power
+button.

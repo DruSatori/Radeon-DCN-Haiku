@@ -194,14 +194,29 @@ Field bits (V, `dcn_3_1_4_sh_mask.h:17479-17488`): `DCSURF_FLIP_CONTROL`: bit0 `
 
 | Stage | What | New code | GPU writes | Exit |
 |---|---|---|---|---|
-| **P1a** flip GOP plane | survey, then flip `PRIMARY_SURFACE_ADDRESS` to our own buffer in the carve-out, hold, restore | ~450 lines C, no shim | 2 dwords x (flip + restore), plus buffer fill | pattern visible, original restored; completion judged by `SURFACE_EARLIEST_INUSE` == requested address and `FLIP_PENDING` == 0 (`SURFACE_INUSE` reads 0 on the live pipe, V survey) |
+| **P1a** flip GOP plane (**DONE 2026-11-20, V hardware**) | survey, then flip `PRIMARY_SURFACE_ADDRESS` to our own buffer in the carve-out, hold, restore | ~450 lines C, no shim | 2 dwords x (flip + restore), plus buffer fill | pattern visible, original restored; completion judged by `SURFACE_EARLIEST_INUSE` == requested address and `FLIP_PENDING` == 0 (`SURFACE_INUSE` reads 0 on the live pipe, V survey) |
 | **P1b** DMUB up | carve-out sub-allocator, vendored `dmub/src` subset, direct load (then PSP route if needed), read fw state, send `DMUB_CMD__NULL` (`dmub_cmd.h:1905`) and one real query | ~800 hand + vendored dmub (~3.5k compiled for 3.1.x) + tiny shim | DMCUB regs, carve-out buffers | `SCRATCH0` shows `dal_fw` + `mailbox_rdy`; command round trip works |
 | **P1c** `dc_create` + `dc_hardware_init`, no modeset | VBIOS from VFCT, atom, cgs, dm_helpers/dm_services, FPU wrapper, big-stack worker; seamless boot flags | shim 6-10k (I), dm-lite 2k | many (hw init), but plane/OTG/DIG untouched when seamless boot applies | links detected, EDID read, native mode listed, scanout unchanged |
 | **P1d** full modeset | `dc_commit_streams` at native mode, our plane, flip loop | dm-lite 1.5k | full display pipeline | test image stable 10 min; flips tear-free |
 | **P1e** IH + MSI | vblank/HPD/DMUB outbox by interrupt | ~1k | IH regs | vblank rate matches mode |
 | **P1f** unload/reload | unload leaves scanout intact or restores GOP | ~300 | restore | survives unload/load |
 
-P1a detail:
+**P1a DONE 2026-11-20 (V hardware).** Code: `driver/p1a/radeon_dcn_p1a.c` (branch `p1a-flip`).
+
+| Item | Result (V) |
+|---|---|
+| In-kernel gate | PASS: boot frame buffer phys `0x7c00000000` = BAR0 alias, VRAM offset 0 |
+| Test buffer | VRAM offset `0x2000000` (MC `0x8002000000`) |
+| Avoided region | DMCUB visible windows REG4/CW3-6 at VRAM `0xffe00000`-`0xffe6ffff` (CW0/CW1 are not visible) |
+| Write | HUBP0 `ADDRESS_HIGH` = `0x80`, then `ADDRESS` = `0x02000000` |
+| Flip | confirmed via `EARLIEST_INUSE` after 2365 us with `FLIP_TYPE` 0 (vsync) |
+| Display | user saw the magenta box on the panel |
+| Restore | 5 s timer wrote `0x80`/`0x0`; `EARLIEST_INUSE` read back `0x8000000000` on the first check |
+| Notes | Haiku keeps its framebuffer graphics driver throughout (expected). A reboot with the misc driver installed booted normally. |
+
+Next: P1b (DMUB up, direct load first).
+
+P1a detail (as planned):
 1. P1a.0 survey (read-only). Dump section 6.1 and 4 registers; read Haiku's `frame_buffer` boot item (physical address, size, pitch; `nv/nvidia_gsp/.../os-haiku.cpp:1162-1190` shows the pattern, per scope). Decide: active pipe = a HUBP with nonzero `PRIMARY_SURFACE_ADDRESS`, `DCHUBP_CNTL` not blanked, its PG domain on, `VMID_SETTINGS_0.VMID == 0`. Compare **VRAM offsets, not raw physical addresses** (V survey: Haiku's fb phys is `0x7c00000000` = BAR0 + 0, a different alias of carve-out offset 0 from the `0x760000000` base): require `mc - (FB_LOCATION_BASE<<24)` == `haiku_fb_phys - BAR0_base` (equivalently `- carve-out base` when the carve-out is addressed directly), and require the surface (`pitch * height`) to fit inside BAR0 so the CPU can map it. If not, stop: the model is wrong.
 2. P1a.1 flip. Pick the new buffer at carve-out offset `align(GOP_end, 2 MiB) + 64 MiB`, never in the top 128 MiB (TMR/discovery live there, V P0: top 64 KiB reads all-ones). Map with `map_physical_memory`, set write-combining (`vm_set_area_memory_type`, per scope N3), copy the GOP image, draw a visible marker, `sfence`. Save `FLIP_CONTROL`, ADDR, ADDR_HIGH. Write HIGH then LOW. Poll up to 100 ms (>= 2 frames at 60 Hz, I). Hold 5 s. Restore HIGH then LOW. Poll. A kernel timer restores unconditionally at 8 s even if the userland tool dies. The ioctl refuses to run twice without an explicit `restore`.
 3. Hang guards: before each batch, read PCI vendor id via the PCI module (device-alive check); read `DOMAINn_PG_STATUS`; never write if a read returned 0xffffffff.

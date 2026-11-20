@@ -6,6 +6,9 @@
  * surface's VRAM offset equals the VRAM offset of Haiku's frame buffer (via
  * its BAR0 or carve-out alias), and the surface fits inside BAR0.
  *
+ * With -d it prints only the P1b.0 DMUB, PSP and ACPI VFCT survey instead
+ * (see the block above dmub_survey()).
+ *
  * Read-only by construction: BAR5, BAR0 and the carve-out are mapped through
  * /dev/misc/poke with B_READ_AREA only. No register, PCI config or memory
  * writes. Haiku's frame buffer is cloned from /dev/graphics/framebuffer
@@ -123,6 +126,9 @@
  * = B_DEVICE_OP_CODES_END + 1, then VESA_CLONE_FRAME_BUFFER */
 #define VESA_CLONE_FRAME_BUFFER	(B_DEVICE_OP_CODES_END + 2)
 
+/* DMCUB window tables and p1a_vram_offset() */
+#include "../../driver/p1a/p1a_gate.h"
+
 /* per-instance byte offsets, from the table above */
 static const uint32 rSurfConfig[4]  = { 0x0ea94, 0x0ee04, 0x0f174, 0x0f4e4 };
 static const uint32 rTiling[4]      = { 0x0ea9c, 0x0ee0c, 0x0f17c, 0x0f4ec };
@@ -228,9 +234,404 @@ same_permille(const volatile uint8* a, const volatile uint8* b, size_t n)
 	return (int)(eq * 1000 / (n / 4));
 }
 
-int
-main(void)
+
+/* ---- -d: P1b.0 DMUB / PSP / VFCT survey (read-only) ----
+ *
+ * register                          dcn_3_1_4_offset.h line   byte
+ * CC_DC_PIPE_DIS                    1784                      0x0d628
+ * DMCUB_INST_FETCH_FAULT_ADDR       2220                      0x0da30
+ * DMCUB_DATA_WRITE_FAULT_ADDR       2222                      0x0da34
+ * DMCUB_SEC_CNTL                    2224                      0x0da38
+ * DMCUB_MEM_CNTL                    2226                      0x0da3c
+ * DMCUB_INBOX0/1, OUTBOX0/1 BASE_ADDRESS/SIZE/WPTR/RPTR
+ *                                   2228-2258                 0x0da40 + 0x10*box + 4*field
+ * DMCUB_SCRATCH0..15                2266-2296                 0x0da8c + 4*n
+ * DMCUB_CNTL                        2298                      0x0dad8
+ * DMCUB_GPINT_DATAIN0/1, DATAOUT    2300/2302/2304            0x0dadc 0x0dae0 0x0dae4
+ * DMCUB_UNDEFINED_ADDRESS_FAULT_ADDR 2306                     0x0dae8
+ * DMCUB_TIMER_CURRENT               2312                      0x0daf4
+ * DMCUB_CNTL2                       2316                      0x0db00
+ * DMCUB_REGIONr / REGION3_CWw       see driver/p1a/p1a_gate.h
+ * MP0_SMN_C2PMSG_33/35/36           mp_13_0_4_offset.h:33/37/39   0x58184 0x5818c 0x58190
+ * MP0_SMN_C2PMSG_64/67/69/70/71     mp_13_0_4_offset.h:95/101/105/107/109
+ *                                   0x58200 0x5820c 0x58214 0x58218 0x5821c
+ * MP0_SMN_C2PMSG_81                 mp_13_0_4_offset.h:129    0x58244
+ *
+ * Fields (dcn_3_1_4_sh_mask.h): CC_DC_PIPE_DIS.DC_DMCUB_ENABLE bit 16
+ * (:10305); DMCUB_CNTL ENABLE bit 16, TRACEPORT_EN bit 19, PWAIT_MODE_STATUS
+ * bit 20 (:14566-14569); DMCUB_CNTL2 SOFT_RESET bit 0 (:14600); DMCUB_SEC_CNTL
+ * MEM_UNIT_ID 13:8, SEC_RESET bit 16, AUTO_RESET_STATUS bit 20,
+ * SEC_RESET_STATUS bit 21 (:14440-14444).
+ * SCRATCH0 = union dmub_fw_boot_status, SCRATCH5 = union dmub_lvtma_status,
+ * SCRATCH14 = union dmub_fw_boot_options (dmub/inc/dmub_cmd.h:1101-1145,
+ * 1222-1252; dmub_dcn31.c:355-369), SCRATCH7 = GPINT response
+ * (dmub_dcn31.c:335-338), SCRATCH15 = psp_version written by reset_release
+ * (dmub_dcn31.c:152). GPINT_DATAIN = union dmub_gpint_data_register: param
+ * 15:0, command 27:16, status 31:28 (dmub_cmd.h:1499-1505).
+ * DMCUB-side window bases: CW0 0x60000000 inst, CW1 0x61000000 stack, CW2 =
+ * CW0 + inst size (bss/data), CW3 0x63000000 VBIOS, CW4 0x64000000 mailbox
+ * (inbox1 then outbox1), CW5 0x65000000 tracebuffer, CW6 0x66000000 fw
+ * state, REGION5 0xA0000000 = outbox0 over the tracebuffer, REGION6
+ * 0xC0000000 shared state (dmub_srv.c:81-89, 845-918).
+ */
+#define DMCUB_INST_FETCH_FAULT_ADDR	0x0da30
+#define DMCUB_DATA_WRITE_FAULT_ADDR	0x0da34
+#define DMCUB_SEC_CNTL			0x0da38
+#define DMCUB_MEM_CNTL			0x0da3c
+#define DMCUB_BOX(box, field)		(0x0da40 + (box) * 0x10 + (field) * 4)
+#define DMCUB_SCRATCH(n)		(0x0da8c + (n) * 4)
+#define DMCUB_CNTL			0x0dad8
+#define DMCUB_GPINT_DATAIN0		0x0dadc
+#define DMCUB_GPINT_DATAIN1		0x0dae0
+#define DMCUB_GPINT_DATAOUT		0x0dae4
+#define DMCUB_UNDEFINED_ADDRESS_FAULT	0x0dae8
+#define DMCUB_TIMER_CURRENT		0x0daf4
+#define DMCUB_CNTL2			0x0db00
+#define CC_DC_PIPE_DIS			0x0d628
+#define MP0_C2PMSG_36			0x58190
+#define MP0_C2PMSG_67			0x5820c
+#define MP0_C2PMSG_69			0x58214
+#define MP0_C2PMSG_70			0x58218
+#define MP0_C2PMSG_71			0x5821c
+#define DMUB_FW_META_MAGIC		0x444d5542	/* dmub_cmd.h:1008 */
+
+static const char*
+bit(uint32 v, int b)
 {
+	return v == 0xffffffff ? "?" : (v >> b) & 1 ? "1" : "0";
+}
+
+static void
+print_bits(uint32 v, const char* const* names, int n)
+{
+	if (v == 0xffffffff) {
+		printf("    UNKNOWN (all-ones)\n");
+		return;
+	}
+	printf("   ");
+	for (int i = 0; i < n; i++)
+		printf(" %s=%u", names[i], (v >> i) & 1);
+	printf("\n");
+}
+
+/* first words of a VRAM window (via the carve-out alias) and a meta search */
+static void
+peek_vram(const struct p1a_gate* g, const char* name, uint64 voff, uint64 size)
+{
+	if (size > 0x40000)
+		size = 0x40000;
+	const volatile uint32* p = (const volatile uint32*)map_ro(g->fbOffset + voff,
+		size, "dcn_survey dmub win");
+	if (p == NULL) {
+		printf("    %s: cannot map phys 0x%llx\n", name,
+			(unsigned long long)(g->fbOffset + voff));
+		return;
+	}
+	uint32 ones = 0, zeros = 0;
+	for (uint64 i = 0; i < size / 4; i++) {
+		ones += p[i] == 0xffffffff;
+		zeros += p[i] == 0;
+	}
+	printf("    %s @phys 0x%llx: %08x %08x %08x %08x  (%u all-ones, %u zero of"
+		" %llu dwords)\n", name, (unsigned long long)(g->fbOffset + voff), p[0],
+		p[1], p[2], p[3], ones, zeros, (unsigned long long)(size / 4));
+	if ((p[0] & 0xffff) == 0xaa55)
+		printf("    %s: starts with 0x55 0xAA (PCI option ROM / VBIOS image)\n",
+			name);
+	for (uint64 i = 0; i + 4 <= size / 4; i++)
+		if (p[i] == DMUB_FW_META_MAGIC)
+			printf("    %s: DMUB meta magic at +0x%llx: fw_region_size 0x%x"
+				" trace_buffer_size 0x%x fw_version 0x%08x\n", name,
+				(unsigned long long)(i * 4), p[i + 1], p[i + 2], p[i + 3]);
+}
+
+/* ACPI VFCT via RSDP -> XSDT; the RSDP address comes from the syslog */
+static void
+vfct_survey(const pci_info* pi)
+{
+	printf("\n[ACPI VFCT]\n");
+	FILE* f = fopen("/var/log/syslog", "r");
+	char line[256];
+	unsigned long long rsdp = 0;
+	while (f != NULL && fgets(line, sizeof(line), f) != NULL) {
+		const char* s = strstr(line, "found rsdp at 0x");
+		if (s != NULL)
+			rsdp = strtoull(s + 14, NULL, 16);
+	}
+	if (f != NULL)
+		fclose(f);
+	if (rsdp == 0) {
+		printf("  RSDP address not found in /var/log/syslog: VFCT UNKNOWN\n");
+		return;
+	}
+	const volatile uint8* r = map_ro(rsdp, 36, "dcn_survey rsdp");
+	if (r == NULL || memcmp((const void*)r, "RSD PTR ", 8) != 0 || r[15] < 2) {
+		printf("  RSDP at 0x%llx (from syslog) invalid: VFCT UNKNOWN\n", rsdp);
+		return;
+	}
+	uint64 xsdt = *(const volatile uint64*)(r + 24);
+	const volatile uint8* x = map_ro(xsdt, 36, "dcn_survey xsdt hdr");
+	uint32 xlen = x != NULL ? *(const volatile uint32*)(x + 4) : 0;
+	if (x == NULL || memcmp((const void*)x, "XSDT", 4) != 0 || xlen < 36) {
+		printf("  XSDT at 0x%llx invalid: VFCT UNKNOWN\n", (unsigned long long)xsdt);
+		return;
+	}
+	x = map_ro(xsdt, xlen, "dcn_survey xsdt");
+	printf("  RSDP 0x%llx (syslog) -> XSDT 0x%llx, %u entries\n", rsdp,
+		(unsigned long long)xsdt, (xlen - 36) / 8);
+	for (uint32 o = 36; x != NULL && o + 8 <= xlen; o += 8) {
+		uint64 t = *(const volatile uint64*)(x + o);
+		const volatile uint8* h = map_ro(t, 36, "dcn_survey acpi hdr");
+		if (h == NULL || memcmp((const void*)h, "VFCT", 4) != 0)
+			continue;
+		uint32 len = *(const volatile uint32*)(h + 4);
+		const volatile uint8* v = map_ro(t, len, "dcn_survey vfct");
+		uint8 sum = 0;
+		for (uint32 i = 0; v != NULL && i < len; i++)
+			sum += v[i];
+		printf("  VFCT at phys 0x%llx length 0x%x checksum %s\n",
+			(unsigned long long)t, len, sum == 0 ? "ok" : "BAD");
+		if (v == NULL || len < 0x4c)
+			return;
+		/* UEFI_ACPI_VFCT / VFCT_IMAGE_HEADER, include/atombios.h:9272-9296 */
+		for (uint32 off = *(const volatile uint32*)(v + 0x34); off + 0x1c <= len;) {
+			const volatile uint8* ih = v + off;
+			uint32 ilen = *(const volatile uint32*)(ih + 0x18);
+			printf("  image @+0x%x: PCI %u:%u:%u %04x:%04x rev %u length 0x%x%s",
+				off, *(const volatile uint32*)ih, *(const volatile uint32*)(ih + 4),
+				*(const volatile uint32*)(ih + 8), *(const volatile uint16*)(ih + 12),
+				*(const volatile uint16*)(ih + 14), *(const volatile uint32*)(ih + 0x14),
+				ilen, *(const volatile uint16*)(ih + 12) == pi->vendor_id
+					&& *(const volatile uint16*)(ih + 14) == pi->device_id
+					? " (this GPU)" : "");
+			if (ilen == 0 || off + 0x1c + ilen > len) {
+				printf(" (truncated or empty)\n");
+				break;
+			}
+			printf(", ROM sig %02x %02x\n", ih[0x1c], ih[0x1d]);
+			off += 0x1c + ilen;
+		}
+		return;
+	}
+	printf("  no VFCT entry in the XSDT\n");
+}
+
+static void
+dmub_survey(const pci_info* pi)
+{
+	struct p1a_gate g;
+	memset(&g, 0, sizeof(g));
+	g.fbStart = HI24(rd(MMMC_VM_FB_LOCATION_BASE));
+	g.fbEnd = HI24(rd(MMMC_VM_FB_LOCATION_TOP)) | 0xffffff;
+	g.fbOffset = HI24(rd(MMMC_VM_FB_OFFSET));
+	g.vramSize = g.fbEnd - g.fbStart + 1;
+
+	printf("\n[DMUB]\n");
+	uint32 pipeDis = dump("CC_DC_PIPE_DIS", CC_DC_PIPE_DIS);
+	uint32 cntl = dump("DMCUB_CNTL", DMCUB_CNTL);
+	uint32 cntl2 = dump("DMCUB_CNTL2", DMCUB_CNTL2);
+	uint32 sec = dump("DMCUB_SEC_CNTL", DMCUB_SEC_CNTL);
+	dump("DMCUB_MEM_CNTL", DMCUB_MEM_CNTL);
+	printf("  DMCUB_ENABLE=%s TRACEPORT_EN=%s PWAIT_MODE_STATUS=%s SOFT_RESET=%s"
+		" SEC_RESET=%s SEC_RESET_STATUS=%s AUTO_RESET_STATUS=%s MEM_UNIT_ID=0x%x\n",
+		bit(cntl, 16), bit(cntl, 19), bit(cntl, 20), bit(cntl2, 0), bit(sec, 16),
+		bit(sec, 21), bit(sec, 20), (sec >> 8) & 0x3f);
+	dump("DMCUB_UNDEFINED_ADDRESS_FAULT_ADDR", DMCUB_UNDEFINED_ADDRESS_FAULT);
+	dump("DMCUB_INST_FETCH_FAULT_ADDR", DMCUB_INST_FETCH_FAULT_ADDR);
+	dump("DMCUB_DATA_WRITE_FAULT_ADDR", DMCUB_DATA_WRITE_FAULT_ADDR);
+
+	uint32 s[16];
+	for (int n = 0; n < 16; n++) {
+		char name[24];
+		snprintf(name, sizeof(name), "DMCUB_SCRATCH%d", n);
+		s[n] = dump(name, DMCUB_SCRATCH(n));
+	}
+	static const char* const bootStatus[] = { "dal_fw", "mailbox_rdy",
+		"optimized_init_done", "restore_required", "defer_load", "fams_enabled",
+		"detection_required", "hw_power_init_done", "ono_regions_enabled" };
+	static const char* const lvtma[] = { "psp_ok", "edp_on" };
+	static const char* const bootOpt[] = { "pemu_env", "fpga_env",
+		"optimized_init", "skip_phy_access", "disable_clk_gate",
+		"skip_phy_init_panel_sequence", "z10_disable", "enable_dpia",
+		"invalid_vbios_data", "dpia_supported", "sel_mux_phy_c_d_phy_f_g",
+		"power_optimization", "diag_env", "gpint_scratch8" };
+	printf("  SCRATCH0 boot status (dmub_cmd.h:1101):\n");
+	print_bits(s[0], bootStatus, 9);
+	printf("  SCRATCH5 LVTMA status (dmub_cmd.h:1132):\n");
+	print_bits(s[5], lvtma, 2);
+	printf("  SCRATCH14 boot options (dmub_cmd.h:1222, low 14 bits):\n");
+	print_bits(s[14], bootOpt, 14);
+	printf("  SCRATCH7 GPINT response 0x%08x%s; SCRATCH15 psp_version 0x%08x\n",
+		s[7], s[7] == 0xdeaddead ? " (STOP_FW_RESPONSE: halted)" : "", s[15]);
+
+	uint32 gp0 = dump("DMCUB_GPINT_DATAIN0", DMCUB_GPINT_DATAIN0);
+	uint32 gp1 = dump("DMCUB_GPINT_DATAIN1", DMCUB_GPINT_DATAIN1);
+	dump("DMCUB_GPINT_DATAOUT", DMCUB_GPINT_DATAOUT);
+	printf("  GPINT_DATAIN0 status %u cmd %u param 0x%04x; DATAIN1 status %u"
+		" cmd %u param 0x%04x\n", gp0 >> 28, (gp0 >> 16) & 0xfff, gp0 & 0xffff,
+		gp1 >> 28, (gp1 >> 16) & 0xfff, gp1 & 0xffff);
+
+	static const char* const boxName[] = { "INBOX0", "INBOX1", "OUTBOX0",
+		"OUTBOX1" };
+	uint32 box[4][4];
+	for (int b = 0; b < 4; b++) {
+		static const char* const field[] = { "BASE_ADDRESS", "SIZE", "WPTR",
+			"RPTR" };
+		for (int fi = 0; fi < 4; fi++) {
+			char name[40];
+			snprintf(name, sizeof(name), "DMCUB_%s_%s", boxName[b], field[fi]);
+			box[b][fi] = dump(name, DMCUB_BOX(b, fi));
+		}
+	}
+
+	uint32 t0 = rd(DMCUB_TIMER_CURRENT);
+	snooze(10000);
+	uint32 t1 = rd(DMCUB_TIMER_CURRENT);
+	printf("  DMCUB_TIMER_CURRENT [0x%05x] = 0x%08x, 10 ms later 0x%08x: %s\n",
+		DMCUB_TIMER_CURRENT, t0, t1, t0 == 0xffffffff || t1 == 0xffffffff
+			? "UNKNOWN (all-ones)" : t0 != t1 ? "ticking" : "NOT ticking");
+
+	/* windows: DMCUB address range -> VRAM offset */
+	printf("  windows (DMCUB address -> MC/phys -> VRAM offset):\n");
+	static const char* const cwUse[8] = { "inst_const", "stack", "bss/data",
+		"VBIOS", "mailbox (inbox1+outbox1)", "tracebuffer", "fw_state", "-" };
+	uint32 cwBase[8], cwTop[8];
+	int64 cwVram[8];
+	for (int w = 0; w < 8; w++) {
+		cwBase[w] = rd(DMCUB_CW_BASE(w));
+		cwTop[w] = rd(DMCUB_CW_TOP(w));
+		uint32 o = rd(DMCUB_CW_OFFSET(w)), oh = rd(DMCUB_CW_OFFSET(w) + 4);
+		uint64 a = (uint64)(oh & 0xffff) << 32 | o;
+		cwVram[w] = (cwTop[w] >> 31) ? p1a_vram_offset(&g, a) : -1;
+		printf("    CW%d %-24s BASE 0x%08x TOP 0x%08x OFFSET 0x%04x_%08x %s", w,
+			cwUse[w], cwBase[w], cwTop[w], oh, o,
+			cwTop[w] == 0xffffffff ? "UNKNOWN" : (cwTop[w] >> 31) ? "enabled"
+				: "disabled");
+		if (cwTop[w] >> 31 && cwTop[w] != 0xffffffff)
+			printf(" -> %s 0x%llx, 0x%x bytes", cwVram[w] < 0 ? "not VRAM, addr"
+				: "VRAM offset", (unsigned long long)(cwVram[w] < 0 ? a
+					: (uint64)cwVram[w]),
+				(cwTop[w] & 0x1fffffff) - (cwBase[w] & 0x1fffffff) + 1);
+		printf("\n");
+	}
+	static const char* const regUse[7] = { "?", "?", "?", "? (not set by Linux"
+		" dcn31)", "outbox0 over tracebuffer", "shared state", "?" };
+	int64 regVram[7];
+	for (int i = 0; i < 7; i++) {
+		uint32 o = rd(kDmcubRegionOffset[i]), oh = rd(kDmcubRegionOffset[i] + 4);
+		uint32 t = rd(kDmcubRegionTop[i]);
+		uint64 a = (uint64)(oh & 0xffff) << 32 | o;
+		regVram[i] = (t >> 31) ? p1a_vram_offset(&g, a) : -1;
+		printf("    REGION%u %-24s TOP 0x%08x OFFSET 0x%04x_%08x %s",
+			kDmcubRegion[i], regUse[i], t, oh, o, t == 0xffffffff ? "UNKNOWN"
+				: (t >> 31) ? "enabled" : "disabled");
+		if (t >> 31 && t != 0xffffffff)
+			printf(" -> %s 0x%llx, 0x%x bytes", regVram[i] < 0
+				? "not VRAM, addr" : "VRAM offset", (unsigned long long)
+				(regVram[i] < 0 ? a : (uint64)regVram[i]), (t & 0x1fffffff) + 1);
+		printf("\n");
+	}
+	/*
+	 * DMCUB address space: region r = addr >> 29 (REGION5 0xA0000000, REGION6
+	 * 0xC0000000, REGION3 CWs 0x6xxxxxxx; dmub_srv.c:81-89). The window
+	 * registers hold the low 29 bits (BASE/TOP masks 0x1FFFFFFF).
+	 */
+	for (int b = 0; b < 4; b++) {
+		uint32 a = box[b][0], r = a >> 29, lo = a & 0x1fffffff;
+		int64 v = -1;
+		char where[32] = "no enabled window";
+		for (int w = 0; r == 3 && w < 8; w++)
+			if ((cwTop[w] >> 31) && cwTop[w] != 0xffffffff
+				&& lo >= (cwBase[w] & 0x1fffffff) && lo <= (cwTop[w] & 0x1fffffff)) {
+				snprintf(where, sizeof(where), "CW%d", w);
+				v = cwVram[w] < 0 ? -1 : cwVram[w] + lo - (cwBase[w] & 0x1fffffff);
+			}
+		for (int i = 0; r != 3 && i < 7; i++) {
+			uint32 t = rd(kDmcubRegionTop[i]);
+			if (kDmcubRegion[i] == r && (t >> 31) && t != 0xffffffff
+				&& lo <= (t & 0x1fffffff)) {
+				snprintf(where, sizeof(where), "REGION%u", r);
+				v = regVram[i] < 0 ? -1 : regVram[i] + lo;
+			}
+		}
+		printf("    %s ring at DMCUB 0x%08x size 0x%x wptr 0x%x rptr 0x%x -> %s",
+			boxName[b], a, box[b][1], box[b][2], box[b][3],
+			box[b][1] == 0 ? "not configured" : where);
+		if (box[b][1] != 0 && v >= 0)
+			printf(", VRAM offset 0x%llx", (unsigned long long)v);
+		printf("\n");
+	}
+	printf("  window contents (read-only, carve-out alias):\n");
+	for (int w = 0; w < 8; w++)
+		if (cwVram[w] >= 0) {
+			char name[8];
+			snprintf(name, sizeof(name), "CW%d", w);
+			peek_vram(&g, name, cwVram[w],
+				(cwTop[w] & 0x1fffffff) - (cwBase[w] & 0x1fffffff) + 1);
+		}
+	for (int i = 0; i < 7; i++)
+		if (regVram[i] >= 0) {
+			char name[12];
+			snprintf(name, sizeof(name), "REGION%u", kDmcubRegion[i]);
+			peek_vram(&g, name, regVram[i],
+				(uint64)(rd(kDmcubRegionTop[i]) & 0x1fffffff) + 1);
+		}
+
+	/* dmub_dcn31_is_supported / is_hw_init (dmub_dcn31.c:293-311) */
+	int supported = pipeDis != 0xffffffff && (pipeDis >> 16) & 1;
+	int hwInit = cntl != 0xffffffff && s[0] != 0xffffffff && (cntl >> 16) & 1
+		&& (s[0] & 1);
+	printf("  is_supported (CC_DC_PIPE_DIS.DC_DMCUB_ENABLE) = %d\n", supported);
+	printf("  is_hw_init (DMCUB_ENABLE && SCRATCH0.dal_fw) = %d\n", hwInit);
+	if (!supported)
+		printf("  Linux dm_dmub_hw_init: \"DMUB unsupported on ASIC\", returns"
+			" without touching DMUB (amdgpu_dm_dmub.c:204-207)\n");
+	else
+		printf("  Linux dm_dmub_hw_init: always calls dmub_srv_hw_reset first"
+			" (amdgpu_dm_dmub.c:209-212); dmub_dcn31_reset: SOFT_RESET=%s, so %s;"
+			" DMCUB_ENABLE=%s, so %s (dmub_dcn31.c:82-140). Then a fresh load:"
+			" copy fw, set windows, reset_release.\n",
+			bit(cntl2, 0), (cntl2 & 1) ? "no STOP_FW GPINT"
+				: "GPINT STOP_FW, wait for ack, SCRATCH7=0xDEADDEAD, PWAIT",
+			bit(cntl, 16), (cntl >> 16) & 1
+				? "SOFT_RESET=1, DMUIF reset, ENABLE=0" : "no core reset");
+
+	printf("\n[PSP]\n");
+	uint32 c33 = dump("MP0_SMN_C2PMSG_33", MP0_C2PMSG_33);
+	uint32 c35 = dump("MP0_SMN_C2PMSG_35", MP0_C2PMSG_35);
+	uint32 c36 = dump("MP0_SMN_C2PMSG_36", MP0_C2PMSG_36);
+	uint32 c64 = dump("MP0_SMN_C2PMSG_64", MP0_C2PMSG_64);
+	uint32 c67 = dump("MP0_SMN_C2PMSG_67", MP0_C2PMSG_67);
+	uint32 c69 = dump("MP0_SMN_C2PMSG_69", MP0_C2PMSG_69);
+	uint32 c70 = dump("MP0_SMN_C2PMSG_70", MP0_C2PMSG_70);
+	uint32 c71 = dump("MP0_SMN_C2PMSG_71", MP0_C2PMSG_71);
+	uint32 c81 = dump("MP0_SMN_C2PMSG_81", MP0_C2PMSG_81);
+#define PSP_U(v, txt) ((v) == 0xffffffff ? "UNKNOWN (all-ones)" : (txt))
+	printf("  IFWI init (C2PMSG_33 bit 31, amdgpu_discovery.c): %s\n",
+		PSP_U(c33, c33 >> 31 ? "set" : "clear"));
+	printf("  sOS alive (C2PMSG_81 != 0, psp_v13_0_4.c:66-68): %s\n",
+		PSP_U(c81, c81 ? "yes" : "no"));
+	printf("  bootloader ready (C2PMSG_35 bit 31, psp_v13_0_4.c:80-83): %s\n",
+		PSP_U(c35, c35 >> 31 ? "yes" : "no"));
+	printf("  C2PMSG_36 bootloader fw address (MC >> 20, psp_v13_0_4.c:115): %s\n",
+		PSP_U(c36, "see raw value"));
+	printf("  sOS ring-ready (C2PMSG_64 bit 31, MBOX_TOS_READY_FLAG,"
+		" amdgpu_psp.h:57, psp_v13_0_4.c:259-261): %s; status/cmd 0x%x\n",
+		PSP_U(c64, c64 >> 31 ? "yes" : "no"), c64 & 0x7fffffff);
+	printf("  ring: C2PMSG_69/70 address 0x%08x_%08x, C2PMSG_71 size 0x%x, C2PMSG_67"
+		" wptr 0x%x (psp_v13_0_4.c:267-279, 319) -> %s\n", c70, c69, c71, c67,
+		c69 == 0xffffffff || c70 == 0xffffffff || c71 == 0xffffffff
+			? "UNKNOWN (all-ones)" : (c69 | c70 | c71) ? "a ring was created"
+				: "no ring registered");
+	vfct_survey(pi);
+}
+
+int
+main(int argc, char** argv)
+{
+	int dmubMode = argc == 2 && strcmp(argv[1], "-d") == 0;
+	if (argc > 1 && !dmubMode)
+		die("usage: dcn_survey [-d]");
 	sPoke = open(POKE_DEVICE_FULLNAME, O_RDONLY);
 	if (sPoke < 0)
 		die("cannot open " POKE_DEVICE_FULLNAME);
@@ -268,6 +669,10 @@ main(void)
 	sMmio = map_ro(bar5, bar5Size, "dcn_survey mmio");
 	if (sMmio == NULL)
 		die("cannot map BAR5");
+	if (dmubMode) {
+		dmub_survey(&pi);
+		return 0;
+	}
 
 	/* ---- PSP ---- */
 	printf("\n[MP0 / PSP]\n");

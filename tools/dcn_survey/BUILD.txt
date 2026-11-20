@@ -1,3 +1,5 @@
-Build/run on Haiku (read-only; needs /dev/misc/poke and /dev/graphics/framebuffer):
-  gcc -O2 -Wall -I/boot/system/develop/headers/private -o dcn_survey dcn_survey.c && ./dcn_survey
-Exit status: 0 = GATE PASS, 2 = GATE FAIL, 1 = fatal error.
+Build/run on Haiku from the repo root (read-only; needs /dev/misc/poke and /dev/graphics/framebuffer; -d also reads /var/log/syslog):
+  gcc -O2 -Wall -I/boot/system/develop/headers/private -o dcn_survey tools/dcn_survey/dcn_survey.c && ./dcn_survey [-d]
+  (dcn_survey.c includes ../../driver/p1a/p1a_gate.h)
+Exit status: 0 = GATE PASS (or -d done), 2 = GATE FAIL, 1 = fatal error.
+-d prints only the P1b.0 DMUB / PSP / ACPI VFCT survey.

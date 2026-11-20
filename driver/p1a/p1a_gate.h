@@ -128,7 +128,7 @@ struct p1a_gate {
  * alias or the carve-out alias (MMHUB FB_OFFSET, FB aperture size); -1 if
  * neither or unknown (phys == 0).
  */
-static int64
+static inline int64
 p1a_haiku_vram_offset(p1a_rd rd, p1a_log log, uint64 bar0, uint64 bar0Size,
 	uint64 phys)
 {
@@ -151,7 +151,7 @@ p1a_haiku_vram_offset(p1a_rd rd, p1a_log log, uint64 bar0, uint64 bar0Size,
 	return off;
 }
 
-static uint64
+static inline uint64
 p1a_earliest(p1a_rd rd)
 {
 	return (uint64)(rd(HUBP0_EARLIEST_INUSE_HIGH) & 0xffff) << 32
@@ -164,7 +164,7 @@ p1a_earliest(p1a_rd rd)
  * in BAR0, no flip pending, EARLIEST_INUSE == the programmed address.
  * haikuOff < 0 means Haiku's frame buffer VRAM offset is unknown.
  */
-static int
+static inline int
 p1a_check_gate(p1a_rd rd, p1a_log log, uint64 bar0Size, int64 haikuOff,
 	struct p1a_gate* g)
 {
@@ -256,7 +256,7 @@ p1a_check_gate(p1a_rd rd, p1a_log log, uint64 bar0Size, int64 haikuOff,
 }
 
 /* VRAM offset of a DMCUB window start, or -1 if the address is not in VRAM */
-static int64
+static inline int64
 p1a_vram_offset(const struct p1a_gate* g, uint64 a)
 {
 	if (a >= g->fbStart && a <= g->fbEnd)
@@ -267,7 +267,7 @@ p1a_vram_offset(const struct p1a_gate* g, uint64 a)
 }
 
 /* returns 1 if the window is safe w.r.t. [bufOff, bufOff + len) */
-static int
+static inline int
 p1a_window_ok(const struct p1a_gate* g, p1a_log log, const char* name,
 	uint64 start, uint64 size, uint32 topReg, uint64 bufOff, uint64 len)
 {
@@ -289,7 +289,7 @@ p1a_window_ok(const struct p1a_gate* g, p1a_log log, const char* name,
  * page aligned, past the GOP surface, inside BAR0, below the reserved top of
  * VRAM, and outside every enabled DMCUB window.
  */
-static int
+static inline int
 p1a_check_buffer(p1a_rd rd, p1a_log log, const struct p1a_gate* g,
 	uint64 bar0Size, uint64* _bufOff)
 {

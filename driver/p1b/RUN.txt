@@ -1,0 +1,105 @@
+radeon_dcn_p1b: P1b.2 DMUB load through the PSP. Run these from the dev PC.
+Loading the driver only reads (BAR5 registers, firmware files, ACPI VFCT).
+Step 4 is the only step that writes to the GPU: it creates a PSP ring, sets
+up a TMR, has the PSP load the DMCUB firmware, then restarts the DMCUB the way
+Linux's dm_dmub_hw_init does. The DMUB/PSP buffers are written through the
+carve-out alias (phys 0x764000000 = MMHUB FB_OFFSET << 24 + 64 MiB, uncached),
+never through BAR0. The TMR is at VRAM 128 MiB and is never mapped by us.
+
+0. Reboot first: P1b.1 left the DMCUB held in reset, and only a reboot brings
+   back the VBIOS DMUB. Wait for the desktop, then build (read-only):
+   ssh haiku780 'shutdown -r'
+   scp driver/p1a/p1a_gate.h haiku780:radeon_dcn/p1a/
+   scp driver/p1b/Makefile driver/p1b/radeon_dcn_p1b.c driver/p1b/p1b_parsecheck.c haiku780:radeon_dcn/p1b/
+   ssh haiku780 'cd ~/radeon_dcn/p1b && make && gcc -w -I/boot/system/develop/headers/private/kernel -o p1b_parsecheck p1b_parsecheck.c && ./p1b_parsecheck | tail -1'
+   Expect no warnings and "parsecheck PASS: fw_inst_size 0x556a0 fb_size
+   0x130000 psp inst 0x558a0 toc 0x900".
+
+1. Install loose (reversible until step 4); devfs picks it up on first open
+   ssh haiku780 'D=/boot/system/non-packaged/add-ons/kernel/drivers; cp ~/radeon_dcn/p1b/objects.*/radeon_dcn_p1b $D/bin/ && mkdir -p $D/dev/misc && ln -sf ../../bin/radeon_dcn_p1b $D/dev/misc/radeon_dcn_p1b && ls -l /dev/misc/radeon_dcn_p1b'
+
+2. Second terminal: live log (leave it running; the last line shows the step
+   if the box hangs)
+   ssh haiku780 'tail -f /var/log/syslog | grep radeon_dcn_p1b'
+
+3. Read the load-time report
+   ssh haiku780 'cat /dev/misc/radeon_dcn_p1b'
+   Expect, in order:
+     "carve-out: FB_OFFSET 0x00000760 -> bo phys 0x764000000 ... uncached: mapped"
+     "S0.fw: ... ucode_version 0x08006500 ... inst_const_bytes 0x558a0 bss_data_bytes 0x0"
+     "S0.fw: meta at file offset 0x5585c: ... fw_inst_size 0x556a0"
+     "S0.vfct: VBIOS 0x4200 bytes, 55 AA, ATOM header at 0x...: OK"
+     "S0.toc: ... size_bytes 0xa00 v1.0 ucode_version 0xb ucode_size 0x900 array_offset 0x100"
+     "gate PASS"; the GOP DMCUB windows (REG4, CW3-CW6 near VRAM 0xffe00000)
+     checked against "our buffers" and "TMR (max)";
+     "S0.psp: C2PMSG_81 0x... (sOS alive), C2PMSG_64 0x80c00000 (ring-ready
+      yes), C2PMSG_67 0x0 69 0x00000000 70 0x00000000 71 0x0";
+     "S0: CC_DC_PIPE_DIS ... DC_DMCUB_ENABLE=1";
+     "S0: DMCUB_CNTL 0x001900c6 ENABLE=1, SCRATCH0 0x00000002 dal_fw=0 mailbox_rdy=1";
+     "S0.regions: bo at VRAM 0x4000000 ... fb_size 0x130000", the 12 regions,
+     "S0.regions: PSP fw_pri VRAM 0x4200000 ... TMR at VRAM 0x8000000 ...";
+     then "load ALLOWED".
+   If it says "load REFUSED", the lines with "FAIL" give the reason. Stop.
+
+4. Load (watch the monitor; the GOP picture should stay up)
+   ssh haiku780 'echo load > /dev/misc/radeon_dcn_p1b; echo exit=$?'
+   exit=0 means every step passed. It takes up to a few seconds.
+
+5. Read the result
+   ssh haiku780 'cat /dev/misc/radeon_dcn_p1b'
+   Every write line is "Sx Wnn REG [off] old -> new, reads now (cite)";
+   "DID NOT STICK" on any of them stops the load. Expected after
+   "--- load requested":
+     S1.fw_buf: DMCUB fw_buf 0x558a0 bytes copied, fence and ring zeroed,
+       read back ok.
+     S1.ring: "sOS ready for ring creation: ok", C2PMSG_69 0x04300000,
+       C2PMSG_70 0x00000080, C2PMSG_71 0x00001000, C2PMSG_64 0x00020000
+       "(not verified)", "ring create response ...: ok".
+     S1.toc: fw_pri cleared, TOC 0x900 bytes copied, "cmd_id 0x20 ...",
+       C2PMSG_67 0x10, "fence ok ... resp status 0x00000000 ... tmr_size 0x...",
+       "TMR size from TOC 0x... -> bo 0x... at VRAM 0x8000000".
+     S1.tmr: "TMR MC 0x8008000000 phys 0x768000000 size 0x...", cmd_id 0x5,
+       C2PMSG_67 0x20, "fence ok", status 0.
+     S1.load_ip_fw: cmd_id 0x6, C2PMSG_67 0x30, "fence ok", status 0,
+       "DMCUB loaded by the PSP at TMR address 0x..._...".
+       A non-zero status is printed as a WARNING and the load goes on, as
+       Linux does; the inbox round trip in S4/S5 decides.
+     S2.hw_reset: STOP_FW GPINT and its three waits, SOFT_RESET=1,
+       DMUIF_SOFT_RESET=1, DMCUB_ENABLE=0, 8 clears.
+     S2.copy / S2.clear: VBIOS 0x4200 bytes, MAILBOX, TRACEBUFF, FW_STATE,
+       SHARED_STATE, read back ok (no INST_CONST copy: the PSP loaded it).
+     S2.hw_init.reset: the 8 clears.
+     S2.windows: CW3 0x040f5700/0x80/0x63000000/0x83004200, CW4
+       0x040f9900/0x80/0x64000000/0x84004000, CW5 0x040fd900/0x80/0x65000000/
+       0x85010040, REGION5 0x040fd900/0x80/0x8001003f, CW6 0x0410da00/0x80/
+       0x66000000/0x8600cd00.
+     S2.mailbox: OUTBOX0 0xa0000010 size 0x10030, INBOX1 0x64000000 size
+       0x2000, OUTBOX1 0x64002000 size 0x2000.
+     S2.boot_options: SCRATCH14 0x08000280.
+     S2.release: DMUIF_SOFT_RESET=0, SCRATCH15 0, ENABLE=1 TRACEPORT_EN=1,
+       SOFT_RESET=0.
+     "S3.auto_load: SCRATCH0 dal_fw && mailbox_rdy: ok after N us" (best
+       case), or TIMEOUT plus "S3: WARNING: dal_fw=0 with mailbox_rdy=1;
+       continuing as Linux does".
+     "S4.null: INBOX1_RPTR == WPTR: ok", "S5.query_caps: INBOX1_RPTR == WPTR:
+       ok", then "S5.query_caps: reply type 6 ret_status ..." with the caps.
+     "S6: DMUB up: dal_fw=1 (or: dal_fw=0 but ... round trip ok); ... scanout
+       unchanged (gate PASS); load DONE (N register writes; PSP ring stays
+       until unload)".
+   On a failure the report ends with "<step>: FAILED (no retry)", then the
+   DMCUB held in reset (if S2 had started) and "ring destroy response" (if
+   the ring was created). A second "load" is always refused.
+   Send the whole report back for review either way.
+
+6. Uninstall. When the driver is unloaded it destroys our PSP ring
+   (C2PMSG_64 = 0x00030000), so the PSP is not left pointing at our memory.
+   It does not restore the VBIOS DMUB.
+   ssh haiku780 'D=/boot/system/non-packaged/add-ons/kernel/drivers; rm -f $D/dev/misc/radeon_dcn_p1b $D/bin/radeon_dcn_p1b'
+   Then reboot to get the VBIOS DMUB back: ssh haiku780 'shutdown -r'
+
+Recovery: after step 4, the only way back to the VBIOS/GOP DMUB is a reboot:
+   ssh haiku780 'shutdown -r'
+Scanout (HUBP0 -> OTG0) does not depend on the DMUB, so the screen should stay
+up even on failure. If the screen goes black or ssh stops responding, use the
+power button; a cold boot also clears the PSP's ring and TMR state. Nothing is
+written to disk.

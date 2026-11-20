@@ -90,7 +90,7 @@ Block list is built in `amd/amdgpu/amdgpu_discovery.c:4037-4101`: common, gmc, i
 
 - **Is direct load accepted by Phoenix hardware? Unknown (I).** There is no check, comment, or quirk for DCN 3.1.4 against it in the display code. `grep load_type` in `amd/display` finds only the three places above (V). Linux treats direct as a debug option. The same signed image is used (the direct path skips the 256-byte header and the footer, `amdgpu_dm_dmub.c:178-179`, `dmub_srv.c:175-203`). Whether the DMCUB security fuses allow a CPU-side CW0 is only answerable on the box. Evidence to collect first (read-only, P1b.0): `DMCUB_CNTL.DMCUB_ENABLE`, `DMCUB_SCRATCH0`, `DMCUB_SEC_CNTL.DMCUB_SEC_RESET_STATUS`, `DMCUB_CNTL2.DMCUB_SOFT_RESET`. `dmub_dcn31.c:478` exposes `is_dmcub_secure_reset` in diagnostics, so the SEC_RESET path is real hardware behaviour.
 - **GOP state matters.** `dmub_dcn31_is_hw_init` = ENABLE and `dal_fw` (`dmub_dcn31.c`, V). If the SBIOS/VBIOS already runs a DMUB (likely, I), `dm_dmub_hw_init` first stops and resets it (`dmub_dcn31_reset`: GPINT `STOP_FW`, `SOFT_RESET`, `DMUB_CNTL.ENABLE=0`). If our load then fails, the DMUB-owned features (eDP power sequencing, ABM/backlight, PSR) stay down. Scanout itself continues (HUBP/OTG are independent). Backlight loss is the realistic failure (I). Rollback is a reboot.
-- **Can P1 skip PSP entirely?** Yes if the direct load works (I). That also drops the TOC/TA files from P1 (they stay in P0 for later). Decision rule in P1b: try direct first. If `SCRATCH0` never shows `dal_fw` or `SEC_RESET_STATUS` sticks, go to P1b' (PSP route).
+- **Can P1 skip PSP entirely? NO (V hardware, P1b.1, 2026-11-20): direct load is impossible on this part, see the P1b results below.** The original reasoning was (I): That also drops the TOC/TA files from P1 (they stay in P0 for later). Decision rule in P1b: try direct first. If `SCRATCH0` never shows `dal_fw` or `SEC_RESET_STATUS` sticks, go to P1b' (PSP route).
 
 ## 4. Memory: carve-out only, no GART (question 4)
 
@@ -214,7 +214,49 @@ Field bits (V, `dcn_3_1_4_sh_mask.h:17479-17488`): `DCSURF_FLIP_CONTROL`: bit0 `
 | Restore | 5 s timer wrote `0x80`/`0x0`; `EARLIEST_INUSE` read back `0x8000000000` on the first check |
 | Notes | Haiku keeps its framebuffer graphics driver throughout (expected). A reboot with the misc driver installed booted normally. |
 
-Next: P1b (DMUB up, direct load first).
+**P1b.0 DONE 2026-11-20 (V hardware).**
+
+| Item | Value (V) |
+|---|---|
+| DMUB at handoff | running the pre-OS (VBIOS/PSP-loaded) firmware: `DMCUB_CNTL` 0x001900c6, `SCRATCH0` 0x2 (`dal_fw`=0, `mailbox_rdy`=1) |
+| GOP DMUB memory | VRAM `0xffe00000`-`0xffe6ffff`: REGION4 inbox, CW3 VBIOS, CW4-6 |
+| CW0/CW1/CW2 | read 0: PSP-owned, secure |
+| Window roles (correction) | CW2 = bss/data (never programmed on dcn31), CW3 = VBIOS |
+| PSP | sOS alive, no ring created |
+| VBIOS | VFCT image 0x4200 bytes at phys `0x95be9000` |
+| Display | external monitor (`SCRATCH5` `edp_on`=0) |
+
+**P1b.1 FAILED as a load (V hardware, 2026-11-20).** Code: `driver/p1b/radeon_dcn_p1b.c` (direct/backdoor load; buffers through the carve-out alias at phys `0x764000000`, uncached).
+- STOP_FW and reset were clean. The data windows CW3-6, REGION5, INBOX1 and OUTBOX0/1 took our writes.
+- `DMCUB_SEC_CNTL`, CW0 and CW1 **ignore host writes** (read back 0): secure and PSP-owned (`dmub_dcn31.c:478`, `is_dmcub_secure_reset`).
+- On release the core re-ran the PSP-loaded pre-OS image (same code pointers in fw_state, `SCRATCH0` 0x2 again, 106 trace entries, no faults), so `dal_fw` was never set.
+- Scanout (HUBP0 to OTG0) stayed up with DMUB stopped and held in reset.
+- **Conclusion: direct load is impossible on this Phoenix part.** Linux also defaults to PSP load here (`amdgpu_ucode.c:597-603`). The "direct first, PSP fallback" decision rule above is closed: P1b.2 is now the main route and PSP is required.
+
+**P1b DONE 2026-11-20 (V hardware, P1b.2 PSP route).** Code: `driver/p1b/radeon_dcn_p1b.c`, branch `p1b-dmub`.
+
+| Step | Result (V) |
+|---|---|
+| S0 | sOS alive, ring-ready |
+| PSP KM ring | created at MC `0x8004300000` (`C2PMSG_69/70/71/64`) |
+| `LOAD_TOC` | returned `tmr_size` |
+| `SETUP_TMR` | at VRAM 128 MiB (MC `0x8008000000`); fence OK after 50 ms, status 0 |
+| `LOAD_IP_FW` DMUB | type 51, 0x558a0 bytes; fence OK after 68 ms, status 0; PSP placed the DMCUB at TMR MC `0x80_08d10000` |
+| State after load | the PSP left the VBIOS DMUB stopped: `CNTL.ENABLE`=0, `SOFT_RESET`=1, `SCRATCH7` 0xdeaddead |
+| `dm_dmub_hw_init` minus backdoor | CW3-6, REGION5, mailboxes, `SCRATCH14` 0x08000280, release: `SCRATCH0` 0x3 (`dal_fw`=1, `mailbox_rdy`=1) after 6 us |
+| Commands | `DMUB_CMD__NULL` and `QUERY_FEATURE_CAPS` round trips OK (`ret_status` 0: psr 2, replay 1, others 0) |
+| Firmware | 0x08006500 |
+| Scanout | HUBP0 unchanged (gate PASS); 56 register writes; no faults |
+
+Notes: CW BASE registers read back only bits 28:0 (0x63000000 reads 0x03000000), which is expected.
+
+Open: (1) the `SETUP_TMR` placement at 128 MiB is not proven against the VBIOS fw-usage table. (2) The PSP ring is destroyed only on unload.
+
+Next: **P1c** (`dc_create` + `dc_hardware_init` with seamless boot; FPU wrapper + big-stack worker; Linux-API shim).
+
+(Original P1b.2 plan, kept for reference) **P1b.2 PSP route**: PSP ring create, `LOAD_IP_FW` type `GFX_FW_TYPE_DMUB`, then reset, data windows, mailbox, `SCRATCH14`, release. Treat an auto-load timeout as a warning, as Linux does (`amdgpu_dm_dmub.c:305-307`). Gate success on `mailbox_rdy` plus a `DMUB_CMD__NULL` / query round trip.
+
+Driver fixes to carry into P1b.2: verify that every register write sticks (read back and compare); fix the "after -1 us" timeout print; tolerate the auto-load timeout.
 
 P1a detail (as planned):
 1. P1a.0 survey (read-only). Dump section 6.1 and 4 registers; read Haiku's `frame_buffer` boot item (physical address, size, pitch; `nv/nvidia_gsp/.../os-haiku.cpp:1162-1190` shows the pattern, per scope). Decide: active pipe = a HUBP with nonzero `PRIMARY_SURFACE_ADDRESS`, `DCHUBP_CNTL` not blanked, its PG domain on, `VMID_SETTINGS_0.VMID == 0`. Compare **VRAM offsets, not raw physical addresses** (V survey: Haiku's fb phys is `0x7c00000000` = BAR0 + 0, a different alias of carve-out offset 0 from the `0x760000000` base): require `mc - (FB_LOCATION_BASE<<24)` == `haiku_fb_phys - BAR0_base` (equivalently `- carve-out base` when the carve-out is addressed directly), and require the surface (`pitch * height`) to fit inside BAR0 so the CPU can map it. If not, stop: the model is wrong.
@@ -311,7 +353,7 @@ Files by phase and licence status are in section 10.3.
 - **Logs across KDL/reboot (V partly).**
   - Haiku keeps the previous boot's debug output: `kernel_args.h:93-100` has `previous_debug_output` and `previous_debug_size` (V, box header). Use `dprintf` (not buffered user-space logging) for every step with a short step tag so the last line identifies the stage.
   - The box has `/var/log/syslog` only, 211 KB, no `syslog.old` or `previous_syslog` file (V, `ls`). So **after a hang, the previous-session tail is not reliably on disk (I)**. Add: (1) the add-on keeps a 64 KiB in-memory ring readable through `/dev/misc/radeon_dcn` (lost on reboot); (2) run `ssh haiku780 'tail -f /var/log/syslog'` from the dev PC during every write test so the last lines are on the PC; (3) call `sync()` equivalent is not available in-kernel for the log; use the tail-f.
-- **Rollback (V).** Delete the add-on (and its `dev/misc` symlink) from `/boot/system/non-packaged/add-ons/kernel/drivers/` (V on box: `bin` and `dev` dirs exist, P0 is installed there) and reboot. The EFI framebuffer driver returns (it loads at every boot). To stop an in-progress test without a reboot: `rescan` / unload is not safe after a write; use the tool's `restore` command first.
+- **Rollback (V).** Delete the add-on (and its `dev/misc` symlink) from `/boot/system/non-packaged/add-ons/kernel/drivers/` (V on box: `bin` and `dev` dirs exist, P0 is installed there) and reboot. The EFI framebuffer driver returns (it loads at every boot). To stop an in-progress test without a reboot: unloading is not safe after a write (Haiku has no `rescan` command); use the tool's `restore` command first.
 
 ## 10. The plan
 
@@ -323,9 +365,9 @@ Sizes are lines of **new** code unless "vendored". Risk: L/M/H.
 |---|---|---|---|---|---|---|---|
 | **P1a.0** | read-only survey | extend P0 `amdgpu_p0.c` (or new `radeon_dcn.c`) with a read-only `survey` ioctl dumping 4, 6.1 registers and the Haiku `frame_buffer` boot item; print Linux-equivalent derived values | `radeon_dcn.c`, tool `radeon_dcnctl.c` | ~250 | dump shows an active HUBP, `phys` formula equals Haiku fb phys, MMHUB aperture covers the GOP surface, PG domains on | L | none (no writes) |
 | **P1a.1** | prove CPU write + scanout | flip/hold/restore, 6.3 | same | +200 | marker pattern visible 5 s, original restored automatically, repeatable 10x | L-M | `restore` cmd, watchdog, reboot |
-| **P1b.0** | read-only DMUB/PSP survey | read DMCUB regs, C2PMSG_33/35/64/81, `DMCUB` boot status; decide direct vs PSP | add to survey | +100 | recorded: DMUB running? `dal_fw`? SOS alive? | L | none |
-| **P1b.1** | carve-out allocator + DMUB direct load | allocator over carve-out; compile vendored `dmub/src` subset with `os_types.h`; build `dmub_srv_create/calc_region_info/calc_mem_info/hw_init` with `load_inst_const=true`; `fw_in_system_memory=false`; VFCT -> VBIOS window | vendored `dmub_srv.c, dmub_srv_stat.c, dmub_reg.c, dmub_dcn31.c, dmub_dcn314.c` + headers; hand `carveout.c`, `fw.c`, `acpi_vbios.c`, `p1b.c` | ~900 + vendored | `wait_for_auto_load` OK; `DMUB_CMD__NULL` round trip; fw version equals 0x08006500 | **M-H** (stops VBIOS DMUB) | reboot; backlight may be lost until reboot |
-| **P1b.2** | PSP route (only if P1b.1 fails) | psp ring, `LOAD_IP_FW` DMUB, as 2 | hand `psp.c` against vendored `psp_gfx_if.h` | ~450 | DMUB boots via PSP | M | reboot |
+| **P1b.0** (**DONE 2026-11-20**) | read-only DMUB/PSP survey | read DMCUB regs, C2PMSG_33/35/64/81, `DMCUB` boot status; decide direct vs PSP | add to survey | +100 | recorded: DMUB running? `dal_fw`? SOS alive? | L | none |
+| **P1b.1** (**FAILED 2026-11-20, direct load impossible**) | carve-out allocator + DMUB direct load | allocator over carve-out; compile vendored `dmub/src` subset with `os_types.h`; build `dmub_srv_create/calc_region_info/calc_mem_info/hw_init` with `load_inst_const=true`; `fw_in_system_memory=false`; VFCT -> VBIOS window | vendored `dmub_srv.c, dmub_srv_stat.c, dmub_reg.c, dmub_dcn31.c, dmub_dcn314.c` + headers; hand `carveout.c`, `fw.c`, `acpi_vbios.c`, `p1b.c` | ~900 + vendored | `wait_for_auto_load` OK; `DMUB_CMD__NULL` round trip; fw version equals 0x08006500 | **M-H** (stops VBIOS DMUB) | reboot; backlight may be lost until reboot |
+| **P1b.2** (**DONE 2026-11-20**) | PSP route | psp ring, `LOAD_IP_FW` DMUB, as 2 | hand `psp.c` against vendored `psp_gfx_if.h` | ~450 | DMUB boots via PSP | M | reboot |
 | **P1c** | `dc_create`, `dc_hardware_init` | VBIOS parser init, `dc_create`, `dc_hardware_init` with seamless boot, `dc_setup_system_context` (6/4), link detect, EDID | vendored DC subset (dc/core, basics, bios, dce/dcn31/dcn314 res, hwss, clk_mgr dcn31/dcn314, dml, link, dsc, gpio, irq(for stubs)); shim, dm-lite | shim 6-10k, dm-lite 2k, vendored ~220k | DC created, links/EDID reported, scanout unchanged, DML FPU + stack test passes | **H** | reboot |
 | **P1d** | modeset | `dc_commit_streams` native mode, plane at own buffer, flip loop, cursor off | dm-lite | +1.5k | stable 10 min, flips tear-free | H | reboot |
 | **P1e** | interrupts | MSI + IH v6 + dispatcher; vblank/HPD/DMUB outbox | `ih_v6_0.c` (vendored subset or hand), `irq.c` | ~1k | vblank count matches refresh | M | disable IH, back to polling |
@@ -345,8 +387,8 @@ scp -r radeon-dcn-p1 haiku780:~/ ; ssh haiku780 'cd ~/radeon-dcn-p1/driver && ma
 
 # 2. install loose (reversible)
 ssh haiku780 'cp ~/radeon-dcn-p1/driver/objects.*/radeon_dcn /boot/system/non-packaged/add-ons/kernel/drivers/bin/ &&
-  ln -sf ../../bin/radeon_dcn /boot/system/non-packaged/add-ons/kernel/drivers/dev/misc/radeon_dcn &&
-  rescan radeon_dcn'
+  ln -sf ../../bin/radeon_dcn /boot/system/non-packaged/add-ons/kernel/drivers/dev/misc/radeon_dcn '
+# Haiku has no `rescan` command: reboot to load a new binary
 
 # 3. P1a.0 read-only survey
 ssh haiku780 '~/radeon-dcn-p1/tools/radeon_dcnctl survey > ~/survey.txt; cat ~/survey.txt'
@@ -451,7 +493,7 @@ haiku-radeon-dcn/
 ### 11.4 Development iteration (haiku780)
 
 - **Loose install, no package.** Add-on to `/boot/system/non-packaged/add-ons/kernel/drivers/bin/`, symlink in `.../drivers/dev/misc/` (P1) or `.../dev/graphics/` (P2+), accelerant to `/boot/system/non-packaged/add-ons/accelerants/`, firmware in `/boot/system/non-packaged/data/firmware/amdgpu/` (V: all four paths exist on the box and P0 already uses the firmware path).
-- `make install-box` (or `ninja install-box`) = build, `scp`, `ssh haiku780 rescan radeon_dcn`. A reboot is the reset for anything that touched hardware (10.2).
+- `make install-box` (or `ninja install-box`) = build, `scp`, `reboot` (Haiku has no `rescan` command; a new add-on binary loads at boot). A reboot is the reset for anything that touched hardware (10.2).
 - Build on the box with stock tools for now; cross-building from the PC needs a Haiku cross toolchain (not available here, I). A Haiku VM with the same toolchain is the CI runner.
 - Produce an `.hpkg` only at milestone tags.
 

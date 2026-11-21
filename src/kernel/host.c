@@ -51,6 +51,15 @@
  *             reverts 1 s before the deadline (the timer is the backstop)
  *   soak <s>  P1d.5 (70..600): as flips with A static until the last 61 s
  * At load, a register-only adopt_boot reports the lit mode and surface.
+ * P2a.0: when the load-time checks pass, also publishes
+ * /dev/graphics/radeon_dcn_<bus><dev><fn> for app_server with the ioctls of
+ * the EFI framebuffer driver (signature framebuffer.accelerant, VESA_GET_
+ * PRIVATE_DATA, VESA_CLONE_FRAME_BUFFER, VESA_GET_DEVICE_NAME). The first
+ * VESA_GET_PRIVATE_DATA runs the bring-up once (rdcn_bringup: detect, then
+ * set_mode ADOPT with the plane on the GOP surface, no CRC, under
+ * GATE_COMMIT; the gate is closed after it); exclusive with the commands
+ * above. Settings ~/config/settings/kernel/drivers/radeon_dcn: disabled,
+ * fail_at <step>, stop_after <step|none>.
  * After each: the write trace (refused writes per register) and the state.
  * /dev/misc/radeon_dcn_trace reads back every kept write (trace_read).
  *
@@ -62,9 +71,14 @@
 #include <ACPI.h>
 #include <Drivers.h>
 #include <boot_item.h>
+#include <driver_settings.h>
 #include <frame_buffer_console.h>
+#include <graphic_driver.h>
 
 #include <edid.h>
+/* vesa_info.h uses its enum tag as a type name (C++); C needs the typedef first */
+typedef enum bios_type_enum bios_type_enum;
+#include <vesa_info.h>
 
 #include <errno.h>
 #include <fcntl.h>
@@ -94,6 +108,11 @@ _Static_assert(B_NO_INIT == INT32_MIN + 13 && B_BUSY == INT32_MIN + 14
 	&& B_NOT_ALLOWED == INT32_MIN + 15, "codes");
 _Static_assert(B_BAD_VALUE == INT32_MIN + 5 && B_TIMED_OUT == INT32_MIN + 9, "codes");
 
+/* private kernel API (vm/vm.h is C++; prototypes as at hrev60107 vm.h:111, :180) */
+area_id vm_clone_area(team_id team, const char* name, void** address, uint32 addressSpec,
+	uint32 protection, uint32 mapping, area_id sourceArea, bool kernel);
+status_t _user_get_area_info(area_id area, area_info* info);
+
 EXPORT int32 api_version = B_CUR_DRIVER_API_VERSION;
 
 struct host gHost;
@@ -109,7 +128,13 @@ static spinlock sReportLock = B_SPINLOCK_INITIALIZER;
 static char sReport[REPORT_SIZE];
 static size_t sReportLen;
 #define TRACE_DEVICE	DEVICE_NAME "_trace"
-static const char* sDevices[] = { DEVICE_NAME, TRACE_DEVICE, NULL };
+static const char* sDevices[] = { DEVICE_NAME, TRACE_DEVICE, NULL, NULL };	/* [2]: graphics */
+#define TRACE_COOKIE	((void*)1)
+#define GFX_COOKIE	((void*)2)
+#define ACCELERANT_NAME	"framebuffer.accelerant"	/* P2a stage 1 (plan 3.1) */
+#define GUARD_AREA	DRIVER_NAME " up"	/* outlives a reload of the add-on (plan 2.1) */
+static char sGfxName[B_OS_NAME_LENGTH];
+static uint64 sFbPhys;		/* Haiku's boot frame buffer (frame_buffer_boot_info) */
 static uint32 sStageSeq;
 /* P1d.0: what the GOP left lit, read at load (adopt_boot on a PROBE backend) */
 static dcn_mode sBootMode;
@@ -140,7 +165,6 @@ static uint32 sSnap[sizeof(kSnapRegs) / sizeof(kSnapRegs[0])];
 static uint32 sGopHi, sGopLo;
 static timer sRevertTimer;
 static int32 sReverted;		/* the revert ran: no DC call after it until reboot */
-#define VESA_EDID_BOOT_INFO	"vesa_edid/v1"	/* vesa_info.h; added by the EFI loader's EDID_ACTIVE */
 
 /* backends linked into this add-on (plan 1.1 rule 2; native is #2, later) */
 static const dcn_backend_ops* const kBackends[] = { &dcn_backend_dc };
@@ -306,10 +330,143 @@ find_gpu(pci_info* info)
 	return false;
 }
 
+/*
+ * P2a.0 bring-up state machine (plan 2.1): IDLE -> BUSY -> UP or FAILED, both
+ * sticky (reboot to retry, as the one-command rule). The first caller runs
+ * the steps in order; a caller during BUSY gets B_BUSY, a later one the
+ * result. fail_at: that step fails (before it runs; commit: inside DC with
+ * every write refused, plan 5 P2a.3); stop_after: no step after it runs
+ * (none: no step at all) and the result is B_NOT_ALLOWED.
+ */
+enum { BU_IDLE, BU_BUSY, BU_UP, BU_FAILED };
+enum { STEP_CHECKS, STEP_DMUB, STEP_CREATE, STEP_HWINIT, STEP_DETECT, STEP_COMMIT, STEP_COUNT };
+static const char* const kStep[STEP_COUNT] = { "checks", "dmub", "create", "hwinit", "detect",
+	"commit" };
+struct bringup {
+	int32 state;
+	status_t result;
+	int failAt, stopAfter;		/* step index; -1: none */
+	status_t (*step)(int i, bool fail);
+	const char* name;		/* log prefix */
+};
+static status_t bringup_step(int i, bool fail);
+static struct bringup sBu = { BU_IDLE, B_NO_INIT, -1, STEP_COUNT - 1, bringup_step, "bring-up" };
+static area_id sSharedArea = -1, sFbArea = -1;
+static struct vesa_shared_info* sShared;
+
+static status_t
+bringup_run(struct bringup* b)
+{
+	int32 was = atomic_test_and_set(&b->state, BU_BUSY, BU_IDLE);
+	if (was != BU_IDLE)
+		return was == BU_BUSY ? B_BUSY : b->result;
+	status_t st = B_OK;
+	for (int i = 0; i < STEP_COUNT && st == B_OK; i++) {
+		if (i > b->stopAfter) {
+			report("%s: stop_after %s: stopped before %s\n", b->name,
+				b->stopAfter < 0 ? "none" : kStep[b->stopAfter], kStep[i]);
+			st = B_NOT_ALLOWED;
+			break;
+		}
+		st = b->step(i, i == b->failAt);
+		if (st != B_OK)
+			report("%s: %s FAILED (%s)%s\n", b->name, kStep[i], strerror(st),
+				i == b->failAt ? ", injected by fail_at" : "");
+	}
+	b->result = st;
+	atomic_set(&b->state, st == B_OK ? BU_UP : BU_FAILED);
+	return st;
+}
+
+/* a step name, "none" (-1) only when allowed; -2: not a step */
+static int
+step_index(const char* v, bool none)
+{
+	for (int i = 0; i < STEP_COUNT; i++)
+		if (strcmp(v, kStep[i]) == 0)
+			return i;
+	return none && strcmp(v, "none") == 0 ? -1 : -2;
+}
+
+static void
+bringup_settings(void)
+{
+	void* set = load_driver_settings(DRIVER_NAME);
+	const char* f = get_driver_parameter(set, "fail_at", NULL, NULL);
+	const char* t = get_driver_parameter(set, "stop_after", NULL, NULL);
+	if (f != NULL && (sBu.failAt = step_index(f, false)) < 0) {
+		report("settings: fail_at \"%s\" is not a step; ignored\n", f);
+		sBu.failAt = -1;
+	}
+	if (t != NULL && (sBu.stopAfter = step_index(t, true)) < -1) {
+		report("settings: stop_after \"%s\" is not a step; taken as none\n", t);
+		sBu.stopAfter = -1;
+	}
+	if (set != NULL)
+		unload_driver_settings(set);
+}
+
+/* selftest: the machine with fake steps (no GPU access) */
+static struct {
+	struct bringup* b;
+	int calls[STEP_COUNT], failNat;
+	status_t inner;
+} sFake;
+
+static status_t
+fake_step(int i, bool fail)
+{
+	sFake.calls[i]++;
+	if (i == STEP_DETECT)
+		sFake.inner = bringup_run(sFake.b);	/* a second caller while BUSY */
+	return fail ? B_ERROR : i == sFake.failNat ? B_IO_ERROR : B_OK;
+}
+
+/* steps [0, ran) each called exactly once over two runs, both returning want */
+static bool
+fake_case(int failAt, int stopAfter, int failNat, int ran, status_t want)
+{
+	struct bringup b = { BU_IDLE, B_NO_INIT, failAt, stopAfter, fake_step, "selftest (fake)" };
+	memset(&sFake, 0, sizeof(sFake));
+	sFake.b = &b;
+	sFake.failNat = failNat;
+	status_t st = bringup_run(&b), again = bringup_run(&b);
+	bool ok = st == want && again == want && b.state == (want == B_OK ? BU_UP : BU_FAILED)
+		&& (ran <= STEP_DETECT || sFake.inner == B_BUSY);
+	for (int i = 0; i < STEP_COUNT; i++)
+		ok = ok && sFake.calls[i] == (i < ran);
+	return ok;
+}
+
+static void
+bringup_selftest(void)
+{
+	uint32 n = 1, bad = !fake_case(-1, STEP_COUNT - 1, -1, STEP_COUNT, B_OK);
+	for (int i = 0; i < STEP_COUNT; i++, n += 3) {
+		bad += !fake_case(i, STEP_COUNT - 1, -1, i + 1, B_ERROR);
+		bad += !fake_case(-1, STEP_COUNT - 1, i, i + 1, B_IO_ERROR);
+		bad += !fake_case(-1, i - 1, -1, i, B_NOT_ALLOWED);
+	}
+	bool names = step_index("commit", false) == STEP_COMMIT && step_index("none", true) == -1
+		&& step_index("none", false) == -2 && step_index("bogus", true) == -2;
+	report("selftest: bring-up state machine (fake steps): %u cases (all pass, fail_at,"
+		" a failing step, stop_after none..detect; sticky result, no re-run, B_BUSY while"
+		" running), wrong %u; setting names %s: %s\n", n, bad, names ? "ok" : "WRONG",
+		bad == 0 && names ? "PASS" : "FAIL");
+}
+
 EXPORT status_t
 init_hardware(void)
 {
 	pci_info info;
+	void* set = load_driver_settings(DRIVER_NAME);
+	bool off = get_driver_boolean_parameter(set, "disabled", false, true);
+	if (set != NULL)
+		unload_driver_settings(set);
+	if (off) {
+		dprintf(DRIVER_NAME ": disabled in the driver settings; not loaded\n");
+		return B_ERROR;
+	}
 	if (get_module(B_PCI_MODULE_NAME, (module_info**)&sPci) != B_OK)
 		return B_ERROR;
 	bool found = find_gpu(&info);
@@ -415,6 +572,7 @@ adopt_at_load(void)
 			" with these timings; taken from the sink EDID at plan");
 	report("adopt: surface %s by the scanout validator (the GOP surface is outside the P1d"
 		" range by design)\n", scanout_valid(&sBootSurface) ? "ACCEPTED" : "rejected");
+	scanout_adopt(&sBootSurface);	/* P2a variant S: from now on this exact surface is valid */
 }
 
 EXPORT status_t
@@ -465,6 +623,7 @@ init_driver(void)
 		gHost.hw_rev_id + 1);
 
 	struct frame_buffer_boot_info* fb = get_boot_item(FRAME_BUFFER_BOOT_INFO, NULL);
+	sFbPhys = fb != NULL ? fb->physical_frame_buffer : 0;
 	sHaikuOff = p1a_haiku_vram_offset(rd, report, sBar0, sBar0Size,
 		fb != NULL ? fb->physical_frame_buffer : 0);
 	struct p1a_gate g;
@@ -499,10 +658,24 @@ init_driver(void)
 	sGopHi = rd(HUBP0_ADDRESS_HIGH);
 	sGopLo = rd(HUBP0_ADDRESS);
 	sReady = gate && vbios && fw && gHost.carve != NULL;
+	if (find_area(GUARD_AREA) >= 0) {
+		report("reload guard: a bring-up or command ran before this load of the add-on (binary"
+			" replaced?); commands and the graphics node refused; reboot\n");
+		sReady = false;
+	}
 	report("P1c.1 ready: scanout gate %s, VBIOS %s, firmware %s; commands selftest, dmub,"
 		" create, hwinit-dry, hwinit, detect, plan, plan-full, storm, commit <s>, plane <s>, flips <s>,"
 		" soak <s>: %s\n",
 		gate ? "PASS" : "FAIL", vbios ? "ok" : "missing", fw ? "ok" : "missing", sReady ? "allowed" : "REFUSED");
+	bringup_settings();
+	snprintf(sGfxName, sizeof(sGfxName), "graphics/" DRIVER_NAME "_%02x%02x%02x", gHost.pci.bus,
+		gHost.pci.device, gHost.pci.function);
+	sDevices[2] = sReady ? sGfxName : NULL;
+	report("P2a graphics node /dev/%s: %s; signature " ACCELERANT_NAME ", bring-up at the first"
+		" VESA_GET_PRIVATE_DATA; settings: fail_at %s, stop_after %s\n", sGfxName,
+		sReady ? "published" : "NOT published (load-time checks)",
+		sBu.failAt < 0 ? "-" : kStep[sBu.failAt],
+		sBu.stopAfter < 0 ? "none" : kStep[sBu.stopAfter]);
 	return B_OK;
 }
 
@@ -1313,6 +1486,197 @@ cmd_hwinit(bool dry, bool detect, int plan, int seconds)
 	return st;
 }
 
+/* one DC bring-up per boot, by a text command or the graphics path (plan 2.3) */
+static bool
+claim(void)
+{
+	void* p;
+	if (atomic_test_and_set(&sCommandRan, 1, 0) != 0)
+		return false;
+	if (create_area(GUARD_AREA, &p, B_ANY_KERNEL_ADDRESS, B_PAGE_SIZE, B_NO_LOCK,
+			B_KERNEL_READ_AREA) < 0)
+		report("reload guard: create_area failed\n");
+	return true;
+}
+
+/* the live pipe the bring-up takes over (detect step), for the commit step */
+static struct {
+	dcn_mode m;
+	dcn_surface gop;
+	uint32 conn;
+	bool hw;
+} sLive;
+
+/* the run_plan prelude, reads only: the lit mode is the sink's preferred DTD and the load-time
+ * adopt, and the surface is Haiku's boot frame buffer */
+static status_t
+bringup_adopt(const char* s)
+{
+	static uint8 edid[2048];
+	size_t len = sizeof(edid);
+	dcn_mode live;
+	dcn_surface* gop = &sLive.gop;
+	status_t st = kBackends[0]->adopt_boot(sBackend, &live, gop, &sLive.conn);
+	if (st != B_OK) {
+		report("%s: adopt_boot: %s\n", s, strerror(st));
+		return st;
+	}
+	st = kBackends[0]->read_edid(sBackend, sLive.conn, edid, &len);
+	if (st != B_OK || len < 128 || !dtd_mode(edid + 54, &sLive.m)
+		|| !same_geometry(&live, &sLive.m)) {
+		report("%s: no preferred EDID timing with the live geometry on conn %u\n", s, sLive.conn);
+		return B_BAD_VALUE;
+	}
+	live.clock_khz = sLive.m.clock_khz;
+	report_adopt(s, &live, gop, sLive.conn, "sink EDID preferred DTD has the live geometry");
+	uint64 gopMc = (uint64)(sGopHi & 0xffff) << 32 | sGopLo;
+	bool atLoad = sBootAdopted && same_geometry(&sBootMode, &live)
+		&& sBootSurface.carve_offset == gop->carve_offset
+		&& sBootSurface.pitch_bytes == gop->pitch_bytes && sBootConn == sLive.conn;
+	if (!atLoad || gopMc != gHost.fb_mc_base + gop->carve_offset || sFbPhys == 0
+		|| sHaikuOff != (int64)gop->carve_offset || !scanout_valid(gop)) {
+		report("%s: the live pipe is not the load-time adopt on Haiku's boot frame buffer"
+			" (HUBP0 0x%llx, Haiku VRAM offset %lld, surface valid %d)\n", s,
+			(unsigned long long)gopMc, (long long)sHaikuOff, scanout_valid(gop));
+		return B_BAD_VALUE;
+	}
+	return B_OK;
+}
+
+/* areas first (a failure stops before any commit write), then the P1d.3 commit with the plane on
+ * the adopted surface, CRC off; the gate is GATE_CLOSED after it */
+static status_t
+bringup_commit(const char* s, bool fail)
+{
+	const dcn_surface* gop = &sLive.gop;
+	size_t size = ((size_t)gop->pitch_bytes * gop->height + B_PAGE_SIZE - 1)
+		& ~(size_t)(B_PAGE_SIZE - 1);
+	void* fb;
+	/* as the framebuffer driver: Haiku's boot frame buffer, write-combined (scanout.c fill) */
+	sFbArea = map_physical_memory(DRIVER_NAME " frame buffer", sFbPhys, size,
+		B_ANY_KERNEL_ADDRESS | B_WRITE_COMBINING_MEMORY, B_KERNEL_READ_AREA | B_KERNEL_WRITE_AREA,
+		&fb);
+	sSharedArea = create_area(DRIVER_NAME " shared info", (void**)&sShared, B_ANY_KERNEL_ADDRESS,
+		(sizeof(*sShared) + B_PAGE_SIZE - 1) & ~(B_PAGE_SIZE - 1), B_FULL_LOCK,
+		B_KERNEL_READ_AREA | B_KERNEL_WRITE_AREA | B_CLONEABLE_AREA);
+	if (sFbArea < 0 || sSharedArea < 0) {
+		report("%s: frame buffer area %s, shared area %s\n", s, strerror(sFbArea < 0 ? sFbArea : 0),
+			strerror(sSharedArea < 0 ? sSharedArea : 0));
+		return sFbArea < 0 ? sFbArea : sSharedArea;
+	}
+	/* what framebuffer_init fills (framebuffer.cpp): the accelerant builds its one mode from it */
+	memset(sShared, 0, sizeof(*sShared));
+	sShared->current_mode.virtual_width = gop->width;
+	sShared->current_mode.virtual_height = gop->height;
+	sShared->current_mode.space = B_RGB32;
+	sShared->bytes_per_row = gop->pitch_bytes;
+	const edid1_info* e = get_boot_item(VESA_EDID_BOOT_INFO, NULL);
+	if (e != NULL) {
+		sShared->has_edid = true;
+		memcpy(&sShared->edid_info, e, sizeof(*e));
+	}
+	uint32 cseq = trace_seq();
+	trace_commit_begin();
+	if (fail)
+		trace_commit_abort("fail_at commit (driver settings)");
+	report("--- %s commit from write seq %u: gate %d\n", s, cseq, GATE_COMMIT);
+	gHost.gate = GATE_COMMIT;
+	sCommitted = true;
+	bigtime_t t0 = system_time();
+	status_t st = kBackends[0]->set_mode(sBackend, sLive.conn, &sLive.m, gop,
+		DCN_SETMODE_ADOPT | DCN_SETMODE_NO_CRC);
+	gHost.gate = GATE_CLOSED;
+	uint32 end = trace_seq();
+	report("%s: set_mode(ADOPT | NO_CRC, plane on the adopted surface) -> %s after %lld us\n", s,
+		strerror(st), (long long)(system_time() - t0));
+	bool clean;
+	if (sPlaneSeq > cseq) {
+		clean = trace_commit_report(cseq, sPlaneSeq, "bring-up commit part");
+		clean = trace_commit_report(sPlaneSeq, end, "bring-up plane part") && clean;
+	} else
+		clean = trace_commit_report(cseq, end, s);
+	struct p1a_gate g;
+	memset(&g, 0, sizeof(g));
+	bool gate = p1a_check_gate(rd, report, sBar0Size, sHaikuOff, &g);
+	report("%s: hard-deny hits %u; lit path %s; scanout gate after: %s; write gate closed\n", s,
+		trace_deny_hits(), clean ? "clean" : "REFUSED WRITES, see above", gate ? "PASS" : "FAIL");
+	if (st == B_OK && (!clean || !gate || fail))
+		st = B_ERROR;
+	return st;
+}
+
+/* the real steps (plan 2.1), from cmd_hwinit and run_plan's commit path */
+static status_t
+bringup_step(int i, bool fail)
+{
+	const char* s = "bring-up";
+	struct p1a_gate g;
+	status_t st;
+	if (fail && i != STEP_COMMIT) {
+		report("%s: fail_at %s (driver settings): failing it before it runs\n", s, kStep[i]);
+		return B_ERROR;
+	}
+	report("--- %s: %s\n", s, kStep[i]);
+	switch (i) {
+		case STEP_CHECKS:
+			if (!sReady)
+				return B_NOT_ALLOWED;
+			if (!claim()) {
+				report("%s: a text command already ran this boot\n", s);
+				return B_BUSY;
+			}
+			memset(&g, 0, sizeof(g));
+			if (!p1a_check_gate(rd, report, sBar0Size, sHaikuOff, &g) || !psp_checks(&g))
+				return B_NOT_ALLOWED;
+			return worker_start();
+		case STEP_DMUB:
+			sStageSeq = trace_seq();
+			gHost.gate = GATE_DMUB;
+			st = psp_load_dmcub();
+			gHost.gate = GATE_CLOSED;
+			return st;
+		case STEP_CREATE:
+		{
+			bigtime_t t0 = system_time();
+			/* hwinit runs inside create: stop after the core when no step may go past it */
+			bool core = sBu.stopAfter == STEP_CREATE || sBu.failAt == STEP_HWINIT;
+			gHost.gate = GATE_DMUB;
+			gHost.ops.create_stop = core ? DCN_CREATE_STOP_AFTER_CORE : DCN_CREATE_HWINIT;
+			gHost.ops.stage = host_stage;
+			st = kBackends[0]->create(&gHost.ops, &gHost, &sBackend);
+			sLive.hw = gHost.gate == GATE_OPEN;
+			gHost.gate = GATE_CLOSED;
+			report("%s: create (%s) -> %s, dc_hardware_init %s, after %lld us; REG_WAIT timeouts %u;"
+				" deny list hits %u\n", s, core ? "stop after the core" : "hwinit", strerror(st),
+				sLive.hw ? "ran" : "not reached", (long long)(system_time() - t0),
+				hdcn_regwait_timeouts(), trace_deny_hits());
+			trace_report(sStageSeq, false);
+			return st;
+		}
+		case STEP_HWINIT:
+			return sLive.hw ? B_OK : B_ERROR;
+		case STEP_DETECT:
+			detect_links();
+			return bringup_adopt(s);
+		default:
+			return bringup_commit(s, fail);
+	}
+}
+
+static status_t
+rdcn_bringup(void)
+{
+	bigtime_t t0 = system_time();
+	bool first = atomic_get(&sBu.state) == BU_IDLE;
+	status_t st = bringup_run(&sBu);
+	if (first && st != B_BUSY)
+		report("bring-up: %s (%s) after %lld us; worker stack high water %u; writes done %u"
+			" refused %u\n", st == B_OK ? "UP" : "FAILED, sticky until reboot", strerror(st),
+			(long long)(system_time() - t0), worker_stack_high_water(), gHost.writes_done,
+			gHost.writes_dropped);
+	return st;
+}
+
 EXPORT void
 uninit_driver(void)
 {
@@ -1328,7 +1692,8 @@ uninit_driver(void)
 static status_t
 rdcn_open(const char* name, uint32 flags, void** cookie)
 {
-	*cookie = strcmp(name, TRACE_DEVICE) == 0 ? (void*)1 : NULL;
+	*cookie = strcmp(name, TRACE_DEVICE) == 0 ? TRACE_COOKIE
+		: strcmp(name, sGfxName) == 0 ? GFX_COOKIE : NULL;
 	return B_OK;
 }
 
@@ -1344,15 +1709,48 @@ rdcn_free(void* cookie)
 	return B_OK;
 }
 
+/*
+ * The graphics node: the EFI framebuffer driver's ioctls (framebuffer/
+ * device.cpp device_ioctl), so framebuffer.accelerant works unchanged. Only
+ * VESA_GET_PRIVATE_DATA writes to the GPU (the bring-up, once).
+ */
 static status_t
 rdcn_control(void* cookie, uint32 op, void* arg, size_t len)
 {
+	if (cookie != GFX_COOKIE)
+		return B_DEV_INVALID_IOCTL;
+	switch (op) {
+		case B_GET_ACCELERANT_SIGNATURE:
+			dprintf(DRIVER_NAME ": acc: " ACCELERANT_NAME "\n");
+			return user_strlcpy(arg, ACCELERANT_NAME, B_FILE_NAME_LENGTH) < B_OK
+				? B_BAD_ADDRESS : B_OK;
+		case VESA_GET_PRIVATE_DATA:
+		{
+			status_t st = rdcn_bringup();
+			return st != B_OK ? st : user_memcpy(arg, &sSharedArea, sizeof(area_id));
+		}
+		case VESA_CLONE_FRAME_BUFFER:
+		{
+			if (atomic_get(&sBu.state) != BU_UP)
+				return B_NO_INIT;
+			void* dummy;
+			area_id a = vm_clone_area(B_CURRENT_TEAM, "cloned framebuffer", &dummy, B_ANY_ADDRESS,
+				B_READ_AREA | B_WRITE_AREA, 0, sFbArea, true);
+			return a < 0 ? a : _user_get_area_info(a, arg);
+		}
+		case VESA_GET_DEVICE_NAME:
+			return user_strlcpy(arg, sGfxName, B_PATH_NAME_LENGTH) < B_OK ? B_BAD_ADDRESS : B_OK;
+	}
 	return B_DEV_INVALID_IOCTL;
 }
 
 static status_t
 rdcn_read(void* cookie, off_t pos, void* buf, size_t* len)
 {
+	if (cookie == GFX_COOKIE) {
+		*len = 0;
+		return B_NOT_ALLOWED;
+	}
 	if (cookie != NULL) {
 		*len = trace_read(pos, buf, *len);
 		return B_OK;
@@ -1396,6 +1794,7 @@ rdcn_write(void* cookie, off_t pos, const void* buf, size_t* len)
 	if (strcmp(cmd, "selftest") == 0) {
 		worker_selftest();
 		scanout_selftest();
+		bringup_selftest();
 		return B_OK;
 	}
 	int plan = strcmp(cmd, "plan") == 0 ? RUN_PLAN : strcmp(cmd, "plan-full") == 0 ? RUN_PLAN_FULL
@@ -1425,8 +1824,9 @@ rdcn_write(void* cookie, off_t pos, const void* buf, size_t* len)
 		*len = 0;
 		return B_NOT_ALLOWED;
 	}
-	if (atomic_test_and_set(&sCommandRan, 1, 0) != 0) {
-		report("%s: refused: dmub/create/hwinit-dry already ran this boot (reboot)\n", cmd);
+	if (!claim()) {
+		report("%s: refused: a command or the graphics bring-up already ran this boot (reboot)\n",
+			cmd);
 		*len = 0;
 		return B_BUSY;
 	}
@@ -1453,5 +1853,6 @@ publish_devices(void)
 EXPORT device_hooks*
 find_device(const char* name)
 {
-	return strcmp(name, DEVICE_NAME) == 0 || strcmp(name, TRACE_DEVICE) == 0 ? &sHooks : NULL;
+	return strcmp(name, DEVICE_NAME) == 0 || strcmp(name, TRACE_DEVICE) == 0
+		|| (sDevices[2] != NULL && strcmp(name, sGfxName) == 0) ? &sHooks : NULL;
 }

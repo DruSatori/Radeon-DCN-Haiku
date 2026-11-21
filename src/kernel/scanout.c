@@ -259,10 +259,26 @@ scanout_fill(uint64 bar0, uint64 bar0Size, const dcn_surface* gop, const dcn_sur
 	return ok;
 }
 
+/* P2a variant S: the surface adopt_boot found lit at load (the GOP's), accepted as is */
+static dcn_surface sAdopted;
+static bool sHaveAdopted;
+
+void
+scanout_adopt(const dcn_surface* s)
+{
+	sHaveAdopted = s != NULL;
+	if (s != NULL)
+		sAdopted = *s;
+}
+
 bool
 scanout_valid(const dcn_surface* s)
 {
 	uint64 size = (uint64)s->pitch_bytes * s->height;
+	if (sHaveAdopted && s->carve_offset == sAdopted.carve_offset
+		&& s->pitch_bytes == sAdopted.pitch_bytes && s->width == sAdopted.width
+		&& s->height == sAdopted.height && s->format == sAdopted.format)
+		return true;
 	return (s->format == DCN_FMT_XRGB8888 || s->format == DCN_FMT_ARGB8888)
 		&& s->width >= 1 && s->width <= 16384 && s->height >= 1 && s->height <= 16384
 		&& s->pitch_bytes >= (uint64)s->width * 4
@@ -343,7 +359,9 @@ bar_selftest(void)
 void
 scanout_selftest(void)
 {
-	dcn_surface a, b, t;
+	dcn_surface a, b, t, keep = sAdopted;
+	bool had = sHaveAdopted;
+	scanout_adopt(NULL);
 	bool ok = scanout_buffer(0, 1920, 1080, &a) && scanout_buffer(1, 1920, 1080, &b)
 		&& a.carve_offset == 32ull << 20 && b.carve_offset == 40ull << 20
 		&& a.pitch_bytes == 7680 && !scanout_buffer(2, 1920, 1080, &t)
@@ -361,9 +379,23 @@ scanout_selftest(void)
 	t = a;
 	t.carve_offset += 256;
 	ok = ok && !scanout_valid(&t);
-	report("selftest: scanout surfaces A 0x%llx B 0x%llx pitch %u, range checks: %s\n",
-		(unsigned long long)a.carve_offset, (unsigned long long)b.carve_offset, a.pitch_bytes,
-		ok ? "PASS" : "FAIL");
+	/* P2a: the adopted surface (GOP, VRAM 0) exactly, nothing near it */
+	dcn_surface g = { 0, 7680, 1920, 1080, DCN_FMT_ARGB8888 };
+	scanout_adopt(&g);
+	ok = ok && scanout_valid(&g) && scanout_valid(&a);
+	t = g;
+	t.format = DCN_FMT_XRGB8888;
+	ok = ok && !scanout_valid(&t);
+	t = g;
+	t.height = 1081;
+	ok = ok && !scanout_valid(&t);
+	t = g;
+	t.carve_offset = 4096;
+	ok = ok && !scanout_valid(&t);
+	scanout_adopt(had ? &keep : NULL);
+	report("selftest: scanout surfaces A 0x%llx B 0x%llx pitch %u, range and adopted-surface"
+		" checks: %s\n", (unsigned long long)a.carve_offset, (unsigned long long)b.carve_offset,
+		a.pitch_bytes, ok ? "PASS" : "FAIL");
 
 	/* the test image in RAM (no GPU): copy checked, marker drawn, a corrupt pixel caught */
 	enum { W = 800, H = 720, SP = 800, DP = 832 };

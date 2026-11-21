@@ -140,6 +140,9 @@ host_lib = static_library('host',
   'src/kernel/scanout.c',
   c_args: addon_args + haiku_inc + haiku_kernel_inc + dc_nofpu + ours + [
     '-isystem', sysroot / 'headers/private/graphics/common',
+    # P2a: vesa_info.h (the framebuffer driver's ioctls and shared info) and its Accelerant.h
+    '-isystem', sysroot / 'headers/private/graphics/vesa',
+    '-isystem', sysroot / 'headers/os/add-ons/graphics',
     '-I' + meson.project_source_root() / 'include', '-I' + meson.project_source_root() / 'shim'])
 
 radeon_dcn = custom_target('radeon_dcn',

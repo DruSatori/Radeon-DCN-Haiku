@@ -895,7 +895,7 @@ static void do_set_mode(void *arg)
 			return;
 		}
 	}
-	if (c->s == NULL) {	/* commit only (P1d.2): no plane, no CRC */
+	if (c->s == NULL || (c->flags & DCN_SETMODE_NO_CRC)) {	/* commit only (P1d.2) or production: no CRC */
 		c->st = B_OK;
 		return;
 	}

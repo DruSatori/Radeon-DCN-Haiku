@@ -100,6 +100,8 @@ void worker_selftest(void);
 
 /* scanout.c: host-owned scanout surfaces, VRAM [8 MiB, 64 MiB) (P1d plan 5.2, 7.2) */
 bool scanout_valid(const dcn_surface* s);
+/* P2a variant S: scanout_valid also accepts exactly this surface (NULL: none) */
+void scanout_adopt(const dcn_surface* s);
 bool scanout_buffer(int i, uint32 width, uint32 height, dcn_surface* s);
 /* P1d.3: A (and B, P1d.4) <- GOP copy + static marker via write-combined BAR0; false
  * unless read back ok. With b the mapping stays for scanout_bar until scanout_release */

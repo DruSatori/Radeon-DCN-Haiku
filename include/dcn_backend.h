@@ -102,8 +102,9 @@ enum {
 	DCN_CREATE_PROBE = 5,		/* host ops only, for adopt_boot at load: no firmware, no DC */
 };
 
-/* set_mode flags: take over the running pipe (P1d plan 2.3); B_BUSY if the live timing differs */
-enum { DCN_SETMODE_ADOPT = 1 << 0 };
+/* set_mode flags: take over the running pipe (P1d plan 2.3); B_BUSY if the live timing differs.
+ * NO_CRC: leave the OTG CRC off after a plane add (production, P2a plan 2.1) */
+enum { DCN_SETMODE_ADOPT = 1 << 0, DCN_SETMODE_NO_CRC = 1 << 1 };
 
 /* phases of a create, announced to the host before each (host sets its write gate);
  * set_mode announces PLANE before a plane add and ABORT when an ADOPT commit lost its

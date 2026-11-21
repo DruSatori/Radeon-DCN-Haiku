@@ -4,7 +4,7 @@ Marks: **V** = verified (source line, command output, or hardware result). **I**
 Paths: `amd/` = `upstream/linux/drivers/gpu/drm/amd/` (Linux 7.4-rc3, 65e4fd94). `dc/` = `amd/display/dc/`. `box` = `ssh haiku780` (read-only for planning). Register byte offsets are BAR5 offsets, `(segment base + dword) * 4` (seg1 0xc0, seg2 0x34c0, `dcn_3_1_4_offset.h`).
 Inputs: `AMDGPU-P1-PLAN.md` (P1d/P1e rows, 6.2-6.4, 9), `AMDGPU-P1C-PLAN.md` (whole, 8.2, 8.2a, 8.2b), `include/dcn_backend.h`, `backend/dc/dc_backend.c`, `src/kernel/{host,trace}.c`.
 Start state: `p1c-dc` @ 06f583c. P1a (HUBP0 flip), P1b (DMUB via PSP), P1c (`dc_create`, `dc_hardware_init`, detect, EDID) done on hardware. P1d exit (from the P1 plan): **test image stable 10 min; flips tear-free.**
-**Status (2026-11-21): P1d.0, P1d.1 and P1d.2 DONE (V, `haiku780`, `p1c-dc`; 8a, 8b; P1d.2 @ ba7ac37, user saw no blink, U). P1d.3 (first plane programming) is next and is gated on the open decisions at the end of 8b.**
+**Status (2026-11-21): P1d.0, P1d.1, P1d.2 and P1d.3 DONE (V, `haiku780`, `p1c-dc`; 8a, 8b, 8c; P1d.3 @ 8bb3da8: user saw no blink at the switch or the revert, marker and patches shown, colours right, U). P1d.4 (A/B flips) is next, after the open items at the end of 8c.**
 
 ## 0. Summary and recommendations
 
@@ -169,7 +169,7 @@ P1d needs **no accelerant**: app_server keeps `framebuffer.accelerant` on the GO
 | **P1d.0** build and read-only (**DONE**, 8a) | backend ops of 7.1, host `scanout.c`, `GATE_PLAN`/`GATE_COMMIT`, dm-lite `hdmi_mode` policy, `adopt` text in the load report; **P1c.1c items 2-3** (DML under a 1 kHz timer storm, hash equal to the quiet run) run as part of the `plan` stage below | `-Werror` build, `check_build.sh` gates, load report shows `adopt: 1920x1080 142380 kHz, surface offset 0 pitch 7680, conn 1` equal to the EDID DTD and `gate PASS`; no GPU write at load | A | L | none | ~700 |
 | **P1d.1** `plan` (dry commit) (**DONE**, 8a) | boot, the `detect` bring-up (dmub, create, 2b hwinit, detect) with `hdmi_mode` off (so the sink is DVI), then stream build, our timing check, seamless flag, `dc_commit_streams`, `dc_update_planes_and_stream`, flip, CRC configure, all under `GATE_PLAN`; second boot: same with the flag **not** set (`plan-full`, tells us the cost of the full path) | `docs/trace/p1d1-plan.txt` committed; review finds **no predicted change** in the hard-deny set for the seamless plan; every lit-path write value-identical or in the expected class (HUBP0, flip, update lock, MPC/DPP/OPP, hubbub, watermarks); trigger-register list reviewed with the user; SMU/DMUB command lists reviewed; stack high water recorded (DML on the 128 KiB stack); DML hash equal under storm; unexpected dm stubs/warnings 0 | U (run), A (review) | L-M (2b's writes only) | reboot | +150 |
 | **P1d.2** `commit 30` (**DONE**, 8b) | real `dc_commit_streams` of the seamless stream, **no plane**; `GATE_COMMIT`; sampler; revert timer 30 s (no-op: nothing to revert) | user: **no blink, no flicker, desktop unchanged**; hard-deny hits 0; `OTG0`/`DIG1`/HPD1 snapshot equal (exceptions: DIG1 FE STEREOSYNC_GATE_EN, 8b); same-value writes as predicted (exception: seq 375, 8b); frame counter 60/s; scanout gate PASS; log says "seamless adopted" (flag survived) | U | **M-H** (first DC write sequence on the live pipe; the resync trigger) | reboot | +100 |
-| **P1d.3** `plane 30` | P1d.2, then plane update to buffer A (GOP copy + marker), `dc_post_update_surfaces_to_stream`, CRC on, sampler, revert timer 30 s | user reports: any blank at the switch (expect none), marker visible, colours/range as desktop; HUBP0 EARLIEST_INUSE == A, `is_flip_pending` false, `hubp->power_gated` false; underflow 0; CRC stable; SMU messages only the allowlist; revert at 30 s restores the desktop | U | **H** (first HUBP0/MPC/DPP/OPP programming, clock change under scan) | revert timer, reboot | +150 |
+| **P1d.3** `plane 30` (**DONE**, 8c) | P1d.2, then plane update to buffer A (GOP copy + marker), `dc_post_update_surfaces_to_stream`, CRC on, sampler, revert timer 30 s | user reports: any blank at the switch (expect none), marker visible, colours/range as desktop; HUBP0 EARLIEST_INUSE == A, `is_flip_pending` false, `hubp->power_gated` false; underflow 0; CRC stable; SMU messages only the allowlist; revert at 30 s restores the desktop | U | **H** (first HUBP0/MPC/DPP/OPP programming, clock change under scan) | revert timer, reboot | +150 |
 | **P1d.4** `flips 120` | P1d.3, then A/B flip loop at 60 Hz with the bar pattern, polled completion, latency histogram | every sampled CRC in {crcA, crcB}; flip latency <= 2 frames, 0 timeouts; underflow 0; user: no tearing, no flicker, bar steps cleanly | U | M | revert timer 120 s, reboot | +100 |
 | **P1d.5** `soak 600` | static image 540 s, flip loop last 60 s; sampler every second | **P1d exit:** 10 min, sampler 0 failures, CRC constant (static), CRC in {A,B} (flips), underflow 0, SMU responsive, user: picture steady, flips tear-free | U | M | revert timer 600 s, reboot | +50 |
 | **P1d.6** (optional, not in the P1d exit) full modeset | flag not set, `enable_accelerated_mode` + `enable_stream_timing` + `enable_link`; first without, then (second boot) with `bios_golden_init`; the user times the blank | lights up at native mode; blank duration recorded; no PHY or DMUB fault; golden-init verdict (section 4); then HDMI mode once, watched | U | **H** (DMUB VBIOS commands on the PHY, never run; whole link) | reboot (GOP returns at power-on) | +150 |
@@ -280,6 +280,73 @@ Explanation (V for the code; I for the mapping of seq numbers to functions: the 
 | DMUB | 1 | `DMUB_CMD__CLK_MGR` (type 73, sub_type 0), payload `0002382e 00022fb3 00030d40 000027f9` (NOTIFY_CLOCKS, 8a) |
 
    3 + 5 + 8 + 18 + 10 = 44 lit-path writes. Also in the plane part and not refused, to be budgeted in the same list: triggers `OTG0_OTG_MASTER_UPDATE_LOCK` 0x14128 (x4), `OTG0_OTG_TRIGA_MANUAL_TRIG` 0x13fe8 (x2; trigger class since ba7ac37, 8a decision 2 applied; allowed only with DRR off, i.e. V_TOTAL_MIN/MAX/CONTROL at the no-DRR values), `HUBPREQ0_DCSURF_FLIP_CONTROL` 0x0eb6c and `_CONTROL2` 0x0eb70. Still unobserved: `optimize_bandwidth` and its SMU messages (8a "Limit").
+
+## 8c. Results: P1d.3 (V, `ssh haiku780`, `p1c-dc` @ 8bb3da8, 2026-11-21)
+
+Logs (agent scratchpad): `p1d3_plane_{report,trace_raw,rc}.txt`, `p1d3_plan_{report,trace_raw}.txt` (the plan run of the same build). Committed excerpt: `docs/trace/p1d3-plane.txt` (the non-open classified lines of both parts, SMU/DMUB lines, sampler t+0/1/28). `rc=0`.
+
+### P1d.3 `plane 30` (real commit + plane on buffer A, DONE)
+
+| Item | Result |
+|---|---|
+| User at the monitor | **no blink at the switch or at the revert; marker box and black/grey/white patches showed; colours looked right** (U) |
+| Buffer A fill | VRAM 0x2000000: GOP copy 1920x1080 read back ok, marker and patches ok, **4.22 s** (4218440 us), before gate 7 |
+| `set_mode(ADOPT, plane on buffer A)` | No error, **54.7 ms**; timing check MATCH (live OTG0 equals the stream: total 2100x1130, fp 88/4, sync 44/5, pol h0 v1); EDID DTD equals the load-time adopt |
+| Seamless flag | 1 before, **1 after `dc_commit_streams`** (DC OK 8.6 ms, `bios is_accelerated_mode` 1); **0 after the plane add** (plane add 27.8 ms, `optimized_required` 1: a plane change drops the seamless state) |
+| Hooks | `enable_accelerated_mode` 1 (`power_down_all_hw_blocks` skipped), `init_pipes` 1, `resync_fifo_dccg_dio` 1; `enable_stream_timing`, `enable_tmds_link_output`, `enable_stream`, `unblank_stream` **0** |
+| `dc_post_update_surfaces_to_stream` | **ran to the end, `optimized_required` 0**: this is the `optimize_bandwidth` step 8a could not observe (the dry run returned early with 1). Its writes are in the plane part below |
+| CRC | OTG CRC continuous -> 1 (configure); CRC RG 0xd77d3f14 B 0x52bfe3fd, **constant in all 29 samples** |
+| GATE_COMMIT, commit part | **93 writes** (seq 303-395): open 71, same value 15 (2 on hard-deny regs), trigger 2, DIG1 FE stereosync 1, plan budget 2, plane budget 0, DMUB publish/GPINT 2, SMU 0. Refused 0, hard-deny 0. Identical to P1d.2 (8b) |
+| GATE_COMMIT, plane part | **275 writes** (seq 396-670): open 171, same value 35 (1 on a hard-deny reg), trigger 6, plane budget 43, DMUB publish/GPINT 2, SMU plane allowlist 18. **Refused 0, hard-deny 0**, dropped after abort 0; REG_WAIT timeouts 0 (since load). Triggers: `OTG0_OTG_MASTER_UPDATE_LOCK` 0x14128 (seq 455 0 -> 1, seq 615 0x101 -> 0), `OTG0_OTG_TRIGA_MANUAL_TRIG` 0x13fe8 (seq 616 0 -> 1). Plane budget as the 8b table (OTG 0x14118-0x14120, OPTC 0x140a0-0x140b0 at seq 665-670, HUBP0 control, HUBPREQ0 DLG/TTU/RQ, surface address 0x0eb28 0 -> 0x02000000 with 0x0eb2c 0x80 = MC 0x8002000000) |
+| SMU (plane stage) | **6 messages, all sent** (not refused): 0x15 p 0; 0x12 p 0; 0x07 p 0xc8; 0x08 p 0xb; 0x04 p 0x92; 0x06 p 0x90 (18 mailbox writes: clear 0x58a6c, param 0x58a4c, message 0x58a0c). Same six as the plan; all from the plane add, none from `dc_post_update_surfaces_to_stream`. SMU resp 0x1 in every sample. None in the commit part |
+| DMUB | 3 commands, allowed 3, refused 0: VBIOS `DIGX_ENCODER_CONTROL` STREAM_SETUP (type 128, `04020f01 0000379e`, @0x200, commit); `CLK_MGR` NOTIFY_CLOCKS (type 73, `0002382e 00022fb3 00030d40 000027f9`) **twice, identical payload**, @0x240 (plane add) and @0x280 (post-update). Inbox WPTR 0x0da58 0x200 -> 0x240 -> 0x280 -> 0x2c0 (seq 374, 416, 664); GPINT `NOTIFY_STREAM_MASK` 0x0dae0 0 -> 0x10080001 (seq 395) |
+| Latency to A | `EARLIEST_INUSE` 0x8002000000 (buffer A) reached **after 7 us** (I: the first latch after the plane enable; no flip was queued behind it) |
+| Sampler 28 s | **PASS**: frame rate 60/s in all 29 samples (frame 90384 -> 92064 = 1680 in 28 s); HUBP0 addr and in-use 0x8002000000; OTG0 ctl 0x00010301, DIG1 BE_EN 0x101, HPD1 sense 1; OTG0/DIG1/HPD1 equal to load (the bit-8 exemption of 8b decision 1 worked: no "differs" hits); underflow OTG 0 HUBP 0. One sample (t+6) shows OTG0 status 0x00010002 instead of 0x00020002; no check tripped (I: not meaningful) |
+| Plane checks | **PASS**: expected 0x8002000000, flip pending 0, HUBP power-gated 0, underflow 0, CRC changes 0 (from t+1 s), torn reads 0, cursor/SMU/flip_status errors 0 |
+| Revert | dead-man timer at 30 s: `COMMIT ABORT: revert`, wrote HUBP0 `ADDRESS_HIGH` 0x80 then `ADDRESS` 0 (seq 671-672: 0x0eb2c 0x80, 0x0eb28 0x02000000 -> 0); no DC call. `EARLIEST_INUSE` back to the GOP surface 0x8000000000 **after 7996 us** (about half a frame, I). User: no blink (U). Scanout gate PASS after the stage and after 30 s |
+| Post-revert 3 s | sampling **PASS** (frame 92170 -> 92350, 60/s, addr 0x8000000000, OTG/DIG1/HPD1 as load). "plane checks" **FAIL**, only on "CRC changes 2": expected, not a hardware fault. HUBP0 is back on the GOP surface, which is the live desktop (app_server keeps drawing into it), so its CRC changes (RG at t+1..t+3: 0xa4755a28, 0xdf08608d, 0xc4dac6bd). The CRC-constant check must not apply after the revert (open item 1) |
+| Counts, cost | stack high water 5864 of 131072 bytes (plan run 9040); `dc_hardware_init` 79.5 ms; deny-list hits 0; dm stubs hit 0; 4 warnings (the `dmub_cacp_enable_fractional_pwm` stub, from `dc_hardware_init`, unchanged); writes done 671 refused 0 out-of-BAR 0; trace for the stage: 370 written, 0 refused (incl. the 2 revert writes) |
+| End state | `HUBP0_DCHUBP_CNTL` 0x000f0408 after the stage, 0x000f0400 after 30 s, vs 0x000f1002 at load: status bits, do not compare by value (8a, 8b) |
+
+### The formatter clamp (FMT0)
+
+I: `FMT_CLAMP_CNTL` is 0x13414 in this log (the trace has no register names; the 0 then 1 pair matches 8a). It went **0 -> 1 (full range) already in the commit part** (seq 360, applied, as in P1d.2: `p1d2_commit_trace_raw.txt` seq 360), and the plane part toggles it **1 -> 0 -> 1** (seq 611, 612; a read-modify-write pair, final value 1). The user saw correct colours and range with it applied (U), and the CRC is constant, so the clamp change was harmless on this sink. Whether 8a decision 3 (`DITHER_OPTION_DISABLE`, `FMT_BIT_DEPTH_CONTROL`) was applied in this build is not visible in this log (not checked).
+
+### Real plane part versus the plan simulation (`p1d3_plan_report.txt`)
+
+The plan run's plane part ends before its flip to buffer B (seq 621-632, 12 writes); the comparison is plane add + post-update.
+
+| Class | Plan (seq 396-620) | Real (396-670) | Why |
+|---|---|---|---|
+| Writes | 225 | **275** | +50 |
+| open | 122 | **171** | +49 |
+| same value | 35 | 35 | equal |
+| trigger | 6 | 6 | equal |
+| plane budget | 43 | 43 | equal |
+| SMU plane allowlist | 18 | 18 | equal: all six messages come from the plane add (V) |
+| DMUB publish/GPINT | 1 | **2** | the second `CLK_MGR` NOTIFY_CLOCKS (seq 664) comes from `dc_post_update_surfaces_to_stream`, which the dry run left early (the dropped flip looked pending; 8a "Limit") (I) |
+| refused, hard-deny | 0, 0 | 0, 0 | equal |
+| DMUB commands (stage total) | 2 (VBIOS + 1 CLK_MGR) | 3 | same cause |
+| Commit part | 93: same value 14, FE stereosync 2 | 93: same value 15, FE stereosync 1 | the read-modify-write artifact of 8b (seq 375), nothing new |
+
+Where the +49 open writes are (real trace seq; I: block names by offset range): seq 617-663 = **47 writes of the post-update (`optimize_bandwidth`)**, all open class: `0x10a48` x2 and `0x10b38` x2 (0 -> 0x33, 0 -> 0x3300), the DCHUBBUB watermark block `0x0e6f0-0x0e778` (the writes at 0x0e6f4-0x0e778 are all old = new, i.e. the programmed values written again; `0x0e6f0` 0x20001002 same, `0x0e5e8` 0x00040202 -> 0x00040219), `0x00564` 0x00ff00ff and `0x005d8` x4 (same value); and **2 writes** `0x0d554` 0 -> 1 -> 0 inside the plane add, which the plan run issues in its commit part but not in its plane part (I: a conditional path that depends on earlier writes being real). So the first look at the `optimize_bandwidth` register set: watermarks re-written with their own values, one more NOTIFY_CLOCKS, no SMU message.
+
+Further differences, none changing a class count:
+
+- **`0x0ea98`** (HUBPREQ0, `generic_reg_update_ex`, old 0 in both runs): plan 0 -> **0x00050006**, real 0 -> **0x00010007**. Not a dropped-write artifact (old is 0 in both), so the dry run predicted other field values than the hardware path programs. I cannot name the fields from the trace (no register map in the docs); the P1d.2 plan had 0x00050000. Same budget class in both. The colours were right on hardware (U). Open item 5.
+- Read-modify-write artifacts of the dropped writes (same writers, different old values; as 8b, I): `DCHUBP_CNTL` 0x0eacc (the dry run keeps 0x000f1002 as old; real 0x000f0002, 0x000e0000, 0x000e0400, 0x000f0402), 0x10640 (0x24000000 vs 0x00100001 -> 0x24100101), 0x25600 0x4000 vs 0x4100, 0x2400c 0xffff0461/0421 vs 0462/0422, 0x13400, 0x13414, 0x14128, 0x0eb6c 0x04100000 vs 0x04100200, 0x10780.
+- Timing: plan 1.39 s (commit 554 ms, plane add 821 ms; `REG_WAIT` timeouts in `optc3_lock` and `mpc3_power_on_ogam_lut`; "DMCUB error - collecting diagnostic data" after each allowed DMUB command, because the inbox write was dropped and the firmware never saw the command: I) versus real 54.7 ms with 0 timeouts (V).
+- Flip: the plan continues with a flip to buffer B (`0x0eb28` -> 0x02800000); `plane 30` does not flip, so none of that is in the real run.
+
+### Open items before P1d.4
+
+1. **Post-revert CRC check off.** "plane checks FAIL" after the revert is "CRC changes 2" only: HUBP0 shows the live desktop, so constancy cannot hold. The sampler must not apply the CRC-constant check (or must not count CRC changes) after the revert; every other post-revert check passed. Code follow-up.
+2. **Buffer B is not filled.** `src/kernel/scanout.c:10`: `shortcut: B (the P1d.4 bar pattern) is not filled yet`. P1d.4's pass rule (every CRC in {crcA, crcB}) needs B filled and crcB known before the flip loop. The A fill takes 4.2 s (outside the gate window); a pattern fill for B needs no GOP read.
+3. **The revert restores only HUBP0's address.** No DC call until reboot: the DPP/MPC/OPP, OTG0 OPTC/DLG, DCHUBBUB watermarks, FMT clamp and the six SMU clock requests stay as DC left them while the GOP surface is scanned again (I). The user saw no change at the revert and the 3 s post-revert sampler passed; for the 120 s P1d.4 run keep the reboot as the real fallback and sample longer after the revert.
+4. **OTG CRC stays enabled after the revert** (`OTG CRC continuous -> 1`, never turned off; I). Harmless; for P1d.4 it is the pass criterion, so decide explicitly to leave it on.
+5. **`0x0ea98` plan versus real mismatch** (above): resolve before trusting the plan run as the predictor of the flip writes (same surface path).
+6. **Latency numbers**: 7 us to A is the first latch with no flip pending, not a flip latency; the P1d.4 flip latency (<= 2 frames, 0 timeouts) is still unmeasured.
+7. **FMT dither**: confirm the dither setting of this build before P1d.4 compares bar-pattern CRCs (a dither change would alter crcB).
 
 ## 9. Risks and open questions
 

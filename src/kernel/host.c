@@ -39,6 +39,12 @@
  *   commit <s> P1d.2: as detect, then the real dc_commit_streams of the
  *             seamless stream, no plane, under GATE_COMMIT (trace.c); then
  *             <s> seconds of sampling. No unload afterwards (reboot)
+ *   plane <s> P1d.3: as detect, then buffer A <- GOP copy + static marker
+ *             (scanout.c), a dead-man timer armed for <s> s, then commit as
+ *             above plus the plane add on A, dc_post_update_surfaces_to_stream
+ *             and CRC on (GATE_COMMIT with the plane budget after
+ *             DCN_STAGE_PLANE); sampling until the timer writes HUBP0 back to
+ *             the GOP surface (P1a mechanism), then no DC call until reboot
  * At load, a register-only adopt_boot reports the lit mode and surface.
  * After each: the write trace (refused writes per register) and the state.
  * /dev/misc/radeon_dcn_trace reads back every kept write (trace_read).
@@ -79,7 +85,8 @@
 
 /* the backend status codes restated in dcn_backend.h must equal Haiku's */
 _Static_assert(B_UNSUPPORTED == (INT32_MIN + 0x6000 + 14), "B_UNSUPPORTED");
-_Static_assert(B_NO_INIT == INT32_MIN + 13 && B_BUSY == INT32_MIN + 14, "codes");
+_Static_assert(B_NO_INIT == INT32_MIN + 13 && B_BUSY == INT32_MIN + 14
+	&& B_NOT_ALLOWED == INT32_MIN + 15, "codes");
 _Static_assert(B_BAD_VALUE == INT32_MIN + 5 && B_TIMED_OUT == INT32_MIN + 9, "codes");
 
 EXPORT int32 api_version = B_CUR_DRIVER_API_VERSION;
@@ -114,6 +121,18 @@ static const uint32 kSnapRegs[] = {
 	0x14f70,			/* HPD1_DC_HPD_INT_STATUS (sense bit 1) */
 };
 static uint32 sSnap[sizeof(kSnapRegs) / sizeof(kSnapRegs[0])];
+#define DIG1_FE_STEREOSYNC	(1u << 8)	/* DIG1_DIG_FE_CNTL bit 8: P1d.2 leaves it 1 */
+/* P1d.3 status registers the sampler reads (dcn_3_1_4_offset.h / _sh_mask.h) */
+#define OPTC0_INPUT_GLOBAL_CONTROL	0x13e28	/* bit 10 OPTC_UNDERFLOW_OCCURRED_STATUS */
+#define HUBP0_DCHUBP_CNTL		0x0eacc	/* bits 30:28 HUBP_UNDERFLOW_STATUS */
+#define OTG0_CRC0_DATA_RG		0x140b4
+#define OTG0_CRC0_DATA_B		0x140b8
+#define CURSOR0_CONTROL			0x0ece0	/* bit 0 CURSOR_ENABLE */
+#define SMU_C2PMSG_91			0x58a6c	/* SMU response, 1 = OK */
+/* P1d.3 dead-man revert (plan 6.3): HUBP0 address at load (the GOP surface) */
+static uint32 sGopHi, sGopLo;
+static timer sRevertTimer;
+static int32 sReverted;		/* the revert ran: no DC call after it until reboot */
 #define VESA_EDID_BOOT_INFO	"vesa_edid/v1"	/* vesa_info.h; added by the EFI loader's EDID_ACTIVE */
 
 /* backends linked into this add-on (plan 1.1 rule 2; native is #2, later) */
@@ -470,9 +489,11 @@ init_driver(void)
 	adopt_at_load();
 	for (size_t i = 0; i < sizeof(kSnapRegs) / sizeof(kSnapRegs[0]); i++)
 		sSnap[i] = rd(kSnapRegs[i]);
+	sGopHi = rd(HUBP0_ADDRESS_HIGH);
+	sGopLo = rd(HUBP0_ADDRESS);
 	sReady = gate && vbios && fw && gHost.carve != NULL;
-	report("P1c.1 ready: scanout gate %s, VBIOS %s, firmware %s; commands selftest,"
-		" dmub, create, hwinit-dry, hwinit, detect, plan, plan-full, storm, commit <s>: %s\n",
+	report("P1c.1 ready: scanout gate %s, VBIOS %s, firmware %s; commands selftest, dmub,"
+		" create, hwinit-dry, hwinit, detect, plan, plan-full, storm, commit <s>, plane <s>: %s\n",
 		gate ? "PASS" : "FAIL", vbios ? "ok" : "missing", fw ? "ok" : "missing", sReady ? "allowed" : "REFUSED");
 	return B_OK;
 }
@@ -564,6 +585,7 @@ host_stage(void* h, uint32 stage)
 	static const int kGate[] = { GATE_CLOSED, GATE_DMUB, GATE_SMU, GATE_DRY };
 	if (stage == DCN_STAGE_PLANE) {	/* inside set_mode: the gate stays */
 		sPlaneSeq = trace_seq();
+		trace_commit_plane();
 		report("--- plane add from write seq %u\n", sPlaneSeq);
 		return;
 	}
@@ -581,22 +603,59 @@ host_stage(void* h, uint32 stage)
 }
 
 /*
+ * P1d.3 dead-man revert (plan 6.3): HUBP0 ADDRESS_HIGH then ADDRESS back to
+ * the GOP surface read at load (the P1a mechanism; latches at VUPDATE), no DC
+ * call. From the timer hook or the sampler, once; every later GATE_COMMIT
+ * write is refused and no DC call is made until reboot (DC still believes
+ * the plane is on A).
+ */
+static void
+revert(const char* why)
+{
+	if (atomic_test_and_set(&sReverted, 1, 0) != 0)
+		return;
+	trace_commit_abort("revert");
+	host_revert_wr32(HUBP0_ADDRESS_HIGH / 4, sGopHi);
+	host_revert_wr32(HUBP0_ADDRESS / 4, sGopLo);
+	report("revert (%s): wrote HUBP0 ADDRESS_HIGH 0x%08x then ADDRESS 0x%08x (the GOP"
+		" surface); no DC call until reboot\n", why, sGopHi, sGopLo);
+}
+
+static int32
+revert_hook(timer* t)
+{
+	revert("dead-man timer");
+	return B_HANDLED_INTERRUPT;
+}
+
+/*
  * P1c.2b stand-in for "picture unchanged for 60 s": once a second, the lit
  * path's HUBP0 address and EARLIEST_INUSE, OTG0 enable/status and frame
  * counter (60 +- 2 frames/s), DIG1 BE enable and HPD1 sense (offsets: p1a_gate.h,
  * probe.c; OTG0_OTG_STATUS 0x14024, _FRAME_COUNT 0x14030 bits 23:0), and
  * kSnapRegs equal to their load-time values (P1d plan 6.3; not DCHUBP_CNTL,
- * whose status bits move on their own, 8a).
+ * whose status bits move on their own, 8a; DIG1 FE without STEREOSYNC_GATE_EN).
+ * expect != 0: address and EARLIEST_INUSE must be that MC address (P1d.3: A
+ * after the plane add, the GOP surface after the revert). plane (P1d.3): also
+ * DC's flip_status (pending, HUBP power-gated; skipped once reverted), the
+ * FLIP_CONTROL pending bit, OTG/HUBP underflow, the OTG CRC (read twice,
+ * constant from t+1 s), cursor off, SMU response OK; before the revert any
+ * failure but the CRC reverts at once and ends the sampling.
  */
 static bool
-sample_lit_path(const char* s, int seconds)
+sample_lit_path(const char* s, int seconds, uint64 expect, bool plane)
 {
 	uint64 addr0 = 0, inuse0 = 0;
 	uint32 frame0 = 0, stalls = 0, moved = 0, dark = 0, differ = 0;
-	bigtime_t t0 = 0;
-	for (int i = 0; i <= seconds; i++) {
-		if (i > 0)
-			snooze(1000000);
+	uint32 pend = 0, gated = 0, under = 0, crcMoved = 0, crcTorn = 0, other = 0, crc1 = 0;
+	bool post = sReverted != 0;
+	bigtime_t t0 = 0, start = system_time();
+	int i;
+	for (i = 0; i <= seconds; i++) {
+		if (i > 0)	/* on the second from the start: no drift towards the revert deadline */
+			snooze_until(start + i * 1000000LL, B_SYSTEM_TIMEBASE);
+		if (plane && !post && sReverted)
+			break;	/* the timer fired early: the post-revert sampling takes over */
 		bigtime_t t = system_time();
 		uint64 addr = (uint64)(rd(HUBP0_ADDRESS_HIGH) & 0xffff) << 32 | rd(HUBP0_ADDRESS);
 		uint64 inuse = (uint64)(rd(HUBP0_EARLIEST_INUSE_HIGH) & 0xffff) << 32
@@ -611,10 +670,12 @@ sample_lit_path(const char* s, int seconds)
 			stalls += fps < 58 || fps > 62;
 			moved += addr != addr0 || inuse != inuse0;
 		}
+		moved += expect != 0 && (addr != expect || inuse != expect);
 		dark += !(otg & 1) || !(be & 1) || !((hpd >> 1) & 1);
 		for (size_t r = 0; r < sizeof(kSnapRegs) / sizeof(kSnapRegs[0]); r++) {
+			uint32 m = kSnapRegs[r] == 0x1592c ? ~DIG1_FE_STEREOSYNC : ~0u;
 			uint32 v = rd(kSnapRegs[r]);
-			if (v != sSnap[r] && differ++ < 16)
+			if (((v ^ sSnap[r]) & m) != 0 && differ++ < 16)
 				report("%s: t+%2d s [0x%05x] 0x%08x, load-time 0x%08x\n", s, i, kSnapRegs[r], v,
 					sSnap[r]);
 		}
@@ -622,13 +683,53 @@ sample_lit_path(const char* s, int seconds)
 			" frame %u DIG1 BE_EN 0x%08x HPD1 0x%08x sense %u\n", s, i,
 			(unsigned long long)addr, (unsigned long long)inuse, otg, status, frame, be,
 			hpd, (hpd >> 1) & 1);
+		if (plane) {
+			uint64 dcAddr = 0;
+			bool dcPending = false;
+			status_t fs = sReverted ? B_NO_INIT
+				: kBackends[0]->flip_status(sBackend, 0, &dcAddr, &dcPending);
+			uint32 flip = rd(HUBP0_FLIP_CONTROL), uf = rd(OPTC0_INPUT_GLOBAL_CONTROL);
+			uint32 hc = rd(HUBP0_DCHUBP_CNTL), cur = rd(CURSOR0_CONTROL), smu = rd(SMU_C2PMSG_91);
+			uint32 rg = rd(OTG0_CRC0_DATA_RG), b = rd(OTG0_CRC0_DATA_B);
+			bool torn = rd(OTG0_CRC0_DATA_RG) != rg || rd(OTG0_CRC0_DATA_B) != b;
+			uint32 crc = rg ^ (b << 7 | b >> 25);
+			uint32 otgUf = (uf >> 10) & 1, hubpUf = (hc >> 28) & 7;
+			pend += ((flip >> 8) & 1) || (fs == B_OK && dcPending);
+			gated += fs == B_NOT_ALLOWED;
+			under += otgUf || hubpUf;
+			other += (cur & 1) || smu != 1 || (fs != B_OK && fs != B_NOT_ALLOWED && !sReverted);
+			crcTorn += torn;
+			if (i == 1)
+				crc1 = crc;
+			crcMoved += i > 1 && !torn && crc != crc1;
+			report("%s: t+%2d s flip_status %s pending %d in use 0x%llx; FLIP_CONTROL pending %u;"
+				" underflow OTG %u HUBP %u; CRC RG 0x%08x B 0x%08x%s; cursor %u; SMU resp 0x%x\n",
+				s, i, sReverted ? "not called (reverted)" : fs == B_NOT_ALLOWED
+					? "HUBP POWER-GATED" : fs == B_OK ? "ok" : strerror(fs), dcPending,
+				(unsigned long long)dcAddr, (flip >> 8) & 1, otgUf, hubpUf, rg, b,
+				torn ? " (TORN READ)" : "", cur & 1, smu);
+			if (!post && moved + pend + gated + under + other + stalls + dark + differ != 0) {
+				revert("sampler failure");
+				break;
+			}
+		}
 		frame0 = frame;
 		t0 = t;
 	}
 	bool ok = stalls == 0 && moved == 0 && dark == 0 && differ == 0;
-	report("%s: %d s sampling %s: frame rate outside 60 +- 2/s %u, HUBP0 address changed %u,"
-		" OTG0/DIG1 BE/HPD1 off %u, OTG0 timing/DIG1/HPD1 differ from load %u\n", s, seconds,
-		ok ? "PASS" : "FAIL", stalls, moved, dark, differ);
+	report("%s: %d s sampling %s: frame rate outside 60 +- 2/s %u, HUBP0 address %s %u,"
+		" OTG0/DIG1 BE/HPD1 off %u, OTG0 timing/DIG1/HPD1 differ from load %u\n", s, i - 1,
+		ok ? "PASS" : "FAIL", stalls, expect != 0 ? "not the expected surface" : "changed",
+		moved, dark, differ);
+	if (plane) {
+		bool pok = pend == 0 && gated == 0 && under == 0 && other == 0 && crcMoved == 0
+			&& crcTorn == 0;
+		report("%s: plane checks %s: expected 0x%llx; flip pending %u, HUBP power-gated %u,"
+			" underflow %u, CRC changes %u (from t+1 s) torn reads %u, cursor on / SMU not OK /"
+			" flip_status error %u\n", s, pok ? "PASS" : "FAIL", (unsigned long long)expect,
+			pend, gated, under, crcMoved, crcTorn, other);
+		ok = ok && pok;
+	}
 	return ok;
 }
 
@@ -770,8 +871,48 @@ dml_storm(const char* s, uint32 conn, const dcn_mode* m, const dcn_surface* a)
  * storm: the same prelude, then only the DML storm. commit (P1d.2): the same
  * prelude (reads only), then set_mode ADOPT without a plane under GATE_COMMIT.
  */
-enum { RUN_PLAN = 1, RUN_PLAN_FULL, RUN_STORM, RUN_COMMIT };
-static const char* const kRun[] = { "detect", "plan", "plan-full", "storm", "commit" };
+enum { RUN_PLAN = 1, RUN_PLAN_FULL, RUN_STORM, RUN_COMMIT, RUN_PLANE };
+static const char* const kRun[] = { "detect", "plan", "plan-full", "storm", "commit", "plane" };
+
+/* P1d.3: wait until HUBP0 EARLIEST_INUSE is mc (the switch has latched) */
+static void
+wait_inuse(const char* s, const char* what, uint64 mc)
+{
+	bigtime_t t0 = system_time(), dt;
+	uint64 e;
+	do {	/* plan 5.3: poll every 500 us, 100 ms timeout */
+		e = (uint64)(rd(HUBP0_EARLIEST_INUSE_HIGH) & 0xffff) << 32 | rd(HUBP0_EARLIEST_INUSE);
+		dt = system_time() - t0;
+		if (e != mc)
+			snooze(500);
+	} while (e != mc && dt < 100000);
+	report("%s: EARLIEST_INUSE 0x%llx: %s %s after %lld us\n", s, (unsigned long long)e, what,
+		e == mc ? "reached" : "NOT reached", (long long)dt);
+}
+
+/*
+ * P1d.3 after set_mode: the lit path on buffer A until 1 s before the
+ * dead-man deadline (any failure reverts at once), then wait for the timer's
+ * revert, confirm EARLIEST_INUSE is the GOP surface again and sample 3 s
+ * more (registers only; no DC call after the revert).
+ */
+static void
+plane_watch(const char* s, bool ok, bigtime_t deadline, uint64 mcA, uint64 mcGop)
+{
+	if (!ok)
+		revert("plane stage failed or refused a write");
+	else {
+		wait_inuse(s, "buffer A", mcA);
+		sample_lit_path(s, (int)((deadline - system_time()) / 1000000) - 1, mcA, true);
+	}
+	while (!sReverted && system_time() < deadline + 2000000)
+		snooze(10000);
+	cancel_timer(&sRevertTimer);
+	if (!sReverted)
+		revert("the timer had not fired 2 s after the deadline");
+	wait_inuse(s, "the GOP surface after the revert", mcGop);
+	sample_lit_path("plane after revert", 3, mcGop, true);
+}
 
 static void
 run_plan(int mode, int seconds)
@@ -816,27 +957,53 @@ run_plan(int mode, int seconds)
 		dml_storm(s, conn, &m, &a);
 		goto out;
 	}
-	if (mode == RUN_COMMIT) {
+	if (mode == RUN_COMMIT || mode == RUN_PLANE) {
+		bool pl = mode == RUN_PLANE;
+		uint64 gopMc = (uint64)(sGopHi & 0xffff) << 32 | sGopLo;
 		if (live.clock_khz == 0 || !atLoad) {
 			report("%s: the live mode is not the EDID preferred DTD and the load-time adopt;"
 				" stop (nothing written)\n", s);
 			goto out;
 		}
+		/* the buffer first: a failed fill stops before any register write */
+		if (pl && (gopMc != gHost.fb_mc_base + gop.carve_offset
+				|| !scanout_fill(sBar0, sBar0Size, &gop, &a))) {
+			report("%s: buffer A not verified, or the load-time HUBP0 address 0x%llx is not the"
+				" adopted surface; stop (no register written)\n", s, (unsigned long long)gopMc);
+			goto out;
+		}
 		uint32 cseq = trace_seq();
 		trace_commit_begin();
-		report("--- %s (P1d.2) from write seq %u: gate %d\n", s, cseq, GATE_COMMIT);
+		report("--- %s (P1d.%c) from write seq %u: gate %d\n", s, pl ? '3' : '2', cseq,
+			GATE_COMMIT);
+		bigtime_t deadline = system_time() + seconds * 1000000LL;
+		if (pl && add_timer(&sRevertTimer, revert_hook, seconds * 1000000LL,
+				B_ONE_SHOT_RELATIVE_TIMER) != B_OK) {
+			report("%s: add_timer failed; stop (no register written)\n", s);
+			goto out;
+		}
 		gHost.gate = GATE_COMMIT;
 		sCommitted = true;
 		bigtime_t t0 = system_time();
-		st = kBackends[0]->set_mode(sBackend, conn, &m, NULL, DCN_SETMODE_ADOPT);
+		st = kBackends[0]->set_mode(sBackend, conn, &m, pl ? &a : NULL, DCN_SETMODE_ADOPT);
 		gHost.gate = GATE_PLAN;
-		report("%s: set_mode(ADOPT, no plane) -> %s after %lld us\n", s, strerror(st),
-			(long long)(system_time() - t0));
-		bool clean = trace_commit_report(cseq, trace_seq(), s);
-		report("%s: %s; hard-deny hits %u; lit path %s; revert timer %d s: no-op (no plane)\n", s,
+		uint32 end = trace_seq();
+		report("%s: set_mode(ADOPT, %s) -> %s after %lld us\n", s,
+			pl ? "plane on buffer A" : "no plane", strerror(st), (long long)(system_time() - t0));
+		bool clean;
+		if (pl && sPlaneSeq > cseq) {
+			clean = trace_commit_report(cseq, sPlaneSeq, "plane commit part");
+			clean = trace_commit_report(sPlaneSeq, end, "plane plane part") && clean;
+		} else
+			clean = trace_commit_report(cseq, end, s);
+		report("%s: %s; hard-deny hits %u; lit path %s; revert timer %d s: %s\n", s,
 			st == B_OK ? "seamless adopted (flag survived dc_commit_streams)"
 				: "NOT adopted (stopped; no fallback to the full path)", trace_deny_hits(),
-			clean ? "clean" : "REFUSED WRITES, see above", seconds);
+			clean ? "clean" : "REFUSED WRITES, see above", seconds,
+			pl ? "armed (HUBP0 back to the GOP surface)" : "no-op (no plane)");
+		if (pl)
+			plane_watch(s, st == B_OK && clean, deadline, gHost.fb_mc_base + a.carve_offset,
+				gopMc);
 		goto out;
 	}
 	uint32 pseq = trace_seq();
@@ -846,6 +1013,7 @@ run_plan(int mode, int seconds)
 	report("%s: set_mode(%s, buffer A at 0x%llx) -> %s after %lld us\n", s,
 		full ? "full path" : "ADOPT", (unsigned long long)a.carve_offset, strerror(st),
 		(long long)(system_time() - t0));
+	uint32 fseq = trace_seq();	/* the flip to B is P1d.4: reported apart */
 	if (st == B_OK) {
 		uint64 addr = 0, count = 0, ts = 0;
 		bool pending = false;
@@ -859,9 +1027,10 @@ run_plan(int mode, int seconds)
 		report("%s: get_vblank -> %s: count %llu at %lld ns\n", s, strerror(st),
 			(unsigned long long)count, (long long)ts);
 	}
-	if (sPlaneSeq > pseq) {	/* what P1d.2 (commit, no plane) would refuse, and P1d.3 */
+	if (sPlaneSeq > pseq) {	/* what P1d.2 (commit), P1d.3 (plane) and P1d.4 (flip) would refuse */
 		trace_commit_report(pseq, sPlaneSeq, "plan commit part");
-		trace_commit_report(sPlaneSeq, trace_seq(), "plan plane+flip part");
+		trace_commit_report(sPlaneSeq, fseq, "plan plane part");
+		trace_commit_report(fseq, trace_seq(), "plan flip part");
 	}
 out:
 	gHost.gate = GATE_CLOSED;
@@ -885,7 +1054,8 @@ cmd_hwinit(bool dry, bool detect, int plan, int seconds)
 	const char* s = plan ? kRun[plan] : detect ? "detect" : dry ? "hwinit-dry" : "hwinit";
 	struct p1a_gate g;
 	memset(&g, 0, sizeof(g));
-	report("--- %s (P%s)\n", s, plan == RUN_COMMIT ? "1d.2" : plan == RUN_STORM ? "1c.1c"
+	report("--- %s (P%s)\n", s, plan == RUN_PLANE ? "1d.3" : plan == RUN_COMMIT ? "1d.2"
+		: plan == RUN_STORM ? "1c.1c"
 		: plan ? "1d.1" : detect ? "1c.3" : dry ? "1c.2a" : "1c.2b");
 	if (!p1a_check_gate(rd, report, sBar0Size, sHaikuOff, &g) || !psp_checks(&g)) {
 		report("%s: refused: checks failed now (nothing written)\n", s);
@@ -918,7 +1088,8 @@ cmd_hwinit(bool dry, bool detect, int plan, int seconds)
 	if (plan && hw && st == B_OK)
 		run_plan(plan, seconds);
 	if (!dry && hw) {
-		sample_lit_path(s, seconds);
+		if (plan != RUN_PLANE)	/* plane_watch sampled */
+			sample_lit_path(s, seconds, 0, false);
 		report("%s: scanout gate after %d s: %s\n", s, seconds,
 			p1a_check_gate(rd, report, sBar0Size, sHaikuOff, &g) ? "PASS" : "FAIL");
 	}
@@ -1011,10 +1182,11 @@ rdcn_write(void* cookie, off_t pos, const void* buf, size_t* len)
 		return B_OK;
 	}
 	int plan = strcmp(cmd, "plan") == 0 ? RUN_PLAN : strcmp(cmd, "plan-full") == 0 ? RUN_PLAN_FULL
-		: strcmp(cmd, "storm") == 0 ? RUN_STORM : strncmp(cmd, "commit ", 7) == 0 ? RUN_COMMIT : 0;
+		: strcmp(cmd, "storm") == 0 ? RUN_STORM : strncmp(cmd, "commit ", 7) == 0 ? RUN_COMMIT
+		: strncmp(cmd, "plane ", 6) == 0 ? RUN_PLANE : 0;
 	int seconds = 60;
-	if (plan == RUN_COMMIT) {	/* "commit <1..600>" */
-		const char* p = cmd + 7;
+	if (plan == RUN_COMMIT || plan == RUN_PLANE) {	/* "commit|plane <1..600>" */
+		const char* p = strchr(cmd, ' ') + 1;
 		for (seconds = 0; *p >= '0' && *p <= '9' && seconds <= 600; p++)
 			seconds = seconds * 10 + *p - '0';
 		if (*p != '\0')

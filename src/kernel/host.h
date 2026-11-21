@@ -71,6 +71,10 @@ uint32 trace_deny_hits(void);
 /* P1d.2 GATE_COMMIT: reset before a commit (or plan) stage; abort refuses every later write */
 void trace_commit_begin(void);
 void trace_commit_abort(const char* why);
+/* P1d.3: DCN_STAGE_PLANE reached; the plane budget, SMU allowlist and NOTIFY_CLOCKS open */
+void trace_commit_plane(void);
+/* P1d.3 revert: one write past the gate (safe in a timer hook), traced as "revert" */
+void host_revert_wr32(uint32 dword, uint32 v);
 /* writes [from, to) classified as GATE_COMMIT would (GATE_PLAN entries: simulated);
  * true when nothing would be or was refused on the lit path */
 bool trace_commit_report(uint32 from, uint32 to, const char* s);
@@ -97,6 +101,8 @@ void worker_selftest(void);
 /* scanout.c: host-owned scanout surfaces, VRAM [8 MiB, 64 MiB) (P1d plan 5.2, 7.2) */
 bool scanout_valid(const dcn_surface* s);
 bool scanout_buffer(int i, uint32 width, uint32 height, dcn_surface* s);
+/* P1d.3: A <- GOP copy + static marker via write-combined BAR0; false unless read back ok */
+bool scanout_fill(uint64 bar0, uint64 bar0Size, const dcn_surface* gop, const dcn_surface* a);
 void scanout_selftest(void);
 
 /* carve.c: sub-allocator over the DC part of the carve-out mapping */

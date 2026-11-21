@@ -36,6 +36,7 @@ typedef int64 bigtime_t;
 #define B_TIMED_OUT	(INT32_MIN + 9)
 #define B_NO_INIT	(INT32_MIN + 13)
 #define B_BUSY		(INT32_MIN + 14)
+#define B_NOT_ALLOWED	(INT32_MIN + 15)
 #define B_UNSUPPORTED	(INT32_MIN + 0x6000 + 14)
 #endif
 
@@ -154,6 +155,8 @@ typedef struct dcn_backend_ops {	/* core -> backend; 19 ops */
 		const dcn_surface* s, uint32 flags);
 	status_t (*set_surface)(struct dcn_backend* b, uint32 crtc, const dcn_surface* s,
 		uint32 flags);
+	/* B_NOT_ALLOWED (results filled) when DC holds the HUBP power-gated: its pending
+	 * check is then meaningless (hubp2_is_flip_pending, dcn20_hubp.c) */
 	status_t (*flip_status)(struct dcn_backend* b, uint32 crtc, uint64* addr_in_use,
 		bool* pending);
 	status_t (*set_cursor)(struct dcn_backend* b, uint32 crtc, const void* argb64x64,

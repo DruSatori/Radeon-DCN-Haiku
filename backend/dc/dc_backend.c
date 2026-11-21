@@ -960,6 +960,13 @@ static void do_flip_status(void *arg)
 	*c->addr = ps->current_address.grph.addr.quad_part >= c->b->dm.ops->fb_mc_base
 		? ps->current_address.grph.addr.quad_part - c->b->dm.ops->fb_mc_base : ~0ull;
 	c->st = B_OK;
+	for (uint32 i = 0; i < c->b->dc->res_pool->pipe_count; i++) {
+		const struct pipe_ctx *p = &c->b->dc->current_state->res_ctx.pipe_ctx[i];
+
+		if (p->plane_state == c->b->plane && p->plane_res.hubp != NULL
+			&& p->plane_res.hubp->power_gated)
+			c->st = B_NOT_ALLOWED;
+	}
 }
 
 static status_t dcb_flip_status(struct dcn_backend *b, uint32 crtc, uint64 *addr, bool *pending)

@@ -31,6 +31,7 @@ enum {
 	GATE_SMU,	/* P1c.1b: only MP1_SMN_C2PMSG_67/83/91, allowlisted messages */
 	GATE_OPEN,	/* P1c.2b: all but the deny list */
 	GATE_DRY,	/* P1c.2a dc_hardware_init: only create's 10 audio/HPD registers */
+	GATE_DDC,	/* P1c.3 detection: DC_I2C engine and DDC pads only */
 };
 
 struct host {

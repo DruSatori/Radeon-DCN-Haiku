@@ -253,16 +253,39 @@ static status_t dcb_connector_info(struct dcn_backend *b, uint32 conn, dcn_conne
 	return B_OK;
 }
 
+static const char *signal_name(enum signal_type s);
+
 static void do_detect(void *arg)
 {
 	struct call *c = arg;
 	struct dc_link *link = c->b->dc->links[c->conn];
 	dcn_connection *out = c->out;
 
-	/* never train the link during detection (plan 8.2, P1c.3) */
+	struct dc_sink *k;
+	bool ok;
+
+	/*
+	 * Never train the link during detection (plan 8.2, P1c.3). For HDMI the
+	 * only destructive verify is FRL pre-training, which also needs
+	 * edid_caps.max_frl_rate != 0; dm_helpers_parse_edid_caps never sets it.
+	 * With local_sink NULL before the first detect, link_disconnect_sink
+	 * only drops a reference: no DPMS or stream change on the lit link.
+	 */
 	c->b->dc->debug.skip_detection_link_training = true;
-	dc_link_detect(link, DETECT_REASON_BOOT);
-	out->connected = link->local_sink != NULL;
+	ok = dc_link_detect(link, DETECT_REASON_BOOT);
+	k = link->local_sink;
+	c->b->dm.ops->log("detect: link %u dc_link_detect %d type %d sink %s signal %s"
+		" edid %u B mfr 0x%04x product 0x%04x serial 0x%08x week %u year %u name '%s'"
+		" hdmi %d scdc %d hdcp2ver 0x%02x lanes %u\n", link->link_index, ok, (int)link->type,
+		k != NULL ? "yes" : "no", k != NULL ? signal_name(k->sink_signal) : "-",
+		k != NULL ? k->dc_edid.length : 0, k != NULL ? k->edid_caps.manufacturer_id : 0,
+		k != NULL ? k->edid_caps.product_id : 0, k != NULL ? k->edid_caps.serial_number : 0,
+		k != NULL ? k->edid_caps.manufacture_week : 0,
+		k != NULL ? k->edid_caps.manufacture_year + 1990 : 0,
+		k != NULL ? (const char *)k->edid_caps.display_name : "", k != NULL && k->edid_caps.edid_hdmi,
+		k != NULL && k->edid_caps.scdc_present, link->hdcp_caps.rx_caps.fields.version,
+		link->reported_link_cap.lane_count);
+	out->connected = k != NULL;
 	out->max_lanes = link->reported_link_cap.lane_count;
 	out->max_rate_khz = link->reported_link_cap.link_rate * 27000u;	/* 0.27 Gbps units */
 	c->st = B_OK;
@@ -277,6 +300,10 @@ static status_t dcb_detect(struct dcn_backend *b, uint32 conn, dcn_connection *o
 		return B_NO_INIT;
 	if (conn >= b->dc->link_count)
 		return B_BAD_INDEX;
+	/* shortcut: physical connectors only; DPIA HPD is a DMUB query (P1e) */
+	if (b->dc->links[conn]->ep_type != DISPLAY_ENDPOINT_PHY
+		|| dc_is_virtual_signal(b->dc->links[conn]->connector_signal))
+		return B_UNSUPPORTED;
 	st = b->dm.ops->run_big_stack(b->dm.host, do_detect, &c);
 	return st != B_OK ? st : c.st;
 }

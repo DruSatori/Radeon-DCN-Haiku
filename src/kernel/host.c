@@ -22,6 +22,9 @@
  *   hwinit    P1c.2b: as hwinit-dry with dc_hardware_init's writes real
  *             (GATE_OPEN minus the deny list, trace.c), VBIOS golden init
  *             skipped, then 60 s of lit-path sampling
+ *   detect    P1c.3: as hwinit, then dc_link_detect on each physical link
+ *             under GATE_DDC (DDC/I2C engine only) and each sink's EDID,
+ *             then the 60 s sampling
  * After each: the write trace (refused writes per register) and the state.
  * /dev/misc/radeon_dcn_trace reads back every kept write (trace_read).
  *
@@ -331,7 +334,7 @@ init_driver(void)
 	};
 	sReady = gate && vbios && fw && gHost.carve != NULL;
 	report("P1c.1 ready: scanout gate %s, VBIOS %s, firmware %s; commands selftest,"
-		" dmub, create, hwinit-dry, hwinit: %s\n", gate ? "PASS" : "FAIL", vbios ? "ok" : "missing",
+		" dmub, create, hwinit-dry, hwinit, detect: %s\n", gate ? "PASS" : "FAIL", vbios ? "ok" : "missing",
 		fw ? "ok" : "missing", sReady ? "allowed" : "REFUSED");
 	return B_OK;
 }
@@ -469,19 +472,83 @@ sample_lit_path(const char* s, int seconds)
 	return ok;
 }
 
+/* P1c.3: EDID bytes, block checksums and the base block's detailed timings */
+static void
+report_edid(uint32 conn, const uint8* e, size_t len)
+{
+	for (size_t i = 0; i < len; i += 32) {
+		char hex[65] = "";
+		for (size_t j = 0; j < 32 && i + j < len; j++)
+			snprintf(hex + 2 * j, 3, "%02x", e[i + j]);
+		report("detect: link %u edid %03x: %s\n", conn, (unsigned)i, hex);
+	}
+	for (size_t b = 0; b + 128 <= len; b += 128) {
+		uint8 sum = 0;
+		for (int i = 0; i < 128; i++)
+			sum += e[b + i];
+		report("detect: link %u edid block %u tag 0x%02x checksum %s\n", conn,
+			(unsigned)(b / 128), e[b], sum == 0 ? "ok" : "BAD");
+	}
+	/* the first detailed timing is the preferred mode (EDID 1.3+) */
+	for (int d = 54; d <= 108 && len >= 128; d += 18) {
+		const uint8* t = e + d;
+		uint32 khz = (t[0] | t[1] << 8) * 10;
+		if (khz == 0)
+			continue;	/* display descriptor, not a timing */
+		uint32 ha = t[2] | (t[4] >> 4) << 8, hb = t[3] | (t[4] & 0xf) << 8;
+		uint32 va = t[5] | (t[7] >> 4) << 8, vb = t[6] | (t[7] & 0xf) << 8;
+		if (ha + hb == 0 || va + vb == 0)
+			continue;
+		uint32 mhz = (uint32)((uint64)khz * 1000000 / ((ha + hb) * (va + vb)));
+		report("detect: link %u %s timing %ux%u@%u.%03u Hz pixel clock %u kHz htotal %u"
+			" vtotal %u%s\n", conn, d == 54 ? "preferred" : "detailed", ha, va, mhz / 1000,
+			mhz % 1000, khz, ha + hb, va + vb, t[17] & 0x80 ? " interlaced" : "");
+	}
+}
+
+/* P1c.3: detect every physical link with only the DDC/I2C engine writable */
+static void
+detect_links(void)
+{
+	static uint8 edid[2048];
+	uint32 seq = trace_seq(), n = kBackends[0]->connector_count(sBackend);
+	report("--- detect from write seq %u: gate %d (DDC/I2C only)\n", seq, GATE_DDC);
+	for (uint32 i = 0; i < n; i++) {
+		dcn_connection c;
+		memset(&c, 0, sizeof(c));
+		gHost.gate = GATE_DDC;
+		bigtime_t t0 = system_time();
+		status_t st = kBackends[0]->detect(sBackend, i, &c);
+		gHost.gate = GATE_CLOSED;
+		report("detect: link %u: %s, connected %u, %lld us\n", i,
+			st == B_UNSUPPORTED ? "skipped (not a physical connector)"
+				: st == B_OK ? "detected" : "FAILED", c.connected,
+			(long long)(system_time() - t0));
+		size_t len = sizeof(edid);
+		if (st == B_OK && c.connected
+			&& kBackends[0]->read_edid(sBackend, i, edid, &len) == B_OK)
+			report_edid(i, edid, len);
+	}
+	trace_report(seq, false);
+	report("detect: writes from seq %u to %u in /dev/" TRACE_DEVICE "; deny list hits %u;"
+		" REG_WAIT timeouts %u\n", seq, trace_seq(), trace_deny_hits(),
+		hdcn_regwait_timeouts());
+}
+
 /*
  * P1c.2a (dry): dmub, create, then dc_hardware_init with every write dropped.
  * P1c.2b: the same with dc_hardware_init's writes real (GATE_OPEN: all but
  * the deny list, trace.c) and bios_golden_init skipped (dc_backend.c), then
- * 60 s of lit-path sampling.
+ * 60 s of lit-path sampling. P1c.3 (detect): hwinit, then detect_links
+ * before the sampling.
  */
 static status_t
-cmd_hwinit(bool dry)
+cmd_hwinit(bool dry, bool detect)
 {
-	const char* s = dry ? "hwinit-dry" : "hwinit";
+	const char* s = detect ? "detect" : dry ? "hwinit-dry" : "hwinit";
 	struct p1a_gate g;
 	memset(&g, 0, sizeof(g));
-	report("--- %s (P1c.2%s)\n", s, dry ? "a" : "b");
+	report("--- %s (P1c.%s)\n", s, detect ? "3" : dry ? "2a" : "2b");
 	if (!p1a_check_gate(rd, report, sBar0Size, sHaikuOff, &g) || !psp_checks(&g)) {
 		report("%s: refused: checks failed now (nothing written)\n", s);
 		return B_NOT_ALLOWED;
@@ -508,6 +575,8 @@ cmd_hwinit(bool dry)
 	report_state(s);
 	report("%s: dc_hardware_init writes from seq %u to %u in /dev/" TRACE_DEVICE "\n", s,
 		sStageSeq, trace_seq());
+	if (detect && hw && st == B_OK)
+		detect_links();
 	if (!dry && hw) {
 		sample_lit_path(s, 60);
 		report("%s: scanout gate after 60 s: %s\n", s,
@@ -601,7 +670,8 @@ rdcn_write(void* cookie, off_t pos, const void* buf, size_t* len)
 		return B_OK;
 	}
 	if (strcmp(cmd, "dmub") != 0 && strcmp(cmd, "create") != 0
-		&& strcmp(cmd, "hwinit-dry") != 0 && strcmp(cmd, "hwinit") != 0) {
+		&& strcmp(cmd, "hwinit-dry") != 0 && strcmp(cmd, "hwinit") != 0
+		&& strcmp(cmd, "detect") != 0) {
 		*len = 0;
 		return B_BAD_VALUE;
 	}
@@ -616,7 +686,8 @@ rdcn_write(void* cookie, off_t pos, const void* buf, size_t* len)
 		return B_BUSY;
 	}
 	status_t st = strcmp(cmd, "dmub") == 0 ? cmd_dmub()
-		: strcmp(cmd, "create") == 0 ? cmd_create() : cmd_hwinit(strcmp(cmd, "hwinit-dry") == 0);
+		: strcmp(cmd, "create") == 0 ? cmd_create()
+		: cmd_hwinit(strcmp(cmd, "hwinit-dry") == 0, strcmp(cmd, "detect") == 0);
 	if (st != B_OK)
 		*len = 0;
 	return st;

@@ -4,7 +4,7 @@ Marks: **V** = verified (source line, command output, or hardware result). **I**
 Paths: `amd/` = `upstream/linux/drivers/gpu/drm/amd/` (Linux 7.4-rc3, 65e4fd94). `dc/` = `amd/display/dc/`. `box` = `ssh haiku780` (read-only for planning). Register byte offsets are BAR5 offsets, `(segment base + dword) * 4` (seg1 0xc0, seg2 0x34c0, `dcn_3_1_4_offset.h`).
 Inputs: `AMDGPU-P1-PLAN.md` (P1d/P1e rows, 6.2-6.4, 9), `AMDGPU-P1C-PLAN.md` (whole, 8.2, 8.2a, 8.2b), `include/dcn_backend.h`, `backend/dc/dc_backend.c`, `src/kernel/{host,trace}.c`.
 Start state: `p1c-dc` @ 06f583c. P1a (HUBP0 flip), P1b (DMUB via PSP), P1c (`dc_create`, `dc_hardware_init`, detect, EDID) done on hardware. P1d exit (from the P1 plan): **test image stable 10 min; flips tear-free.**
-**Status (2026-11-21): P1d.0 to P1d.4 DONE (V, `haiku780`, `p1c-dc`; 8a-8d; P1d.4 @ 65ac441: 118 s A/B flip loop, 6917 flips, every CRC matched its per-position table, 0 timeouts, underflow 0; user saw a smooth bar, no tearing, no blink, U). The run's own verdict line says FAIL only on 3 torn CRC pair reads (a sampling artifact, not tearing; fix in progress, 8d). P1d.5 (soak) is next, after the open items at the end of 8d.**
+**Status (2026-11-21): P1d DONE (exit met; V `haiku780`, `p1c-dc`; 8a-8e). P1d.5 @ 260eaf8: 600 s soak, 598 s sampler PASS, static CRC constant for 540 s, 3556 flips with 0 timeouts and underflow 0, revert and post-revert PASS; user saw a steady picture and a smooth bar without tearing (U). The run's verdict line says FAIL only on 1 "unchanged" CRC after a 2-frame flip, a check artifact (8e; fix in progress). Open items: end of 8e.**
 
 ## 0. Summary and recommendations
 
@@ -171,7 +171,7 @@ P1d needs **no accelerant**: app_server keeps `framebuffer.accelerant` on the GO
 | **P1d.2** `commit 30` (**DONE**, 8b) | real `dc_commit_streams` of the seamless stream, **no plane**; `GATE_COMMIT`; sampler; revert timer 30 s (no-op: nothing to revert) | user: **no blink, no flicker, desktop unchanged**; hard-deny hits 0; `OTG0`/`DIG1`/HPD1 snapshot equal (exceptions: DIG1 FE STEREOSYNC_GATE_EN, 8b); same-value writes as predicted (exception: seq 375, 8b); frame counter 60/s; scanout gate PASS; log says "seamless adopted" (flag survived) | U | **M-H** (first DC write sequence on the live pipe; the resync trigger) | reboot | +100 |
 | **P1d.3** `plane 30` (**DONE**, 8c) | P1d.2, then plane update to buffer A (GOP copy + marker), `dc_post_update_surfaces_to_stream`, CRC on, sampler, revert timer 30 s | user reports: any blank at the switch (expect none), marker visible, colours/range as desktop; HUBP0 EARLIEST_INUSE == A, `is_flip_pending` false, `hubp->power_gated` false; underflow 0; CRC stable; SMU messages only the allowlist; revert at 30 s restores the desktop | U | **H** (first HUBP0/MPC/DPP/OPP programming, clock change under scan) | revert timer, reboot | +150 |
 | **P1d.4** `flips 120` (**DONE**, 8d) | P1d.3, then A/B flip loop at 60 Hz with the bar pattern, polled completion, latency histogram | every sampled CRC in {crcA, crcB}; flip latency <= 2 frames, 0 timeouts; underflow 0; user: no tearing, no flicker, bar steps cleanly | U | M | revert timer 120 s, reboot | +100 |
-| **P1d.5** `soak 600` | static image 540 s, flip loop last 60 s; sampler every second | **P1d exit:** 10 min, sampler 0 failures, CRC constant (static), CRC in {A,B} (flips), underflow 0, SMU responsive, user: picture steady, flips tear-free | U | M | revert timer 600 s, reboot | +50 |
+| **P1d.5** `soak 600` (**DONE**, 8e) | static image 540 s, flip loop last 60 s; sampler every second | **P1d exit:** 10 min, sampler 0 failures, CRC constant (static), CRC in {A,B} (flips), underflow 0, SMU responsive, user: picture steady, flips tear-free | U | M | revert timer 600 s, reboot | +50 |
 | **P1d.6** (optional, not in the P1d exit) full modeset | flag not set, `enable_accelerated_mode` + `enable_stream_timing` + `enable_link`; first without, then (second boot) with `bios_golden_init`; the user times the blank | lights up at native mode; blank duration recorded; no PHY or DMUB fault; golden-init verdict (section 4); then HDMI mode once, watched | U | **H** (DMUB VBIOS commands on the PHY, never run; whole link) | reboot (GOP returns at power-on) | +150 |
 
 Dry-run (P1d.1) has its own gate: it may only proceed if `plan` showed the seamless flag survived `acquire_resource_from_hw_enabled_state` (log line) and the timing check passed; otherwise the answer to section 2 changes to "blank is unavoidable" and the user decides before P1d.2. **Gate passed** (8a): flag 1 after `dc_commit_streams`, timing MATCH.
@@ -404,6 +404,65 @@ Same write total (275) and the same open, trigger, DMUB and SMU counts. Comparin
 3. **OTG0 `OTG_STATUS` (0x14024) varies and no check looks at it.** The sampler prints it; in the 119 flip samples: 0x00020021 x101; 0x00010021 x8 (t+9, 27, 36, 60, 69, 81, 98, 118); 0x00020025 x5 (t+12, 50, 80, 88, 90); 0x00050021 x3 (t+14, 42, 85); and two samples with the low byte 0x02 as at load and after the revert, 0x00010002 (t+24) and 0x00020002 (t+64). After the revert (GOP surface): 0x00020002 x4 (in 8c, one sample 0x00010002). Facts only: bits 31:20 are 0 in every sample, bits 19:16 take 1, 2 or 5, the low byte is 0x21 (0x25 five times) in all but two plane-on samples. `upstream/.../dcn10_optc.h` names the register's fields (`OTG_V_BLANK`, `OTG_V_ACTIVE_DISP`, and others), but the bit positions are in the generated `sh_mask` headers, which are not under `upstream/`, so I assign no bits. No check tripped (60 frames/s, timing equal to load, underflow 0). Look up the field layout, then decide whether P1d.5 checks any of it or only logs it.
 4. **P1d.5 `soak 600`** (540 s static, then 60 s of flips): the 118 s run showed no drift in HUBP0 address, DIG1, HPD1, timing or SMU response (0x1 in every sample) and underflow 0; the trace buffer keeps only 65536 writes (83374 here), so a 10 minute run with flips needs the per-run write count checked or the flip part of the trace left uncounted.
 5. **Carry-overs from 8c.** The revert restores only HUBP0's address (8c item 3): it worked again and the 3 s post-revert sampler passed; keep the reboot as the real fallback. OTG CRC stays on after the revert (8c item 4; it is the pass criterion, left on). FMT dither (8c item 7) is still not visible in this log and was not checked; 0 unknown CRCs over 465 positions shows the pixel pipeline was deterministic during the run (I). `0x0ea98` plan versus real (8c item 5) is not on the flip path and stays open.
+
+## 8e. Results: P1d.5 (V, `ssh haiku780`, `p1c-dc` @ 260eaf8, 2026-11-21)
+
+Logs (agent scratchpad): `p1d5_soak_{report,trace_raw,rc}.txt`. Committed excerpt: `docs/trace/p1d5-soak.txt` (fill, GATE_COMMIT summaries, first flip, sampler every 60 s plus t+537..t+541 and the last, flip summary, revert, post-revert). `soak 600` rc=0; run window 09:46:52-09:56:59 (607 s; the end is the rc file's time, the start as given with the run, I). Writes were applied to hardware.
+
+### P1d.5 `soak 600` (540 s static, then 60 s A/B flips, DONE; the run's own verdict line is FAIL on 1 "unchanged", see below)
+
+| Item | Result |
+|---|---|
+| User at the monitor | **box and patches showed, steady through the static part; smooth bar, no tearing; the desktop came back clean** (U) |
+| Buffer fill | A (VRAM 0x2000000) and B from one GOP copy, 1920x1080 read back ok, marker and patches ok; pixels differing on VRAM read-back A 0, B 0; **5.16 s** (5159463 us), before gate 7 |
+| `set_mode(ADOPT, plane on buffer A)` | No error, 49.5 ms (49472 us); live OTG0 equals the stream (MATCH); `dc_commit_streams` OK 8.6 ms, seamless flag 1 after the commit, 0 after the plane add (22.5 ms); revert timer 600 s armed |
+| GATE_COMMIT, commit part | **93 writes**: open 71, same value 15, trigger 2, DIG1 FE stereosync 1, plan budget 2, plane budget 0, DMUB 2; refused 0, hard-deny 0 (identical to 8b-8d) |
+| GATE_COMMIT, plane part | **275 writes**: open 171, same value 36, trigger 6, plane budget 42, DMUB 2, SMU plane allowlist 18; refused 0, hard-deny 0, dropped 0; DMUB commands allowed 3, refused 0 (identical to 8d) |
+| GATE_COMMIT, first flip | **12 writes** (seq 671-682): open 0, same value 4, trigger 7, plane budget 1, DMUB 0, SMU 0; refused 0, hard-deny 0 (identical to 8d) |
+| Sampler | **598 s PASS**: frame rate outside 60 +- 2/s 0, HUBP0 address not the expected surface 0, OTG0/DIG1 BE/HPD1 off 0, OTG0 timing/DIG1/HPD1 differ from load 0. 599 samples (t+0..t+598): HUBP0 addr and in-use 0x8002000000 in all; flip_status ok, flip pending 0, underflow OTG 0 and HUBP 0, cursor 0, SMU resp 0x1 in all; OTG0 frame counter 47662 -> 83543 |
+| Static CRC | constant for the whole static phase: RG 0x489eb095, B 0x52bf95aa in all 539 samples (t+0..t+538). **Plane checks PASS**: expected 0x8002000000; flip pending 0, HUBP power-gated 0, underflow 0, **CRC changes 0**, torn reads 0, **retried 0**, cursor / SMU / flip_status errors 0 |
+| Flip loop | starts at t+539; bar 64 px grey, 8 px/flip; **3556 flips**; latency 0 frames **7**, 1 **3548**, 2 **1**, >=3 0; **mean 16315 us, max 24084 us**; **timeouts 0** |
+| CRC check | **3554 checked over 465 bar positions x direction**: unknown (torn / underflow / wrong frame) **0**, **unchanged 1**, torn reads 0, read retries **1** (not a failure), lag 0 |
+| Revert | **by the loop, 1 s before the deadline**: `COMMIT ABORT: revert`, wrote HUBP0 `ADDRESS_HIGH` 0x80 then `ADDRESS` 0; `EARLIEST_INUSE` back to 0x8000000000 after **5318 us**; no DC call until reboot |
+| Post-revert 3 s | sampling **PASS** (frame 83545 -> 83725, 60/s, addr 0x8000000000) and plane checks **PASS** (the CRC changes there: RG 0xdbf8e213, then 0xff724760 x3; no constant check after the revert, 8c item 1) |
+| Counts, cost | trace: 43042 register writes attempted, 43042 written, 0 refused; stage writes from seq 303 to 43345, **under the 65536-entry ring, so the raw trace holds the whole run**; `dc_hardware_init` 81.2 ms; REG_WAIT timeouts 0, deny-list hits 0, dm stubs hit 0, 4 warnings; DM reg reads 402894 |
+
+### Why the run says "flip checks FAIL" (unchanged 1)
+
+The verdict line reads `flip checks FAIL (no failure or refusal, latency <= 2 frames, 0 timeouts, CRC unknown/unchanged/torn 0; underflow: the sampler)`. Its only failing term is **unchanged 1**; every other term is 0 or inside its limit. The count is already 1 in the first flip line (t+539, flips 16, latency 0/15/1/0, max 24084 us) and never moves again to t+598:
+
+`soak: t+539 s flips 16, latency frames 0/1/2/3+ 0/15/1/0 max 24084 us, timeouts 0, CRC unknown 0 unchanged 1 lag 0`
+
+So the one unchanged CRC and the single 2-frame-latency flip both fall within the first 16 flips. Cause (I, from the counts and the mechanism): the completion check compares the CRC read at completion with the one for the previous flip. A flip that takes 2 frames shows flip k-1's picture twice, so the completion CRC equals the previous one and is counted "unchanged". That is neither a stuck flip nor tearing (unknown 0, torn 0, every other CRC matched its per-position table, user saw none, U). The criterion allows latency <= 2 frames, so the unchanged check contradicts it. A code fix (skip the unchanged check after a 2-frame flip) is in progress, not in 260eaf8. The 8e numbers stay.
+
+P1d.4 also had its slowest flip early (I): max latency 24151 us is already in the t+3 s line (flips 16; V, `p1d4_flips_report.txt`), so it was among the first 16 flips there too. That run had latency-2 count 0 and unchanged 0, so it was not a 2-frame flip; the same cause is not shown. Both runs put the slowest flip at the start, which fits a slow first flip after the plane add (I).
+
+### P1d exit (against the section 8 P1d.5 criterion)
+
+| Criterion | Result |
+|---|---|
+| 10 min | **met**: 600 s deadline, run 09:46:52-09:56:59, 599 samples, rc=0 |
+| Sampler 0 failures | **met**: 598 s sampling PASS, plane checks PASS, post-revert PASS |
+| CRC constant (static) | **met**: 539 of 539 static samples RG 0x489eb095 B 0x52bf95aa; CRC changes 0, retried 0 |
+| CRC in {A,B} (flips), replaced by the per-position table (8d) | **met** for the picture: 3554 checked over 465 positions x direction, unknown 0, torn 0 (1 retry resolved); the one "unchanged" is the artifact above |
+| Underflow 0 | **met**: OTG 0 and HUBP 0 in all 599 samples |
+| SMU responsive | **met**: resp 0x1 in all samples; 0 SMU refusals |
+| User: picture steady, flips tear-free | **met** (U) |
+
+**P1d exit met.** The only failing check is "unchanged 1" after a 2-frame flip, a measurement artifact.
+
+### Open items after P1d
+
+1. **Unchanged check after a 2-frame flip** (8e): code fix in progress; re-run `soak` or `flips` for a clean PASS line on record.
+2. **`0x0ea98` plan versus real** (8c item 5): plan 0x00050006, real 0x00010007, not on the flip path; unresolved.
+3. **Revert scope** (8c item 3; 8d, 8e): the revert restores only HUBP0's address; it worked in 8c, 8d and 8e; reboot stays the real fallback.
+4. **OTG CRC left on after the revert** (8c item 4): still on; it is the pass criterion.
+5. **Trace ring wrap on long runs** (8d item 4): not hit in 8e (43345 writes < 65536); a longer run or more flips will wrap, so the write count must be checked or the flip part left uncounted.
+6. **FMT dither confirmation** (8c item 7; 8d item 5): not checked directly; unknown 0 over 465 positions shows a deterministic pixel pipeline (I).
+7. **OTG0 `OTG_STATUS` (0x14024) bits** (8d item 3): varies (8e: 0x00010002, 0x00020002, 0x00050002, 0x00010021, 0x00020021, 0x00020025), no check, field layout not looked up.
+8. **Report line overflow** (8d item 2): status of its patch not re-verified; the 8e summary lines are intact.
+9. **"0 frame" latencies** (8d): 7 of 3556 here; not a latency claim without a finer clock (I).
+10. **P1d.6** (optional full modeset, section 8): not started; not part of the P1d exit.
 
 ## 9. Risks and open questions
 

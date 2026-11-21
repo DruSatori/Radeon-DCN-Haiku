@@ -1,0 +1,55 @@
+P1d.2 `commit 30` - the commit-stage write list (gate 7, seq 303-395, 93 writes) and its summary
+Source: p1d2_commit_report.txt (box haiku780, branch p1c-dc @ ba7ac37, run 2026-11-21, rc=0). Writes were applied to hardware (not dropped). Only non-open writes are listed; 71 open writes are counted in the summary.
+
+commit: scanout gate after: PASS
+commit: 1920x1080 142380 kHz (sink EDID preferred DTD has the live geometry), htotal 2100 vtotal 1130 hsync 2008-2052 - vsync 1084-1089 +, surface offset 0x0 pitch 7680 1920x1080 format 2, conn 1
+commit: EDID preferred mode 1920x1080 142380 kHz hsync 2008-2052 - vsync 1084-1089 +; equal to the load-time adopt: yes
+set_mode: live OTG0 (DIG FE 1, preferred_engine 1): 1920x1080 total 2100x1130 fp 88/4 sync 44/5; stream 1920x1080 total 2100x1130 fp 88/4 sync 44/5 pol h0 v1: MATCH
+set_mode: link 1 stream signal DVI 1920x1080 142380 kHz, seamless flag 1 (set by the backend)
+hook: enable_accelerated_mode called (otg/pipe -1, call 1)
+hook: enable_accelerated_mode: 1 of 1 streams seamless -> power_down_all_hw_blocks skipped
+hook: init_pipes called (otg/pipe -1, call 1)
+dmub gate: cmd type 128 sub_type 0 04020f01 0000379e 00000000 -> allowed
+hook: resync_fifo_dccg_dio called (otg/pipe 0, call 1)
+set_mode: dc_commit_streams -> DC OK after 8725 us; seamless flag after commit 1; bios is_accelerated_mode 1
+set_mode: after commit: pipe 0 stream other otg 0 stream_enc 1 hubp 0 plane no seamless 1
+commit: set_mode(ADOPT, no plane) -> No error after 17336 us
+commit: seq 321 [0x1406c] 0x00000000 -> 0x02000000 trigger
+commit: seq 322 [0x13e28] 0x00000000 -> 0x00001000 plan budget
+commit: seq 364 [0x14098] 0x00000000 -> 0x00000000 same value
+commit: seq 365 [0x13fcc] 0x00000000 -> 0x00000000 same value
+commit: seq 366 [0x13fc4] 0x00000000 -> 0x00000000 same value
+commit: seq 367 [0x13fc0] 0x00000000 -> 0x00000000 same value
+commit: seq 368 [0x14104] 0x02010000 -> 0x00020000 plan budget
+commit: seq 369 [0x1592c] 0x01000000 -> 0x01000000 same value
+commit: seq 370 [0x159c4] 0x10020200 -> 0x10020200 same value
+commit: seq 371 [0x14004] 0x00010301 -> 0x00010301 same value
+commit: seq 372 [0x1592c] 0x01000000 -> 0x01000000 same value
+commit: seq 373 [0x1592c] 0x01000000 -> 0x01000100 DIG1 FE stereosync (final-value rule)
+commit: seq 374 [0x0da58] 0x00000200 -> 0x00000240 DMUB publish/GPINT
+commit: seq 375 [0x1592c] 0x01000100 -> 0x01000100 same value
+commit: seq 376 [0x1592c] 0x01000100 -> 0x01000100 same value
+commit: seq 378 [0x00490] 0x00193d00 -> 0x00193d3d trigger
+commit: seq 380 [0x13e2c] 0xfff00000 -> 0xfff00000 same value
+commit: seq 381 [0x13fb8] 0x00030000 -> 0x00030000 same value
+commit: seq 382 [0x13e40] 0x00000000 -> 0x00000000 same value
+commit: seq 393 [0x14050] 0x00000000 -> 0x00000000 same value
+commit: seq 394 [0x14108] 0x00000000 -> 0x00000000 same value
+commit: seq 395 [0x0dae0] 0x00000000 -> 0x10080001 DMUB publish/GPINT
+commit as GATE_COMMIT: 93 writes: open 71, same value 15 (hard-deny registers 2), trigger 2, DIG1 FE stereosync 1, plan budget 2, DMUB publish/GPINT 2; refused: SMU 0, lit path/DMCUB 0, HARD-DENY 0; dropped after abort/DMUB refusal 0
+commit: DIG1_DIG_FE_CNTL final-value rule VIOLATION: before 0x01000000, at the end 0x01000100
+commit: DMUB commands since the stage began: allowed 1, refused 0
+commit: seamless adopted (flag survived dc_commit_streams); hard-deny hits 0; lit path REFUSED WRITES, see above; revert timer 30 s: no-op (no plane)
+trace: 93 register writes attempted, 93 written, 0 refused
+commit: writes from seq 303 to 396 in /dev/misc/radeon_dcn_trace; REG_WAIT timeouts 0 (since load); deny list hits 0
+commit: p1d: stream link 1 signal DVI seamless 1, plane no MC 0x0, optimized_required 0
+commit: p1d: hook enable_accelerated_mode called 1
+commit: p1d: hook init_pipes called 1
+commit: p1d: hook enable_stream_timing called 0
+commit: p1d: hook enable_tmds_link_output called 0
+commit: p1d: hook enable_stream called 0
+commit: p1d: hook unblank_stream called 0
+commit: p1d: hook resync_fifo_dccg_dio called 1
+commit: scanout gate after: PASS
+commit: 30 s sampling FAIL: frame rate outside 60 +- 2/s 0, HUBP0 address changed 0, OTG0/DIG1 BE/HPD1 off 0, OTG0 timing/DIG1/HPD1 differ from load 31
+commit: scanout gate after 30 s: PASS

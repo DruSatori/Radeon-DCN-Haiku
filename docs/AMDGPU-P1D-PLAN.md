@@ -4,7 +4,7 @@ Marks: **V** = verified (source line, command output, or hardware result). **I**
 Paths: `amd/` = `upstream/linux/drivers/gpu/drm/amd/` (Linux 7.4-rc3, 65e4fd94). `dc/` = `amd/display/dc/`. `box` = `ssh haiku780` (read-only for planning). Register byte offsets are BAR5 offsets, `(segment base + dword) * 4` (seg1 0xc0, seg2 0x34c0, `dcn_3_1_4_offset.h`).
 Inputs: `AMDGPU-P1-PLAN.md` (P1d/P1e rows, 6.2-6.4, 9), `AMDGPU-P1C-PLAN.md` (whole, 8.2, 8.2a, 8.2b), `include/dcn_backend.h`, `backend/dc/dc_backend.c`, `src/kernel/{host,trace}.c`.
 Start state: `p1c-dc` @ 06f583c. P1a (HUBP0 flip), P1b (DMUB via PSP), P1c (`dc_create`, `dc_hardware_init`, detect, EDID) done on hardware. P1d exit (from the P1 plan): **test image stable 10 min; flips tear-free.**
-**Status (2026-11-20): P1d.0 and P1d.1 DONE (V, `haiku780`, `p1c-dc` @ b3354ba, results in 8a). P1d.2 is next and is gated on the open decisions at the end of 8a.**
+**Status (2026-11-21): P1d.0, P1d.1 and P1d.2 DONE (V, `haiku780`, `p1c-dc`; 8a, 8b; P1d.2 @ ba7ac37, user saw no blink, U). P1d.3 (first plane programming) is next and is gated on the open decisions at the end of 8b.**
 
 ## 0. Summary and recommendations
 
@@ -168,7 +168,7 @@ P1d needs **no accelerant**: app_server keeps `framebuffer.accelerant` on the GO
 |---|---|---|---|---|---|---|
 | **P1d.0** build and read-only (**DONE**, 8a) | backend ops of 7.1, host `scanout.c`, `GATE_PLAN`/`GATE_COMMIT`, dm-lite `hdmi_mode` policy, `adopt` text in the load report; **P1c.1c items 2-3** (DML under a 1 kHz timer storm, hash equal to the quiet run) run as part of the `plan` stage below | `-Werror` build, `check_build.sh` gates, load report shows `adopt: 1920x1080 142380 kHz, surface offset 0 pitch 7680, conn 1` equal to the EDID DTD and `gate PASS`; no GPU write at load | A | L | none | ~700 |
 | **P1d.1** `plan` (dry commit) (**DONE**, 8a) | boot, the `detect` bring-up (dmub, create, 2b hwinit, detect) with `hdmi_mode` off (so the sink is DVI), then stream build, our timing check, seamless flag, `dc_commit_streams`, `dc_update_planes_and_stream`, flip, CRC configure, all under `GATE_PLAN`; second boot: same with the flag **not** set (`plan-full`, tells us the cost of the full path) | `docs/trace/p1d1-plan.txt` committed; review finds **no predicted change** in the hard-deny set for the seamless plan; every lit-path write value-identical or in the expected class (HUBP0, flip, update lock, MPC/DPP/OPP, hubbub, watermarks); trigger-register list reviewed with the user; SMU/DMUB command lists reviewed; stack high water recorded (DML on the 128 KiB stack); DML hash equal under storm; unexpected dm stubs/warnings 0 | U (run), A (review) | L-M (2b's writes only) | reboot | +150 |
-| **P1d.2** `commit 30` | real `dc_commit_streams` of the seamless stream, **no plane**; `GATE_COMMIT`; sampler; revert timer 30 s (no-op: nothing to revert) | user: **no blink, no flicker, desktop unchanged**; hard-deny hits 0; `OTG0`/`DIG1`/HPD1 snapshot equal; same-value writes as predicted; frame counter 60/s; scanout gate PASS; log says "seamless adopted" (flag survived) | U | **M-H** (first DC write sequence on the live pipe; the resync trigger) | reboot | +100 |
+| **P1d.2** `commit 30` (**DONE**, 8b) | real `dc_commit_streams` of the seamless stream, **no plane**; `GATE_COMMIT`; sampler; revert timer 30 s (no-op: nothing to revert) | user: **no blink, no flicker, desktop unchanged**; hard-deny hits 0; `OTG0`/`DIG1`/HPD1 snapshot equal (exceptions: DIG1 FE STEREOSYNC_GATE_EN, 8b); same-value writes as predicted (exception: seq 375, 8b); frame counter 60/s; scanout gate PASS; log says "seamless adopted" (flag survived) | U | **M-H** (first DC write sequence on the live pipe; the resync trigger) | reboot | +100 |
 | **P1d.3** `plane 30` | P1d.2, then plane update to buffer A (GOP copy + marker), `dc_post_update_surfaces_to_stream`, CRC on, sampler, revert timer 30 s | user reports: any blank at the switch (expect none), marker visible, colours/range as desktop; HUBP0 EARLIEST_INUSE == A, `is_flip_pending` false, `hubp->power_gated` false; underflow 0; CRC stable; SMU messages only the allowlist; revert at 30 s restores the desktop | U | **H** (first HUBP0/MPC/DPP/OPP programming, clock change under scan) | revert timer, reboot | +150 |
 | **P1d.4** `flips 120` | P1d.3, then A/B flip loop at 60 Hz with the bar pattern, polled completion, latency histogram | every sampled CRC in {crcA, crcB}; flip latency <= 2 frames, 0 timeouts; underflow 0; user: no tearing, no flicker, bar steps cleanly | U | M | revert timer 120 s, reboot | +100 |
 | **P1d.5** `soak 600` | static image 540 s, flip loop last 60 s; sampler every second | **P1d exit:** 10 min, sampler 0 failures, CRC constant (static), CRC in {A,B} (flips), underflow 0, SMU responsive, user: picture steady, flips tear-free | U | M | revert timer 600 s, reboot | +50 |
@@ -180,7 +180,7 @@ Sizes are lines of new C (I): backend ~450, host ~450 (scanout, sampler, command
 
 ## 8a. Results: P1d.0 and P1d.1 (V, `ssh haiku780`, `p1c-dc` @ b3354ba, 2026-11-20)
 
-Logs (agent scratchpad, not yet committed; the `docs/trace/p1d1-plan.txt` of the P1d.1 exit criterion is still to be written from them): `p1d_0_load.txt`, `p1d_1_plan_{report,decoded,sequence}.txt`, `p1d_1_full_*`. Both boots: scanout gate PASS before and after, 60 s sampling PASS (frame counter never stalled, HUBP0 address unchanged, OTG0/DIG1 BE/HPD1 unchanged), `rc=0`.
+Logs (agent scratchpad; the P1d.1 exit-criterion listing is `docs/trace/p1d1-plan.txt`): `p1d_0_load.txt`, `p1d_1_plan_{report,decoded,sequence}.txt`, `p1d_1_full_*`. Both boots: scanout gate PASS before and after, 60 s sampling PASS (frame counter never stalled, HUBP0 address unchanged, OTG0/DIG1 BE/HPD1 unchanged), `rc=0`.
 
 ### P1d.0 (read-only load, DONE)
 
@@ -213,12 +213,73 @@ Full path confirmed: `power_down_all_hw_blocks` RUNS; VBIOS transmitter disable,
 
 ### Open decisions before P1d.2/P1d.3
 
+*Decisions 1-4 were applied in ba7ac37 (decision 1 was later found wrong for the real run, 8b).*
+
 1. **Gate rule for the `DIG1_DIG_FE_CNTL` stereosync toggle** that ends on the old value (0 -> 1 -> 0): allow a write sequence whose final value equals the old one, or exempt this field.
 2. **Reclassify `OTG0_OTG_TRIGA_MANUAL_TRIG`** (0x13fe8) from hard-deny to trigger: a one-shot manual vupdate trigger written only at plane add and flip. Requires DRR off (V_TOTAL_MIN/MAX/CONTROL stay at the no-DRR values); the rest of 0x13fd8-0x13ffc stays hard-deny.
 3. **`stream->dither_option = DITHER_OPTION_DISABLE`** to keep FMT0 identical to the GOP (no spatial dither); re-run `plan` and expect `FMT_BIT_DEPTH_CONTROL` to drop out of the change list (clamp 0 -> 1 to be reviewed separately).
 4. **Make the DML timer storm an opt-in selftest.** It clobbers xmm in interrupt context on all CPUs, including interrupted user threads, so it must not run in a normal `plan` or `commit`.
 
 Still unproven: the effect of the VBIOS `DIGX_ENCODER_CONTROL` STREAM_SETUP on the live DIG1. It runs inside the DMCUB and is invisible to the register trace; P1d.2 (watched, no plane) is the first time it reaches hardware.
+
+## 8b. Results: P1d.2 (V, `ssh haiku780`, `p1c-dc` @ ba7ac37, 2026-11-21)
+
+Logs (agent scratchpad): `p1d2_commit_{report,trace_raw,rc}.txt`, `p1d2_plan_{report,trace_raw}.txt` (the plan run of the same build). Committed excerpts: `docs/trace/p1d1-plan.txt` (the 330 dry writes of P1d.1), `docs/trace/p1d2-commit.txt` (the 93-write commit stage). `rc=0`.
+
+### P1d.2 `commit 30` (real `dc_commit_streams`, no plane, DONE)
+
+| Item | Result |
+|---|---|
+| User at the monitor | **no blink, screen unchanged** (U) |
+| `set_mode(ADOPT, no plane)` | No error, 17.3 ms; `dc_commit_streams` DC OK 8.7 ms (553 ms in the dry plan run, where REG_WAIT timed out); timing check MATCH; EDID DTD equals the load-time adopt |
+| Seamless flag | 1 before, **1 after commit**; `bios is_accelerated_mode` 1 |
+| Hooks | `power_down_all_hw_blocks` **skipped**; `enable_accelerated_mode` 1, `init_pipes` 1, `resync_fifo_dccg_dio` 1; `enable_stream_timing`, `enable_tmds_link_output`, `enable_stream`, `unblank_stream` **0** |
+| GATE_COMMIT | **93 writes** (seq 303-395, applied): open 71, same value 15 (2 on hard-deny regs: `OTG0_OTG_CONTROL` 0x14004, `OTG0_OTG_H_TIMING_CNTL` 0x13fb8), trigger 2, DIG1 FE 1, plan budget 2, DMUB 2. Refused 0, hard-deny hits 0, REG_WAIT timeouts 0 (since load) |
+| Trigger | `OTG0_OTG_DOUBLE_BUFFER_CONTROL` 0x1406c 0 -> 0x02000000 (seq 321); `DENTIST_DISPCLK_CNTL` 0x00490 0x00193d00 -> 0x00193d3d (seq 378) |
+| Budget | 0x13e28 (`ODM0_OPTC_INPUT_GLOBAL_CONTROL`) 0 -> 0x1000 (seq 322); 0x14104 0x02010000 -> 0x00020000 (seq 368) |
+| DMUB | VBIOS `DIGX_ENCODER_CONTROL` STREAM_SETUP (type 128, `04020f01 0000379e`) **allowed 1, refused 0**; GPINT `NOTIFY_STREAM_MASK` = `0x0dae0` 0 -> 0x10080001 with inbox WPTR `0x0da58` 0x200 -> 0x240 |
+| SMU | **none in the commit stage** (the `smu: message` lines 0x02, 0x0e, 0x0f, 0x10 and 0x0e, 0x0f, 0x11 in the report are the stage 2/3 prelude, create and `dc_hardware_init`, before seq 303; the SMU mailbox is closed in gate 7) |
+| Scanout gate | PASS after commit and after the 30 s sampler |
+| Sampler 30 s | frame rate 60 +- 2 in all 31 samples (60 or 61 per second); HUBP0 address 0x8000000000 and in-use unchanged; OTG0 ctl 0x00010301, DIG1 BE_EN 0x101, HPD1 sense 1 throughout. Verdict **FAIL** only on "differs from load": 31 hits; the 16 printed samples (t+0..t+15) show it is `DIG1_DIG_FE_CNTL` 0x1592c = 0x01000100 vs load 0x01000000 (`STEREOSYNC_GATE_EN` 1); the other 15 are not printed (I: same register, the count equals the sample count) |
+| Observation | `HUBP0_DCHUBP_CNTL` 0x000f1002 before the sampler, 0x000e1000 after 30 s: status bits, as in 8a (do not compare by value) |
+
+### Deviation from the P1d.1 prediction: `DIG1_DIG_FE_CNTL` ends at 0x01000100
+
+Write sequence to 0x1592c (all by `generic_reg_update_ex`; old = read-back; `trace_raw` seq 369-376):
+
+| seq | P1d.1 plan and P1d.2 plan (writes dropped) | P1d.2 commit (applied) |
+|---|---|---|
+| 369 | 0x01000000 -> 0x01000000 | same |
+| 372 | 0x01000000 -> 0x01000000 | same |
+| 373 | 0x01000000 -> **0x01000100** | same (lands) |
+| 374 | DMUB inbox WPTR (the VBIOS STREAM_SETUP) | same |
+| 375 | **0x01000000 -> 0x01000000** | **0x01000100 -> 0x01000100** |
+| 376 | 0x01000000 -> 0x01000000 | 0x01000100 -> 0x01000100 |
+
+Explanation (V for the code; I for the mapping of seq numbers to functions: the order and values fit, the trace records only the writer name `generic_reg_update_ex`):
+
+- seq 372/373 are `enc1_setup_stereo_sync()` (`upstream/linux/drivers/gpu/drm/amd/display/dc/dio/dcn10/dcn10_stream_encoder.c:1482-1489`), called from `setup_dio_stream_attribute()` (`dc/link/hwss/link_hwss_dio.c:124`, for a non-RGB, non-virtual signal): `REG_UPDATE(DIG_FE_CNTL, DIG_STEREOSYNC_SELECT, tg_inst)` then `REG_UPDATE(DIG_FE_CNTL, DIG_STEREOSYNC_GATE_EN, !enable)`. With no 3D timing `enable` is false, so GATE_EN becomes 1 (0x100). The GOP left it 0.
+- seq 374 and 375/376 are `enc1_stream_encoder_dvi_set_stream_attribute()` (`dcn10_stream_encoder.c:601-623`): the VBIOS encoder-control call (the DMUB STREAM_SETUP), then `enc1_stream_encoder_set_stream_attribute_helper()` (`dcn10_stream_encoder.c:464-478`), two more `REG_UPDATE(DIG_FE_CNTL, ...)`: `TMDS_PIXEL_ENCODING` and `TMDS_COLOR_FORMAT`, both 0.
+- `REG_UPDATE` is a read-modify-write. In the dry run seq 373 was dropped, so the read at 375/376 returned 0x01000000 and the writes of the other fields kept it. On hardware the read returned 0x01000100 and they kept bit 8. **The dry-run "set, then cleared" (0 -> 1 -> 0) was an artifact of the dropped write; no code clears GATE_EN.** The final 0x01000100 is DC's intended state, `STEREOSYNC_GATE_EN` = !(3D enabled) = 1. The P1d.1 prediction "ends on the old value" (8a) and the final-value rule built on it (`src/kernel/trace.c:175-176`, "only STEREOSYNC_GATE_EN may differ; end value checked") were wrong for the real run.
+- The same artifact shows in P1d.2 plan vs commit on other read-modify-write registers: only the old/new values differ, at seq 336/345 `DC_IP_REQUEST_CNTL`, 351/379 0x00148, 354/361/362/390 0x13400, 387 `DC_GPIO_GENERIC_MASK` 0x17620, each following an earlier applied write. The (register, writer) sequence of seq 303-395 is otherwise identical (I, by diff of the two `trace_raw` files).
+- The plan run's own GATE_COMMIT simulation matched the real commit in every class count except this register: plan "same value 14, DIG1 FE stereosync 2" vs commit "same value 15, DIG1 FE stereosync 1" (seq 375 reclassified once the pre-image is real). Open 71, trigger 2, plan budget 2, DMUB 2, refused 0, hard-deny 0 are equal. The DMUB result matched too (VBIOS allowed 1); the plan's second refusal (`CLK_MGR`) belongs to the plane add, not the commit.
+
+### Open decisions before P1d.3
+
+1. **FE rule** (`trace.c:175-176`): let `DIG1_DIG_FE_CNTL` writes through when only `STEREOSYNC_GATE_EN` (bit 8) differs from the pre-image, with **no end-value check**, and **drop bit 8 from the sampler's load-time snapshot compare**. Recommended: the user saw no change, DC sets it by design, and nothing in DC clears it. Any other bit on 0x1592c stays refused.
+2. **Plane-stage budget** (input to P1d.3's GATE_COMMIT budget and SMU allowlist). In the plan run, the plane + flip part (237 writes: open 122, same 39, trigger 13, DMUB 1) refuses **44 lit-path writes, 18 SMU mailbox writes (6 messages) and 1 DMUB command**. Offsets are from `p1d2_plan_report.txt`; block names are by offset range (I):
+
+| Block | Writes | Registers (old -> new) |
+|---|---|---|
+| OTG0 (0x14118-0x14120) | 3 | 0x14118 0xd -> 0x2f; 0x1411c 0x0140020d -> 0x00f7020d; 0x14120 0x12c -> 0x148 |
+| OTG0/OPTC0 (0x140a0-0x140b0) | 5 | 0x140a4 0 -> 0x07800000; 0x140a8 0 -> 0x04380000; 0x140ac 0 -> 0x07800000; 0x140b0 0 -> 0x04380000 (1920, 1080); 0x140a0 0 -> 0x11 |
+| HUBP0 control (0x0eab0-0x0eadc) | 8 | 0x0eacc `DCHUBP_CNTL` x4 (0x000f1002 -> 0x000f0002 -> 0x000f1002 -> 0x000e1400 -> 0x000f0002); 0x0eadc 0 -> 0x04000000 (first-enable `HUBPREQ_DEBUG` bit 26, 2.4); 0x0eac4 0x300 -> 0x055d1b40; 0x0eac0 0 -> 0x04380780; 0x0eab0 0 -> 0x04380780 |
+| HUBPREQ0 DLG/TTU/RQ (0x0ec10-0x0ec74) | 18 | 0x0ec10, 14, 18, 1c, 20, 2c, 34, 38, 3c, 40, 44, 48, 4c, 58, 5c, 68, 6c, 74 |
+| HUBPREQ0 surface/flip (0x0ea98-0x0ebc0, 0x0eb28) | 10 | 0x0ea98 0 -> 0x00050000; 0x0eba4 0x55 -> 0x56; 0x0eba8 0 -> 0x05870000; 0x0ebac 0xe3000a64 -> 0xe0003681; 0x0ebb0 0x08000000 -> 0x08002b26; 0x0ebb4 0 -> 0x2b26; 0x0ebb8 and 0x0ebc0 0 -> 0x08000000; 0x0eb28 0 -> 0x02000000 -> 0x02800000 |
+| SMU mailbox (0x58a6c, 0x58a4c, 0x58a0c: response clear, parameter, message; I) | 18 | 6 messages: 0x15 param 0; 0x12 param 0; 0x07 param 200 (0xc8); 0x08 param 11 (0xb); 0x04 param 146 (0x92); 0x06 param 144 (0x90). The same six as the P1d.1 plane add (8a) |
+| DMUB | 1 | `DMUB_CMD__CLK_MGR` (type 73, sub_type 0), payload `0002382e 00022fb3 00030d40 000027f9` (NOTIFY_CLOCKS, 8a) |
+
+   3 + 5 + 8 + 18 + 10 = 44 lit-path writes. Also in the plane part and not refused, to be budgeted in the same list: triggers `OTG0_OTG_MASTER_UPDATE_LOCK` 0x14128 (x4), `OTG0_OTG_TRIGA_MANUAL_TRIG` 0x13fe8 (x2; trigger class since ba7ac37, 8a decision 2 applied; allowed only with DRR off, i.e. V_TOTAL_MIN/MAX/CONTROL at the no-DRR values), `HUBPREQ0_DCSURF_FLIP_CONTROL` 0x0eb6c and `_CONTROL2` 0x0eb70. Still unobserved: `optimize_bandwidth` and its SMU messages (8a "Limit").
 
 ## 9. Risks and open questions
 

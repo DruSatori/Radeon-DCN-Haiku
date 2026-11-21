@@ -1,0 +1,269 @@
+# AMDGPU P2a plan: first accelerant, app_server on the DC-owned pipe (Radeon 780M, DCN 3.1.4)
+
+Marks: **V** = verified (source line, command output, or hardware result). **I** = inference.
+Paths: `ours` = this repo (`p1c-dc` @ 3752ad4). `Haiku` = the Renku/Haiku tree in WSL `~/renku/Source` (app_server files read at `origin/main` e9cb87f8c3 of 2026-11-21; driver and accelerant files read in the working branch `hyperv/acpi-gicc-gicr`). The paths are the same as in github.com/haiku/haiku (I: that site was not fetched). `box` = `ssh haiku780` (Haiku hrev60107+618, built 2026-11-13; read-only use only).
+Inputs: `AMDGPU-P1-PLAN.md` (9, 11), `AMDGPU-P1D-PLAN.md` (7.1-7.3, 6.3, 8e), `include/dcn_backend.h`, `src/kernel/{host,trace,scanout}.c`, `backend/dc/dc_backend.c`, `meson.build`, `tools/`.
+Start state: P1d done on hardware (seamless adopt of the GOP-lit 1920x1080@60 HDMI pipe, plane on our buffer, vsync flips, 10 min soak, no blink). No ioctl layer, no accelerant, no node under `/dev/graphics`.
+
+## 0. Summary and recommendations
+
+| Question | Recommendation | Section |
+|---|---|---|
+| How app_server finds us | It scans `/dev/graphics/**`, **skipping `vesa` and `framebuffer`**, opens the first other node, asks the signature ioctl, loads that accelerant; if open, load or `init_accelerant` fails it moves on and ends at `framebuffer`. A native node therefore wins automatically and **failure falls back by itself** (V, `AccelerantHWInterface.cpp:185-361`). No driver-side arbitration is needed | 1.2 |
+| `radeon_hd` conflict | None. 1002:1900 is not in its table, and it refuses every DCN-class chip anyway (V) | 1.4 |
+| Which surface app_server draws into | **The adopted GOP surface (VRAM 0, 1920x1080, pitch 7680): "variant S".** DC takes the plane on the address already scanned, so there is no copy, no visual jump, no dead-man revert, KDL stays visible, and fail-safe video mode still works. The P1d own-buffer scheme (8 MiB at 32 MiB, "variant A") stays available as optional P2a.7 and is what P2b mode switching will need | 2.4 |
+| Bring-up trigger | **First accelerant ioctl** (`VESA_GET_PRIVATE_DATA` / `RDCN_GET_INFO`), not boot, not `open()`. Load stays read-only (P1 plan 9 rule kept); `open()` and the signature ioctl write nothing | 2.1 |
+| Accelerant | Stage 1 reuses the base system's **`framebuffer.accelerant`** (the Hyper-V driver does the same with `vesa.accelerant`): zero new user-space code for the first real app_server start. Our own `radeon_dcn.accelerant` (about 350 lines, C) comes after, for the retrace semaphore, device info and later DPMS/modes | 3 |
+| Retrace without IRQ | A kernel thread polling `OTG0_OTG_STATUS_FRAME_COUNT` (0x14030) releases the semaphore once per frame; app_server's compositor then paces on it instead of a 16.7 ms timer (V, `Compositor.cpp:210-230`). P1e replaces the poller with the IRQ | 3.5 |
+| Double buffering | Not needed: app_server always draws into a malloc back buffer and copies to the front buffer we hand it (V, `AccelerantHWInterface.cpp:640-662`) | 3.4 |
+| Write gates | **Keep.** `GATE_COMMIT` brackets the bring-up commit exactly as in P1d; after bring-up the gate is `GATE_CLOSED` so any later DC write is refused and logged. Text commands stay on the misc node for regression, exclusive with the graphics path (one bring-up per boot) | 2.3 |
+| Recovery | Boot menu "fail-safe video mode" skips our node (V); "Disable user add-ons" skips loose installs (V); both work because bring-up is lazy and, in variant S, the framebuffer driver and ours scan the same VRAM | 4.3 |
+| P1d open items | None blocks P2a. Two small ones are done inside it (CRC off in production; the check fix is dev-tool only) | 2.6 |
+
+## 1. Haiku graphics architecture as it applies
+
+### 1.1 Pieces (V, `Haiku`)
+
+| Piece | Role | Evidence |
+|---|---|---|
+| Kernel driver (legacy module) | `init_hardware`, `init_driver`, `publish_devices`, `find_device`, `uninit_driver`; publishes names like `graphics/radeon_hd_<bus><dev><fn>`; devfs loads it when `dev/graphics` is probed (a link in `add-ons/kernel/drivers/dev/graphics/` -> `../../bin/<driver>`) | `kernel/drivers/graphics/radeon_hd/driver.cpp:809-870`; box `ls` of `/boot/system/add-ons/kernel/drivers/dev/graphics` (11 links, V) |
+| ioctl contract | `B_GET_ACCELERANT_SIGNATURE` returns the accelerant file name; everything else is driver-private (the accelerant talks to the driver by ioctl and clones a shared-info area) | `framebuffer/device.cpp:107-140` |
+| Accelerant | add-on `get_accelerant_hook(feature, data)` returning function pointers; lives in `add-ons/accelerants/<signature>` | `accelerants/framebuffer/hooks.cpp` |
+| app_server | `AccelerantHWInterface` owns the card fd and the hooks | `servers/app/drawing/interface/local/AccelerantHWInterface.cpp` |
+
+### 1.2 How app_server picks a driver (V)
+
+`Initialize()` (`:185-210`) loops `i = 0, 1, ...`: `_OpenGraphicsDevice(i)` then `_OpenAccelerant(fd)`; on failure it closes and tries the next index.
+
+- `_RecursiveScan` (`:219-250`) walks `/dev/graphics/`, **skipping `/dev/graphics/vesa` and `/dev/graphics/framebuffer`**, and returns the i-th remaining entry. With one native node, index 0 is us.
+- `_OpenGraphicsDevice` (`:264-293`) returns `vesa` or else `framebuffer` only when the scan found fewer than `i` devices. Traced for one native node whose accelerant fails: i=0 ours, init fails, close; i=1 `fd = -1`, continue; i=2 `count (1) < 2` so it opens `framebuffer`. **Fallback is automatic** (V by reading; also the path taken by a missing accelerant file, `:296-361`).
+- `use_fail_safe_video_mode()` (`:76-90`, safe-mode option `fail_safe_video_mode`, `headers/private/system/safemode_defs.h:12`) skips the scan: app_server goes straight to `vesa`/`framebuffer` and never opens our node.
+- `_OpenAccelerant` (`:296-361`): signature ioctl, then `load_add_on` over `B_FIND_PATH_ADD_ONS_DIRECTORY + "/accelerants/<signature>"`, `B_INIT_ACCELERANT` -> `init_accelerant(fd)`. Hooks **required** by `_SetupDefaultHooks` (`:382`): `GET_FRAME_BUFFER_CONFIG`, `ACCELERANT_MODE_COUNT`, `GET_MODE_LIST`, `SET_DISPLAY_MODE`, `GET_DISPLAY_MODE`, `GET_PIXEL_CLOCK_LIMITS`. Optional: `GET_TIMING_CONSTRAINTS`, `PROPOSE_DISPLAY_MODE`, `GET_PREFERRED_DISPLAY_MODE`, `GET_MONITOR_INFO`, `GET_EDID_INFO`, cursor, DPMS, brightness, overlay. `B_GET_ACCELERANT_DEVICE_INFO`, `B_CLONE_ACCELERANT`, `CLONE_INFO_SIZE`, `GET_ACCELERANT_CLONE_INFO` are marked required in `Accelerant.h:32-35` (box header, V) though app_server only calls DEVICE_INFO.
+- `SetMode` (`:552-680`): the first (initial) mode switch calls the accelerant; if it fails, `_SetFallbackMode` (`:526`) tries the closest and then every listed mode, and finally `GET_DISPLAY_MODE`. **A one-entry mode list therefore always works.** After the switch it reads `GET_FRAME_BUFFER_CONFIG` and calls `_kern_frame_buffer_update` (`:634`); that syscall rejects user addresses (`frame_buffer_console.cpp:568`, V), so it is a no-op for us. The kernel console is moved only by a driver calling `frame_buffer_update()` itself.
+
+### 1.3 How the EFI framebuffer driver claims the device today (V)
+
+- `framebuffer` is not a PCI driver. `init_hardware` returns B_OK iff the loader left a frame-buffer boot item and **no** VESA mode list (`framebuffer/driver.cpp:51-58`); it publishes `graphics/framebuffer` (`:75`). Box log: `framebuffer: acc: framebuffer.accelerant`; `/dev/graphics` holds only `framebuffer`.
+- On `open` it maps the boot frame buffer write-combined, calls `frame_buffer_update()` for the kernel console, fills a `vesa_shared_info` area (current mode from the boot item, EDID from boot item `vesa_edid/v1`) (`framebuffer.cpp:107-149`). Its ioctls: signature, `VESA_GET_PRIVATE_DATA` (shared area id), `VESA_CLONE_FRAME_BUFFER` (`vm_clone_area` into the caller, then `_user_get_area_info`), `VESA_GET_DEVICE_NAME` (`device.cpp:107-140`).
+- The box log shows the boot frame buffer area already carries memory type 0x20000000 (write-combining, I from the constants) when the driver maps it again: `assuming memory type 20000000 for overlapping 0x7c00000000, 0x7e9000` (V, syslog).
+- The accelerant (`accelerants/framebuffer/`) is a 24 KB file already on the box (V). It needs only the shared area: `create_mode_list` makes **one** mode from `current_mode` (`mode.cpp:50-72`), `set_display_mode` accepts only that mode (`:97-105`), `get_frame_buffer_config` returns the cloned area and `bytes_per_row` (`:130-140`), `retrace_semaphore` returns -1 (`accelerant.cpp`, hooks table `hooks.cpp`). It has no cursor, no DPMS, no PROPOSE hooks.
+
+So "taking precedence" costs nothing: publish a node under `/dev/graphics` that is not named `vesa`/`framebuffer`.
+
+### 1.4 `radeon_hd` and 1002:1900 (V)
+
+`radeon_hd` matches vendor 0x1002 + class display/VGA + an id in `kSupportedDevices`; the table has no 0x1900 (nor 0x15bf). Even for listed Raven/Renoir ids, anything `>= RADEON_RAVEN` is skipped with a message because DCN cannot be driven by its AtomBIOS path (`driver.cpp:680-715`). Box syslog has `radeon_hd: init_hardware` and no device line (V). The older `radeon` driver reports "no supported devices found" (V). No other driver binds; no conflict, nothing to blocklist.
+
+### 1.5 The shared-info and clone pattern (V)
+
+Driver creates an area `B_FULL_LOCK ... B_CLONEABLE_AREA`, hands its id out by ioctl; the accelerant `clone_area()`s it (`framebuffer.cpp:96-103`, `accelerants/framebuffer/accelerant.cpp` `init_common`). Clone info for `B_CLONE_ACCELERANT` is the device name (`B_PATH_NAME_LENGTH`). The frame buffer is cloned by the driver (`vm_clone_area`, kernel-only symbol, used by `framebuffer` and `hyperv`) or, as `intel_extreme` does, mapped with `B_CLONEABLE_AREA` so the accelerant can `clone_area` it. **A kernel semaphore handed to app_server must be given to its team** (`set_sem_owner`): `intel_extreme.cpp:429-436` ("userland apps cannot acquire kernel semaphores"); `s3/driver.cpp:370`, `via/driver.c:685` do the same.
+
+## 2. Kernel side
+
+### 2.1 What exists and what changes
+
+Today (V, `src/kernel/host.c`): load is read-only (`init_driver` `:421-507`, ends with `sReady = gate && vbios && fw && carve`, `:501`); one text command per boot, gated by `atomic_test_and_set(&sCommandRan)` (`:1428`); the whole bring-up lives inside `cmd_hwinit` (`:1268-1315`: PSP load, `create(HWINIT)`, `detect_links`, then `run_plan` `:1123` which mixes the real commit with test reporting); `rdcn_control` returns `B_DEV_INVALID_IOCTL` (`:1348`); publishes `misc/radeon_dcn` and `misc/radeon_dcn_trace` (`:112`); `free_all` leaks the DC after a commit (`:274-282`, no unload until P1f).
+
+| Change | Detail | Size (I) |
+|---|---|---|
+| **`rdcn_bringup()`** | extract from `cmd_hwinit`/`run_plan`: checks (`p1a_check_gate`, `psp_checks`), `worker_start`, `psp_load_dmcub` (GATE_DMUB), `create(HWINIT)`, `detect_links` (GATE_DDC), `adopt_boot` + EDID timing check, `set_mode(ADOPT, plane on the adopted surface, DCN_SETMODE_NO_CRC)` under `GATE_COMMIT`, then `GATE_CLOSED` and a final `p1a_check_gate`. State machine `IDLE -> BUSY -> UP / FAILED` under a mutex; FAILED is sticky (reboot to retry, same policy as `sCommandRan`). Stage log lines unchanged (they already `dprintf`, `report()` `:149`). | ~150 |
+| **Trigger** | `RDCN_GET_INFO` and `VESA_GET_PRIVATE_DATA` call `rdcn_bringup()` once (any later call returns the state). `open()`, `B_GET_ACCELERANT_SIGNATURE`, `VESA_GET_DEVICE_NAME` never write. The ioctl runs in app_server's thread; DC runs on the existing worker (`host_run_big_stack`) | ~40 |
+| **ioctl layer** | `rdcn_control` (`:1348`): `B_GET_ACCELERANT_SIGNATURE` (`user_strlcpy`), `VESA_GET_PRIVATE_DATA`, `VESA_CLONE_FRAME_BUFFER`, `VESA_GET_DEVICE_NAME` (values `B_DEVICE_OP_CODES_END + 1..3`, `headers/private/graphics/vesa/vesa_info.h`), later `RDCN_GET_INFO`, `RDCN_GET_RETRACE_SEM` (`+0x100`). Every user pointer through `user_memcpy`/`user_strlcpy` (V pattern, `framebuffer/device.cpp`) | ~120 |
+| **Shared area** | `create_area(... B_CLONEABLE_AREA)` holding `vesa_shared_info` first (so `framebuffer.accelerant` works unchanged) plus an `rdcn` tail (live timing + clock, 256 B EDID, retrace sem id, vram size). Filled after bring-up: `current_mode` {1920x1080, B_RGB32}, `bytes_per_row` 7680, EDID block 0 into `edid_info`, `has_edid`. `vesa_info.h` may not compile as C (I): then restate the ~20-line struct in `host.h` with a `_Static_assert` on its size | ~60 |
+| **Frame buffer area** | `map_physical_memory(BAR0 phys, 8 MiB, B_ANY_KERNEL_ADDRESS \| B_WRITE_COMBINING_MEMORY, B_KERNEL_READ_AREA \| B_KERNEL_WRITE_AREA \| B_CLONEABLE_AREA)` (same call as `scanout.c:fill`, V). `VESA_CLONE_FRAME_BUFFER` needs `vm_clone_area` and `_user_get_area_info` (private prototypes declared by hand; `vm/vm.h` is C++, I) | ~40 |
+| **Publish** | `publish_devices` returns the graphics node `graphics/radeon_dcn_<bus><dev><fn>` (radeon_hd naming) only when `sReady` at load, else only the misc nodes: a failed load-time check means app_server never sees us. Move the driver link from `dev/misc` to `dev/graphics` (P1 plan 11.0); the misc nodes keep being published from the same driver (I: devfs registers published names whatever the link directory; confirm in P2a.1) | ~30 |
+| **Production commit flag** | `DCN_SETMODE_NO_CRC` (ABI: a flag value, like P1d): skip `dc_stream_configure_crc` (`dc_backend.c:902`); CRC is a test instrument and was left on after P1d (8c item 4) | ~10 |
+| **Surface rule** | `scanout_valid` (`scanout.c:263`) accepts, besides `[8, 64) MiB`, exactly the surface `adopt_boot` returned (offset, pitch, size). VRAM policy stays in the host | ~20 |
+| **Retrace poller** | 3.5 | ~60 |
+| **Driver settings** | `load_driver_settings("radeon_dcn")` in `init_hardware`: `disabled` (return B_ERROR: not loaded), `fail_at` (`checks`/`dmub`/`create`/`hwinit`/`detect`/`commit`, fault injection for P2a.3), `stop_after` (same names, P2a staging). The file is `~/config/settings/kernel/drivers/radeon_dcn` (I: the box has the directory with a `kernel` file, V; the API was not exercised) | ~40 |
+| **Reload guard** | a driver binary replaced on disk is reloaded at the next `devices_used == 0` (`legacy_drivers.cpp:1284-1286`, `binary_updated`, V), i.e. `uninit_driver` then a fresh `init_driver` over a live DC. Guard: at bring-up end create a named kernel area `radeon_dcn up`; `init_driver` finding it (`find_area`) refuses to publish the graphics node and logs "reboot". Install = copy then reboot (as the P1 flow already does) | ~20 |
+
+Total about 600 lines of kernel code, mostly moves; no change to `dcn_backend_ops` (one flag).
+
+### 2.2 Boot-time versus first-open versus first-accelerant-ioctl
+
+| Option | For | Against |
+|---|---|---|
+| Boot (`init_driver`) | simplest; DC ready before app_server | breaks the "no write at load" rule (P1 plan 9); a hang or abort happens before any fallback exists; **fail-safe video mode would still find our bring-up done** (and, in variant A, the GOP buffer no longer scanned: blank) |
+| First `open()` | lazy | `open()` is also what `Initialize()` does to probe every node; report-only/fallback stages could not avoid the writes |
+| **First accelerant ioctl (recommended)** | writes only when a real consumer wants the display; no accelerant file or init failure before it means zero writes; fail-safe mode never gets there (V 1.2) | the ioctl blocks app_server's startup for the bring-up time (hwinit 80 ms, commit+plane 55 ms, detect ~30 ms per link, V in P1c/P1d; PSP/DMUB load time is not recorded in the docs, to be measured in P2a.2) |
+
+### 2.3 Gates, safety, revert, failure, unload
+
+- **Write gates stay** (`GATE_DMUB`, `GATE_SMU`, `GATE_OPEN`, `GATE_DDC`, `GATE_COMMIT`; `trace.c` `allowed()`, `:420-520`). They are a seatbelt that already passed 3 committed runs with 0 refusals (8b-8e). Production sequence: `DMUB -> (SMU/OPEN inside create) -> DDC -> COMMIT -> CLOSED`. After `CLOSED` every DC write is dropped and counted; the later services (poller, EDID read, status) only read. `GATE_PLAN`/`GATE_DRY` and the text commands remain for regression (`plan`, `commit`, `plane`, `flips`, `soak`), refused with `B_BUSY` once either path ran.
+- **Failure inside bring-up** (return the error from the ioctl; app_server falls back, V 1.2):
+
+| Failure at | Hardware state (V from P1b-P1d) | Fallback picture |
+|---|---|---|
+| checks, PSP/DMUB load, `dc_create`, `dc_hardware_init`, detect | lit path untouched: hard-deny set and gates kept it (P1c.2b, P1c.3: scanout gate PASS) | GOP buffer, as today |
+| commit refused/aborted (`trace_commit_abort` makes every later write refuse, `trace.c:296`) | OTG/DIG hard-deny held in all runs; HUBP0 address unchanged in variant S (I: the plane config under it may be half programmed; **unproven, P2a.3 injects it**) | same VRAM, still scanned |
+| plane commit succeeded, final gate check fails | log, mark FAILED, error out | same VRAM |
+
+  No unrecoverable state is known, but a failed commit cannot be rolled back (SMU/DMUB side effects, P1d 6.3), so a failure after the commit leaves PMFW/DC clocks changed until reboot. The framebuffer fallback does not care.
+- **Revert / dead-man (6.3) in production.** Variant S: nothing to revert, the surface is the one the GOP used; the timer stays a dev-command feature. Variant A: `revert()` (writes HUBP0 back, `host.c:621`) becomes an ioctl-callable "give the screen back" used when app_server closes the device last; only HUBP0's address is restored (8c item 3), reboot is the real fallback. App_server hung or killed: the last picture stays on screen (as with `framebuffer` today); the launch_daemon restarts it, it re-runs `Initialize()`, our state is already UP, bring-up is not repeated.
+- **Unload/destroy (P1f).** Not needed: legacy drivers are unloaded only when they publish nothing or via the `binary_updated` path (`legacy_drivers.cpp:285-356`, `:1284-1310`, V), never on a plain last close. Keep "no unload after a commit"; `uninit_driver` (`:1317`) keeps leaking the DC and only stops the poller thread and the PSP ring; the reload guard of 2.1 covers the accidental reload. P1f stays after P2a.
+- **In-flight watch.** A 60 s post-bring-up sampler (the existing `sample_lit_path`, `host.c:828`, moved to a background thread so the ioctl returns) logs OTG0 timing, frame rate, HUBP0 address, underflow flags, SMU response to syslog. Underflow is the main new risk (6, R3).
+
+### 2.4 Variant S versus variant A (decision 1)
+
+| | S: adopted GOP surface (VRAM 0, 0x7e9000 B) | A: own buffer (VRAM 32 MiB, P1d) |
+|---|---|---|
+| First frame | already on screen, no copy | needs GOP copy: P1d.5's fill took **5.16 s** (8e; BAR0 reads), so it would be a 5 s start delay unless read with `movntdqa` (I: untried) or skipped for a black frame |
+| Visible jump | none | plane switch to a copy; seamless in P1d, but app_server's repaint follows |
+| Plane commit risk | same-address plane add (`hubp2_is_flip_pending` equal address: not pending, I); needs a dry `plan` with this surface (P2a.2a) | proven 3x on hardware |
+| Revert story | none needed | HUBP0 revert (partial) |
+| KDL / `frame_buffer_update` | boot console already points there: **KDL stays visible** | driver must call `frame_buffer_update(our kernel mapping)`; if it fails KDL is invisible |
+| Fail-safe video mode | works (same VRAM) | blank if the plane already moved (eliminated by lazy bring-up only if app_server did not trigger it) |
+| Needed later | no | yes for P2b (modes other than the GOP's allocate buffers in [8, 64) MiB) |
+
+Recommendation: **S for P2a**, A as the optional P2a.7 once S is stable. In S the "driver's buffer" is the one the driver adopted and DC now owns; app_server draws into it through our cloned area.
+
+### 2.5 Mode, EDID, format facts for the shared area (V)
+
+Adopt at load (P1d 1): 1920x1080, OTG total 2100x1130, 142 380 kHz, hsync +/-, vsync -/+ per OTG polarity registers, surface ARGB8888 linear pitch 7680, conn 1 (HDMI-A driven as DVI), sink `Kiwi-1920A` with a 256 B EDID whose preferred DTD equals the live timing (8a, 8e). `read_edid` returns 256 B; the accelerant's `B_GET_EDID_INFO` takes `edid1_info` (128 B, `framebuffer/mode.cpp:112-125`), so only block 0 goes in the shared area. Colour space `B_RGB32`; the GOP alpha byte is ignored because the plane has `per_pixel_alpha = false` (P1d 5.2).
+
+### 2.6 P1d open items (8e) versus P2a
+
+| Item | Blocks P2a? | Plan |
+|---|---|---|
+| 1 "unchanged" check after a 2-frame flip | no (dev tool only) | fix when `flips`/`soak` are next run |
+| 2 `0x0ea98` plan vs real | no; not on the commit/flip path of any real run | stays open; P2a.2a will show whether the same-address plane changes it |
+| 3 revert restores only HUBP0 | only variant A | irrelevant in S |
+| 4 CRC left on | no | `DCN_SETMODE_NO_CRC` in production (2.1) |
+| 5 trace ring wrap | no: bring-up writes about 700 (hwinit 125, detect 97, commit 93, plane 275, 8b-8e) and the gate is closed afterwards | none |
+| 6 FMT dither unchecked | **watch item**, not a blocker | P2a.4 includes a user gradient check on the real desktop (dither/truncation difference would show as banding; unknown 0 over 465 positions showed determinism only) |
+| 7 `OTG_STATUS` bits, 8 report overflow, 9 "0 frame" latencies | no | ignore |
+| 10 P1d.6 full modeset | no (native mode only) | belongs to P2b |
+
+## 3. Accelerant design
+
+### 3.1 Two steps
+
+1. **Stage 1 (P2a.4): `framebuffer.accelerant`.** The driver answers the signature with `framebuffer.accelerant` and implements the three VESA ioctls. Behaviour on hardware = today's, plus DC owning the pipe. Pacing stays "a timer" (retrace -1, V, `hooks.cpp` and the box log `compositor paced by a timer`).
+2. **Stage 2 (P2a.5): `radeon_dcn.accelerant`**, C, one file, ~350 lines, derived from the framebuffer accelerant (MIT, Axel Doerfler / Jessica Hamilton notices kept; `license_gate.sh` must see the grant). Adds the retrace semaphore, a real device-info string, the live EDID DTD timing in the mode, and the hook for later DPMS. It cannot be built by the current Meson cross file (C only, kernel link): add `lib/libroot.so` to `tools/sync_haiku_sysroot.sh` (scp only), a `shared_module` target with `-nostdlib -shared -Wl,-soname` against it, and the licence entry. Building on the box is excluded (1 GiB volume, 353.7 MiB free, V `df`; project rule).
+
+### 3.2 Hook set
+
+| Hook | P2a behaviour |
+|---|---|
+| `INIT_ACCELERANT(fd)` | `RDCN_GET_INFO` (this is the bring-up trigger), clone the shared area, clone the frame buffer, build the one-entry mode list; any failure returns an error and app_server falls back |
+| `UNINIT_ACCELERANT`, `ACCELERANT_CLONE_INFO_SIZE` (= `B_PATH_NAME_LENGTH`), `GET_ACCELERANT_CLONE_INFO` (ioctl `VESA_GET_DEVICE_NAME`), `CLONE_ACCELERANT` | as `framebuffer`: clone opens `/dev/<name>`, clones the shared area read-write and the mode list read-only; the clone never triggers bring-up (state is UP) |
+| `GET_ACCELERANT_DEVICE_INFO` | name `Radeon 780M (DCN 3.1.4)`, chipset `Phoenix`, `memory` = carve-out size |
+| `ACCELERANT_MODE_COUNT` / `GET_MODE_LIST` | **1 mode**: the live timing (from the EDID DTD whose timings equal the OTG values, the same check `run_plan` makes, `host.c:1140-1160`), `space B_RGB32`, `virtual` 1920x1080, `h/v_display_start` 0. Only settable modes are listed (see 3.3) |
+| `GET_DISPLAY_MODE` | the live mode |
+| `SET_DISPLAY_MODE` | `B_OK` if geometry, space and display start equal the live mode (nothing to do: no `set_mode`, no blink); otherwise `B_BAD_VALUE`. P2b replaces this with `set_mode` (ADOPT when the timing equals the live one, the full path otherwise) |
+| `GET_FRAME_BUFFER_CONFIG` | `frame_buffer` = cloned area address, `frame_buffer_dma` = NULL, `bytes_per_row` = 7680 |
+| `GET_PIXEL_CLOCK_LIMITS` | low = high = live clock for the live geometry, else `B_BAD_VALUE` |
+| `GET_EDID_INFO` | `edid1_info` from the shared area, version `EDID_VERSION_1` |
+| `ACCELERANT_RETRACE_SEMAPHORE` | 3.5 |
+| `PROPOSE_DISPLAY_MODE`, `GET_TIMING_CONSTRAINTS`, `GET_PREFERRED_DISPLAY_MODE`, `GET_MONITOR_INFO` | omitted (optional, V; the framebuffer accelerant omits them too). Revisit if the Screen preferences panel misbehaves |
+| cursor hooks | omitted: `fAccSetCursorShape/Bitmap` NULL gives app_server's **software cursor** (`AccelerantHWInterface.cpp:1231-1315`, V). Hardware cursor = `set_cursor` backend op, P2b |
+| DPMS (`DPMS_CAPABILITIES`/`DPMS_MODE`/`SET_DPMS_MODE`) | omitted: app_server returns `B_UNSUPPORTED` (`:1010-1029`); backend `set_dpms` stays a stub |
+| 2D engine, overlay, brightness | none |
+
+### 3.3 Mode list from EDID, native only
+
+The list is built from the sink EDID but filtered to what can actually be set: the DTDs and CTA VICs whose timing equals the live OTG timing. On this sink that is the preferred DTD. Listing modes that fail on `SET_DISPLAY_MODE` would make app_server's `_SetFallbackMode` (`:526`) walk the list on the first switch; listing only settable modes keeps it to one call. When P2b lands, the full EDID list goes in and non-native modes take the blanking path.
+
+### 3.4 Front buffer, double buffering, tearing (V)
+
+`SetMode` always (re)creates a malloc `fBackBuffer` of B_RGBA32 and `_CopyBackToFront` converts/copies damaged rows into the accelerant's front buffer (`AccelerantHWInterface.cpp:640-662`; `IsDoubleBuffered()` is `fBackBuffer.IsSet()`, `:1373`). Our surface is the **front** buffer; the driver needs no second buffer. This Renku app_server also has a `Compositor` thread: with a retrace it builds the frame first and copies the changed regions right after the retrace, otherwise a 16 667 us timer (`Compositor.cpp:33, 170-230`, V). The copy still writes the scanned surface directly, so tearing is reduced, not removed; **page-flipping presentation needs app_server cooperation and is out of P2a** (the P1d A/B flip machinery stays unused by app_server). Write-combined VRAM writes at 60 Hz full-screen are about 0.5 GB/s (I).
+
+### 3.5 Retrace semaphore without an IRQ
+
+The driver creates `sem_id` (count 0) at bring-up end. `RDCN_GET_RETRACE_SEM` does `set_sem_owner(sem, caller team)` (V pattern, 1.5) and starts a kernel thread `radeon_dcn vblank` (priority `B_URGENT_DISPLAY_PRIORITY`): it reads `OTG0_OTG_STATUS_FRAME_COUNT` (0x14030 bits 23:0, `host.c:OTG0_FRAME_COUNT`, V, the sampler reads it) and, on a change, `get_sem_count()` and, only when the count is negative (a waiter is blocked), `release_sem_etc(sem, -count, B_DO_NOT_RESCHEDULE)` (exactly `intel_extreme.cpp:73-82`, V), so the count never accumulates. To avoid 1 kHz wakeups it sleeps to about 14 ms after each edge and then polls every 250 us; the frame period is known (16.67 ms). Reads go through `host_rd32` (no gate involved). The accelerant returns the sem id; `WaitForRetrace` (`AccelerantHWInterface.cpp:999`) returns B_OK or B_TIMED_OUT and the compositor then reports "paced by the vertical retrace". If the thread misses frames the compositor merely waits its 16.7 ms timeout. P1e replaces the thread with the vblank interrupt.
+
+### 3.6 Mode switch from the GOP buffer to ours
+
+Variant S has none: app_server's first `SET_DISPLAY_MODE` is a no-op and its first frame goes over the GOP picture in place (the boot splash is replaced by the desktop as it is today). Variant A (P2a.7): fill A with the GOP copy before the plane add (the `scanout_fill` path, 5 s with the current read; try `movntdqa` in the kernel FPU wrapper, `backend/dc/fpu.c`) or accept a black frame; the plane switch itself was seamless in P1d.
+
+## 4. Packaging, install, recovery
+
+### 4.1 Layout (.hpkg, P1 plan 11.3 updated)
+
+```
+add-ons/kernel/drivers/bin/radeon_dcn                        1.7 MB (V box: radeon_dcn 1 700 704 B)
+add-ons/kernel/drivers/dev/graphics/radeon_dcn -> ../../bin/radeon_dcn    (V: same shape as the 11 shipped links)
+add-ons/accelerants/radeon_dcn.accelerant                    (P2a.5; stage 1 needs none)
+bin/radeon_dcnctl                                            dev tool, optional
+radeon_dcn_firmware (separate): data/firmware/amdgpu/{dcn_3_1_4_dmcub.bin, psp_13_0_4_ta.bin, psp_13_0_4_toc.bin}   610 KB (V)
+```
+
+`.PackageInfo`: `requires haiku >= hrev60107`; `provides radeon_dcn`; `suggests radeon_dcn_firmware`. Without the firmware files `psp_prepare` fails, `sReady` is false and no graphics node is published (2.1): the package is harmless. `meson install --destdir` into a staging dir, then `package create` (the `package` tool is on Haiku; creating one on the box from a scp'd staging dir is about 2 MB, still a project-rule question: decision 9). Kernel add-ons are read from `/boot/system/packages` (system hierarchy; `~/config/packages` is not available that early, I).
+
+### 4.2 Loose install for testing (no package)
+
+Today the box has `/boot/system/non-packaged/add-ons/kernel/drivers/bin/{radeon_dcn,amdgpu_p0}` and `dev/misc/radeon_dcn` (V). Change for P2a: remove `dev/misc/radeon_dcn`, add `dev/graphics/radeon_dcn -> ../../bin/radeon_dcn` (same `.new` + `mv` install as before, then reboot, never a live swap: 2.1 reload guard); accelerant to `/boot/system/non-packaged/add-ons/accelerants/radeon_dcn.accelerant` (the directory does **not** exist yet, V `ls`; create it; app_server searches `B_FIND_PATH_ADD_ONS_DIRECTORY`, which includes the non-packaged dirs, I). Firmware already at `/boot/system/non-packaged/data/firmware/amdgpu/` (V).
+
+### 4.3 Recovery matrix
+
+| Situation | Action | Verified? |
+|---|---|---|
+| desktop never appears / app_server loops | reboot, boot loader menu, "Use fail-safe video mode": `AccelerantHWInterface` skips the scan and uses `framebuffer` (V code). Our driver is loaded but never brought up (lazy bring-up), so the GOP surface is untouched (S: even if it had been, same VRAM) | code V; EFI menu item present (`boot/platform/efi/menu.cpp:37`, V); behaviour is P2a.4 exit |
+| driver crashes at load | loader menu "Disable user add-ons": `DirectoryIterator` skips the first 3 of 4 driver paths, i.e. user and **system non-packaged** (`legacy_drivers.cpp:941-950`, V). Covers loose installs only | V |
+| driver installed as a system package | that safe-mode switch does not skip `/boot/system/add-ons`; use fail-safe video mode (lazy bring-up makes it enough for display faults), or the loader's package-state selection (I: not checked), or `settings: disabled true` (2.1) over ssh/console | partly I |
+| remote | `ssh haiku780 'rm .../dev/graphics/radeon_dcn; shutdown -r'`; or `echo disabled true` into `~/config/settings/kernel/drivers/radeon_dcn` | I (settings API) |
+| picture wrong after bring-up, ssh up | `shutdown -r`; nothing is written to disk, the GOP restores at power-on (P1 plan 9) | V (every P1d stage ended so) |
+| app_server killed | launch_daemon restarts it; state stays UP; picture persists meanwhile | I |
+
+Disk: the box boot volume is 1.0 GiB, 353.7 MiB free (V `df`). The add-on, accelerant and firmware add 2.3 MB. Build never happens there (WSL cross build).
+
+## 5. Stages
+
+**A** = agent (build, offline, read-only or dry). **U** = user present at the monitor with a second terminal on `tail -f /var/log/syslog`. Reboot between stages. Dry and read-only first. Size = lines of new C (I).
+
+| Step | What | Exit criterion | Who | Risk | Rollback | Size |
+|---|---|---|---|---|---|---|
+| **P2a.0** build | kernel changes of 2.1 except the poller: `rdcn_bringup`, ioctl layer (signature + VESA trio), shared area, frame-buffer area, publish rule, `DCN_SETMODE_NO_CRC`, surface rule, settings (`disabled`, `fail_at`, `stop_after`), reload guard; `scanout_selftest` and a selftest for the state machine with a fake backend | `-Werror` build, `check_build.sh` gates, `license_gate.sh`, `selftest` passes, size and stack gates unchanged; `nm` shows no new undefined kernel symbols except `vm_clone_area`, `_user_get_area_info` (both exported, used by `framebuffer`, V) | A | L | none | ~450 |
+| **P2a.1** publish only | install with bring-up unreachable (build flag or `stop_after = none`); node `/dev/graphics/radeon_dcn_<bdf>` published; **no accelerant installed** | reboot: `ls /dev/graphics` lists ours plus `framebuffer`; syslog shows our signature line, then `framebuffer: acc: framebuffer.accelerant`; desktop identical to today and `compositor paced by a timer`; trace seq stays 0 (no register write); `/dev/misc/radeon_dcn` still answers (confirms 2.1 "published names independent of link dir") | A (install, reboot, read) | L | remove link, reboot | ~0 |
+| **P2a.2a** dry `plan` on the adopted surface | the P1d `plan` run with surface = adopted GOP surface under `GATE_PLAN` (2b hwinit writes real as in `plan`; commit dropped) | trace review: no hard-deny change, same classes as 8a; the HUBP0 address write is value-identical; record whether `0x0ea98` and the flip-pending check behave; REG_WAIT timeouts expected as in 8a | A (run), A (review) | L-M | reboot | ~40 |
+| **P2a.2b** real `adopt` command (variant S) | new text command `adopt <s>`: `detect` bring-up, then `set_mode(ADOPT, plane on the GOP surface, NO_CRC)` under `GATE_COMMIT`, then background sampler for `<s>` s; **the normal desktop (framebuffer driver, app_server running) stays live** | user: no blink, desktop unchanged and live (drag windows, open a video) for 30 min; hard-deny 0; underflow 0; frame rate 60 +- 2; SMU resp 1; then the **load test** (all CPUs busy plus a memory-bandwidth hog; UMA carve-out is system DRAM, I) with underflow counters; scanout gate PASS | U | **M-H** (first plane commit under a live app_server; same-address plane) | reboot | ~80 |
+| **P2a.3** fault injection through the real path | ioctl trigger live; settings `fail_at = dmub, create, hwinit, detect, commit` one boot each; **the accelerant is `framebuffer.accelerant` selected by signature** | each boot: bring-up returns the error, app_server falls back to `framebuffer` (the log shows both signature lines), desktop up, picture intact, trace shows no write after the failing step (`commit`: refused after the abort) ; also `disabled true` boot: no node; fail-safe video boot: our node never opened | U (light) | M | remove setting, reboot | ~0 |
+| **P2a.4** first real start, `framebuffer.accelerant` | no failure injection; signature `framebuffer.accelerant`; bring-up at `VESA_GET_PRIVATE_DATA`; app_server draws into our cloned area (variant S) | desktop up; syslog `desktop is composited` + `paced by a timer` (as today); `OTG0`/`HUBP0`/DIG snapshot equal to load, sampler PASS; **user checks**: no blink at app_server start, a gradient strip and the colour patches look as before (FMT dither, colour range), WebPositive/video playback; `killall app_server` twice: restarts, no second bring-up (state UP); 3 reboots; one fail-safe video boot | U | **M** | remove link, reboot; fail-safe boot | ~0 |
+| **P2a.5** `radeon_dcn.accelerant` + retrace | build the accelerant (3.1, 3.2) and the poller (3.5); signature `radeon_dcn.accelerant`; install loose, create the accelerants dir | desktop up; syslog `compositor paced by the vertical retrace`; mode list 1 entry, `GET_EDID_INFO` returns the sink EDID (Screen panel shows it); retrace period 16.67 ms +- 0.3 over 10 min (a log in the poller); poller CPU < 1%; a missing/corrupt accelerant falls back (test once with the file removed, then with a copy that returns B_ERROR in init) | A (build), U (run) | M | switch signature back or delete the file, reboot | ~400 (350 accelerant + 60 poller, + Meson/sysroot 30) |
+| **P2a.6** soak, packaging, exit | 1 h normal use incl. video and window dragging, 30 min under CPU/memory load, 3 cold boots from the **package** install; `radeon_dcn` and firmware `.hpkg` built | **P2a exit:** underflow 0, sampler PASS, no KDL, no visible artefact, app_server restart and fail-safe boot both work, package installs and boots without the loose files | U | M | remove package, reboot | ~60 (recipe) |
+| **P2a.7** (optional) own buffer, variant A | `scanout_buffer`/`scanout_fill` at 32 MiB, GOP copy (with `movntdqa` read), `frame_buffer_update`, `revert` ioctl, `set_surface` once | no blink, copy under 1 s or a black frame accepted; KDL visible; fail-safe boot still shows a picture; revert works | U | H | revert, reboot | ~150 |
+
+Risk labels: L no write or only proven writes; M proven writes in a new setting; H first time on this path.
+
+## 6. Risks and open questions
+
+| Risk | Level | Mitigation |
+|---|---|---|
+| R1 bring-up blocks app_server's first ioctl (seconds if REG_WAITs misbehave); a hang means no desktop | M | lazy trigger so fail-safe boot skips it; no thread cancel is possible (DC owns the worker), so the stage log pinpoints the step; `disabled true`; measured times in P2a.2 |
+| R2 same-address plane add behaves differently from P1d's different-address one | M | P2a.2a dry first, P2a.2b watched; variant A stays as the proven alternative |
+| R3 **real-desktop load**: the carve-out is system DRAM (I), so CPU/GPU/memcpy traffic competes with display fetch; P1d soaked only a static image and a bar. DML watermarks with `disable_stutter`/`disable_z10`/`MPC_SPLIT_AVOID` (V, `dc_backend.c:450-452`) were computed for one plane; an underflow shows as flicker | M | load test in P2a.2b and P2a.6; underflow flags in the sampler and the poller log |
+| R4 stack depth, FPU in the ioctl context | L | all DC work already runs on the worker with a 128 KiB stack (high water 5864, V); the ioctl thread only waits |
+| R5 a replaced binary reloads the driver over a live DC (`binary_updated`, V) | M | reload guard (2.1), install = copy + reboot |
+| R6 HDMI hot-plug / sink power cycle: no HPD handling before P1e; the TMDS output keeps running, so a replug of the same monitor should recover, a different monitor does not | L | document; P1e |
+| R7 suspend/resume not handled (`suspend`/`resume` stubs) | L | out of scope; P2b/P3 |
+| R8 `vesa_info.h` may not be C-clean; `vm_clone_area` signature is private and may differ by hrev | L-M | restated struct + prototype checked against the sysroot headers at build (`_Static_assert`/compile error, not a runtime surprise); stage 2 removes the dependency by using a `B_CLONEABLE_AREA` mapping the accelerant clones itself |
+| R9 the box app_server may differ from the tree I read (box built 2026-11-13, tree is 2026-11-21) | L | box log strings `desktop is composited` / `compositor paced by a timer` match `Compositor.cpp:216`; the `AccelerantHWInterface` logic is old Haiku code |
+| R10 EFI GOP surface alpha byte and format: plane reads ARGB8888, app_server writes B_RGB32 | L | `per_pixel_alpha = false` (V P1d 5.2); colour patch check in P2a.4 |
+
+Not solved by P2a (by design): modes other than 1920x1080@60 (P2b, blanking full path, P1d.6), hardware cursor, DPMS, vblank IRQ and HPD (P1e), unload (P1f), page flipping from app_server, GART/system-memory surfaces (P1g), multi-monitor (links 0, 2, 3 have no sink here; DPIA skipped, P1c.3).
+
+## 7. Decisions needed from the user
+
+1. **Surface for P2a.** Recommended: variant S (the adopted GOP surface); variant A as optional P2a.7. Alternative: A first (matches the wording "driver's own buffer"), accepting the GOP copy delay and weaker fail-safe story.
+2. **Bring-up trigger.** Recommended: first accelerant ioctl. Alternatives: boot (rejected, 2.2), first `open()`.
+3. **Accelerant order.** Recommended: first start with the base `framebuffer.accelerant` (P2a.4), own `radeon_dcn.accelerant` after (P2a.5). Alternative: own accelerant from the start (one more new thing in the first real run).
+4. **Gates in production.** Recommended: keep all; `GATE_CLOSED` after bring-up; text commands remain on the misc node, exclusive with the graphics path. Alternative: retire `GATE_PLAN`/commands after P2a.6.
+5. **Names.** Recommended: driver `radeon_dcn`, node `graphics/radeon_dcn_<bus><dev><fn>`, signature `radeon_dcn.accelerant` (P1 plan 11.0 names kept), misc nodes `misc/radeon_dcn`, `misc/radeon_dcn_trace` kept for control and trace.
+6. **Fallback mechanism.** Recommended: nothing beyond app_server's own (V) plus lazy bring-up and the `disabled` setting. No custom watchdog.
+7. **P1d open items first?** Recommended: no; only `DCN_SETMODE_NO_CRC` (inside P2a.0). The "unchanged" check fix rides along with the next dev-tool change.
+8. **Retrace poller before P1e.** Recommended: yes (60 lines, removes the timer pacing); alternative: skip, keep timer pacing until P1e.
+9. **Packaging step.** Recommended: P2a.6 builds the `.hpkg` with `package create` (2 MB) from a scp'd staging dir on the box; confirm that this is allowed despite the "never build on the box" rule, else a Windows/WSL-side tool is needed (none identified, I).
+10. **Exit bar.** Recommended: the 1 h soak plus 30 min load test of P2a.6, with the user watching the first and last 10 minutes; confirm whether a longer unattended soak (overnight) is wanted.
+
+## 8. What could not be verified
+
+- GitHub `haiku/haiku` was not fetched; all Haiku source cites are from the local Renku tree (same paths, I).
+- The box's app_server and accelerant binaries were not disassembled; the code that runs on the box is assumed equal to the tree's (R9).
+- `driver_settings` API behaviour for a driver named `radeon_dcn` on this box; `load_driver_settings` was not run.
+- Whether devfs publishes a `graphics/` name and a `misc/` name from one driver linked only in `dev/graphics` (P2a.1 answers it).
+- `vesa_info.h` C compatibility, the exact `vm_clone_area` prototype in this hrev (private, header read: `vm/vm.h`, not compiled), and `B_CLONEABLE_AREA` on a write-combined physical mapping cloned by a user team.
+- PSP + DMUB load and `dc_create` timings are not in the P1c/P1d docs (hwinit 80 ms, detect 30 ms per link, commit+plane 55 ms are); the full bring-up time is unmeasured.
+- Same-address plane behaviour (R2) and real-desktop underflow behaviour (R3) are open until P2a.2.
+- The packagefs boot-state selection as a recovery for a system-package install was not checked in the loader source.
+- Whether UMA carve-out bandwidth contention matters (I) was not measured.

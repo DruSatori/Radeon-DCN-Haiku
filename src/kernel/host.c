@@ -63,7 +63,10 @@
  * set_mode ADOPT with the plane on the GOP surface, no CRC, under
  * GATE_COMMIT; the gate is closed after it); exclusive with the commands
  * above. Settings ~/config/settings/kernel/drivers/radeon_dcn: disabled,
- * fail_at <step>, stop_after <step|none>.
+ * fail_at <step>, stop_after <step|none>, framebuffer_accelerant.
+ * P2a.5: the signature is radeon_dcn.accelerant (framebuffer_accelerant true:
+ * framebuffer.accelerant as in P2a.4); RDCN_GET_RETRACE_SEM gives the caller's
+ * team a semaphore that a read-only poller thread releases once per frame.
  * After each: the write trace (refused writes per register) and the state.
  * /dev/misc/radeon_dcn_trace reads back every kept write (trace_read).
  *
@@ -94,6 +97,7 @@ typedef enum bios_type_enum bios_type_enum;
 #include <unistd.h>
 
 #include "../../driver/p1a/p1a_gate.h"
+#include "rdcn_ioctl.h"
 
 #define EXPORT		__attribute__((visibility("default")))
 #define REPORT_SIZE	(512 * 1024)	/* hwinit-dry / plan log DMUB timeouts and warnings */
@@ -135,7 +139,9 @@ static size_t sReportLen;
 static const char* sDevices[] = { DEVICE_NAME, TRACE_DEVICE, NULL, NULL };	/* [2]: graphics */
 #define TRACE_COOKIE	((void*)1)
 #define GFX_COOKIE	((void*)2)
-#define ACCELERANT_NAME	"framebuffer.accelerant"	/* P2a stage 1 (plan 3.1) */
+/* P2a.5; settings framebuffer_accelerant true: the stock one, P2a.4 (plan 3.1 stage 1) */
+static const char* sAccelerant = RDCN_ACCELERANT_NAME;
+static uint64 sVramSize;	/* the carve-out (MMHUB FB aperture), for the device info */
 #define GUARD_AREA	DRIVER_NAME " up"	/* outlives a reload of the add-on (plan 2.1) */
 static char sGfxName[B_OS_NAME_LENGTH];
 static uint64 sFbPhys;		/* Haiku's boot frame buffer (frame_buffer_boot_info) */
@@ -282,6 +288,7 @@ map_carve_out(void)
 	gHost.carve_phys = phys + CARVE_OFFSET;
 	gHost.carve_vram_off = CARVE_OFFSET;
 	gHost.carve_size = CARVE_MAP;
+	sVramSize = vram;
 	/* same mapping as P1b: carve-out system-physical alias, uncached */
 	sCarveArea = map_physical_memory(DRIVER_NAME " carve-out", gHost.carve_phys, CARVE_MAP,
 		B_ANY_KERNEL_ADDRESS | B_UNCACHED_MEMORY, B_KERNEL_READ_AREA | B_KERNEL_WRITE_AREA,
@@ -406,6 +413,8 @@ bringup_settings(void)
 		report("settings: stop_after \"%s\" is not a step; taken as none\n", t);
 		sBu.stopAfter = -1;
 	}
+	if (get_driver_boolean_parameter(set, "framebuffer_accelerant", false, true))
+		sAccelerant = "framebuffer.accelerant";
 	if (set != NULL)
 		unload_driver_settings(set);
 }
@@ -675,9 +684,9 @@ init_driver(void)
 	snprintf(sGfxName, sizeof(sGfxName), "graphics/" DRIVER_NAME "_%02x%02x%02x", gHost.pci.bus,
 		gHost.pci.device, gHost.pci.function);
 	sDevices[2] = sReady ? sGfxName : NULL;
-	report("P2a graphics node /dev/%s: %s; signature " ACCELERANT_NAME ", bring-up at the first"
+	report("P2a graphics node /dev/%s: %s; signature %s, bring-up at the first"
 		" VESA_GET_PRIVATE_DATA; settings: fail_at %s, stop_after %s\n", sGfxName,
-		sReady ? "published" : "NOT published (load-time checks)",
+		sReady ? "published" : "NOT published (load-time checks)", sAccelerant,
 		sBu.failAt < 0 ? "-" : kStep[sBu.failAt],
 		sBu.stopAfter < 0 ? "none" : kStep[sBu.stopAfter]);
 	return B_OK;
@@ -1523,6 +1532,7 @@ static struct {
 	dcn_surface gop;
 	uint32 conn;
 	bool hw;
+	const uint8* edid;	/* the sink's, from detect */
 } sLive;
 
 /* the run_plan prelude, reads only: the lit mode is the sink's preferred DTD and the load-time
@@ -1546,6 +1556,7 @@ bringup_adopt(const char* s)
 		return B_BAD_VALUE;
 	}
 	live.clock_khz = sLive.m.clock_khz;
+	sLive.edid = edid;
 	report_adopt(s, &live, gop, sLive.conn, "sink EDID preferred DTD has the live geometry");
 	uint64 gopMc = (uint64)(sGopHi & 0xffff) << 32 | sGopLo;
 	bool atLoad = sBootAdopted && same_geometry(&sBootMode, &live)
@@ -1588,11 +1599,24 @@ bringup_commit(const char* s, bool fail)
 	sShared->current_mode.virtual_height = gop->height;
 	sShared->current_mode.space = B_RGB32;
 	sShared->bytes_per_row = gop->pitch_bytes;
+	/* P2a.5 (radeon_dcn.accelerant): the live timing, the sink EDID DTD with the OTG geometry */
+	const dcn_mode* m = &sLive.m;
+	sShared->current_mode.timing = (display_timing){ m->clock_khz, m->hdisplay, m->hsync_start,
+		m->hsync_end, m->htotal, m->vdisplay, m->vsync_start, m->vsync_end, m->vtotal,
+		(m->flags & DCN_MODE_PHSYNC ? B_POSITIVE_HSYNC : 0)
+			| (m->flags & DCN_MODE_PVSYNC ? B_POSITIVE_VSYNC : 0) };
+	strlcpy(sShared->name, "Radeon 780M (DCN 3.1.4)", sizeof(sShared->name));
+	sShared->vram_size = sVramSize > UINT32_MAX ? UINT32_MAX : (uint32)sVramSize;
+	/* the loader decoded the EDID the GOP read; no decoder here, so check it is this sink's */
 	const edid1_info* e = get_boot_item(VESA_EDID_BOOT_INFO, NULL);
-	if (e != NULL) {
+	const uint8* r = sLive.edid;
+	if (e != NULL && e->vendor.prod_id == (r[10] | r[11] << 8) && e->vendor.serial == le32(r + 12)) {
 		sShared->has_edid = true;
 		memcpy(&sShared->edid_info, e, sizeof(*e));
 	}
+	report("%s: shared info %ux%u %u kHz, EDID %s\n", s, gop->width, gop->height, m->clock_khz,
+		sShared->has_edid ? "boot EDID = the sink's (product, serial)"
+			: "none (no boot EDID, or not the sink's)");
 	uint32 cseq = trace_seq();
 	trace_commit_begin();
 	if (fail)
@@ -1790,9 +1814,213 @@ cmd_adopt(int seconds)
 	return st;
 }
 
+/*
+ * P2a.5 retrace poller (plan 3.5): no vblank IRQ before P1e, so a kernel
+ * thread watches OTG0's frame counter and, on each new frame, wakes the
+ * semaphore's waiters (intel_extreme release_vblank_sem: only a negative
+ * count, so it never accumulates). Register reads only. After an edge it
+ * sleeps 85 % of the nominal frame, then polls every 250 us (10 ms when the
+ * counter stalls). Logs the period, frame rate, missed frames, underflow
+ * status and its own CPU time every 60 s for 10 min, then every 10 min.
+ */
+static int32 sRetraceSem = -1;	/* sem_id */
+static thread_id sVblankThread = -1;
+static int32 sVblankStop;
+
+struct vstats {
+	bigtime_t t0, last, minUs, maxUs;	/* first and last edge of the window; per-edge period */
+	uint32 frame, frames, edges, missed;
+};
+
+/* an edge seen at t with OTG0 frame count frame (24 bits, wraps) */
+static void
+vstats_edge(struct vstats* v, bigtime_t t, uint32 frame)
+{
+	uint32 d = (frame - v->frame) & 0xffffff;
+	if (v->edges++ == 0) {
+		v->t0 = t;
+		v->minUs = INT64_MAX;
+		v->maxUs = 0;
+	} else if (d > 0) {
+		bigtime_t p = (t - v->last) / d;
+		v->minUs = p < v->minUs ? p : v->minUs;
+		v->maxUs = p > v->maxUs ? p : v->maxUs;
+		v->frames += d;
+		v->missed += d - 1;
+	}
+	v->last = t;
+	v->frame = frame;
+}
+
+/* a new window starting at the last edge */
+static void
+vstats_reset(struct vstats* v)
+{
+	v->t0 = v->last;
+	v->minUs = INT64_MAX;
+	v->maxUs = 0;
+	v->frames = v->missed = 0;
+	v->edges = 1;
+}
+
+static uint64
+vstats_mean_ns(const struct vstats* v)
+{
+	return v->frames ? (uint64)(v->last - v->t0) * 1000 / v->frames : 0;
+}
+
+/* plan 5 P2a.5 exit: period within 0.3 ms of the nominal one */
+static bool
+period_ok(uint64 mean, uint64 nominal)
+{
+	return mean + 300000 >= nominal && mean <= nominal + 300000;
+}
+
+static bigtime_t
+thread_cpu_us(void)
+{
+	thread_info ti;
+	return get_thread_info(find_thread(NULL), &ti) == B_OK ? ti.user_time + ti.kernel_time : 0;
+}
+
+static int32
+vblank_poller(void* unused)
+{
+	const char* s = "retrace poller";
+	const dcn_mode* m = &sLive.m;
+	uint64 nominal = (uint64)m->htotal * m->vtotal * 1000000 / m->clock_khz;	/* ns */
+	struct vstats w, all;
+	memset(&w, 0, sizeof(w));
+	memset(&all, 0, sizeof(all));
+	uint32 last = rd(OTG0_FRAME_COUNT) & 0xffffff, windows = 0, badWindows = 0, wakeups = 0;
+	bigtime_t start = system_time(), edge = start, logAt = start + 60000000, wall0 = start;
+	bigtime_t cpu0 = thread_cpu_us();
+	report("%s: started; nominal period %llu ns; a line every 60 s for 10 min, then every 10 min;"
+		" verdict per window: period %llu +- 300000 ns, CPU < 1 %%, underflow 0\n", s,
+		(unsigned long long)nominal, (unsigned long long)nominal);
+	while (atomic_get(&sVblankStop) == 0) {
+		bigtime_t t = system_time();
+		uint32 f = rd(OTG0_FRAME_COUNT) & 0xffffff;
+		if (f == last) {
+			snooze(t - edge > 100000 ? 10000 : 250);
+			continue;
+		}
+		last = f;
+		edge = t;
+		vstats_edge(&w, t, f);
+		vstats_edge(&all, t, f);
+		int32 count;
+		sem_id sem = atomic_get(&sRetraceSem);
+		if (get_sem_count(sem, &count) == B_OK && count < 0) {
+			release_sem_etc(sem, -count, B_DO_NOT_RESCHEDULE);
+			wakeups++;
+		}
+		if (t >= logAt && w.frames > 0) {
+			bigtime_t cpu = thread_cpu_us(), wall = t - wall0;
+			uint32 cpuPpm = (uint32)((cpu - cpu0) * 1000000 / wall);	/* parts per million */
+			uint32 otgUf = (rd(OPTC0_INPUT_GLOBAL_CONTROL) >> 10) & 1;
+			uint32 hubpUf = (rd(HUBP0_DCHUBP_CNTL) >> 28) & 7;
+			uint64 mean = vstats_mean_ns(&w), mfps = w.frames * 1000000000ull / (w.last - w.t0);
+			bool ok = period_ok(mean, nominal) && cpuPpm < 10000 && otgUf == 0 && hubpUf == 0;
+			badWindows += !ok;
+			windows++;
+			report("%s: t+%lld s: %u frames, %llu.%03llu fps, period mean %llu ns, per edge %lld..%lld us,"
+				" missed %u, wakeups %u; underflow OTG %u HUBP %u (sticky); CPU %u.%04u %%: %s\n", s,
+				(long long)((t - start) / 1000000), w.frames,
+				(unsigned long long)(mfps / 1000), (unsigned long long)(mfps % 1000),
+				(unsigned long long)mean, (long long)w.minUs, (long long)w.maxUs, w.missed, wakeups,
+				otgUf, hubpUf, cpuPpm / 10000, cpuPpm % 10000, ok ? "ok" : "BAD");
+			report("%s: total %u frames, period mean %llu ns, missed %u; windows %u, bad %u: %s\n", s,
+				all.frames, (unsigned long long)vstats_mean_ns(&all), all.missed, windows, badWindows,
+				badWindows == 0 ? "PASS" : "FAIL");
+			vstats_reset(&w);
+			wakeups = 0;
+			cpu0 = cpu;
+			wall0 = t;
+			logAt = t + (windows < 10 ? 60000000LL : 600000000LL);
+		}
+		snooze_until(t + (bigtime_t)(nominal * 85 / 100000), B_SYSTEM_TIMEBASE);
+	}
+	report("%s: stopped (unload)\n", s);
+	return 0;
+}
+
+/*
+ * RDCN_GET_RETRACE_SEM: the semaphore, created for the caller's team when
+ * none is alive (the first app_server; a restarted one, since a team's
+ * semaphores die with it), and the poller, started once. A later caller (a
+ * clone) gets the same semaphore, its owner unchanged.
+ */
+static status_t
+retrace_sem(sem_id* out)
+{
+	static int32 busy;
+	int32 count;
+	thread_info ti;
+	status_t st = B_OK;
+	if (atomic_test_and_set(&busy, 1, 0) != 0)
+		return B_BUSY;
+	sem_id sem = atomic_get(&sRetraceSem);
+	if (get_sem_count(sem, &count) != B_OK) {
+		sem = create_sem(0, DRIVER_NAME " retrace");
+		st = sem < 0 ? sem : get_thread_info(find_thread(NULL), &ti);
+		if (st == B_OK)
+			st = set_sem_owner(sem, ti.team);
+		if (st != B_OK && sem >= 0)
+			delete_sem(sem);
+		atomic_set(&sRetraceSem, st == B_OK ? sem : -1);
+		report("retrace: semaphore %d for team %d: %s\n", (int)sem, st == B_OK ? (int)ti.team : -1,
+			strerror(st));
+	}
+	if (st == B_OK && sVblankThread < 0) {
+		thread_id t = spawn_kernel_thread(vblank_poller, DRIVER_NAME " vblank",
+			B_URGENT_DISPLAY_PRIORITY, NULL);
+		st = t < 0 ? t : resume_thread(t);
+		sVblankThread = t;
+		if (st != B_OK)
+			report("retrace: poller thread not started (%s)\n", strerror(st));
+	}
+	*out = atomic_get(&sRetraceSem);
+	atomic_set(&busy, 0);
+	return st;
+}
+
+/* selftest: the period statistics on synthetic edges (no GPU access) */
+static void
+retrace_selftest(void)
+{
+	struct vstats v;
+	memset(&v, 0, sizeof(v));
+	uint32 f = 0xfffffd;	/* wraps after 2 edges */
+	bigtime_t t = 1000000;
+	for (int i = 0; i < 600; i++) {
+		uint32 d = i == 300 ? 2 : 1;	/* one missed frame */
+		f = (f + d) & 0xffffff;
+		t += 16667 * d + (i & 1 ? 200 : -200);	/* +- 200 us poll jitter */
+		vstats_edge(&v, t, f);
+	}
+	uint64 mean = vstats_mean_ns(&v);
+	bool ok = v.edges == 600 && v.frames == 600 && v.missed == 1 && v.minUs == 16467
+		&& v.maxUs == 16867 && mean >= 16666000 && mean <= 16668000;
+	vstats_reset(&v);
+	vstats_edge(&v, t + 16667, (f + 1) & 0xffffff);
+	ok = ok && v.frames == 1 && v.missed == 0 && vstats_mean_ns(&v) == 16667000;
+	bool limits = period_ok(16666667, 16666667) && period_ok(16966667, 16666667)
+		&& !period_ok(16966668, 16666667) && period_ok(16366667, 16666667)
+		&& !period_ok(16366666, 16666667);
+	report("selftest: retrace period statistics (600 synthetic edges, 24-bit wrap, a missed frame,"
+		" +- 200 us jitter, window reset): mean %llu ns; limits %s: %s\n", (unsigned long long)mean,
+		limits ? "ok" : "WRONG", ok && limits ? "PASS" : "FAIL");
+}
+
 EXPORT void
 uninit_driver(void)
 {
+	if (sVblankThread >= 0) {	/* the poller's code is in this add-on */
+		status_t r;
+		atomic_set(&sVblankStop, 1);
+		wait_for_thread(sVblankThread, &r);
+	}
 	if (sAdoptThread >= 0) {	/* the sampler's code is in this add-on */
 		status_t r;
 		atomic_set(&sAdoptStop, 1);
@@ -1839,8 +2067,8 @@ rdcn_control(void* cookie, uint32 op, void* arg, size_t len)
 		return B_DEV_INVALID_IOCTL;
 	switch (op) {
 		case B_GET_ACCELERANT_SIGNATURE:
-			dprintf(DRIVER_NAME ": acc: " ACCELERANT_NAME "\n");
-			return user_strlcpy(arg, ACCELERANT_NAME, B_FILE_NAME_LENGTH) < B_OK
+			dprintf(DRIVER_NAME ": acc: %s\n", sAccelerant);
+			return user_strlcpy(arg, sAccelerant, B_FILE_NAME_LENGTH) < B_OK
 				? B_BAD_ADDRESS : B_OK;
 		case VESA_GET_PRIVATE_DATA:
 		{
@@ -1858,6 +2086,14 @@ rdcn_control(void* cookie, uint32 op, void* arg, size_t len)
 		}
 		case VESA_GET_DEVICE_NAME:
 			return user_strlcpy(arg, sGfxName, B_PATH_NAME_LENGTH) < B_OK ? B_BAD_ADDRESS : B_OK;
+		case RDCN_GET_RETRACE_SEM:
+		{
+			sem_id sem;
+			if (atomic_get(&sBu.state) != BU_UP)
+				return B_NO_INIT;
+			status_t st = retrace_sem(&sem);
+			return st != B_OK ? st : user_memcpy(arg, &sem, sizeof(sem));
+		}
 	}
 	return B_DEV_INVALID_IOCTL;
 }
@@ -1913,6 +2149,7 @@ rdcn_write(void* cookie, off_t pos, const void* buf, size_t* len)
 		worker_selftest();
 		scanout_selftest();
 		bringup_selftest();
+		retrace_selftest();
 		return B_OK;
 	}
 	int plan = strcmp(cmd, "plan") == 0 ? RUN_PLAN : strcmp(cmd, "plan-full") == 0 ? RUN_PLAN_FULL

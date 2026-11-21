@@ -4,7 +4,8 @@
 #   . ~/xtools/env.sh
 #   meson setup B --cross-file tools/haiku-x86_64.ini -Dhaiku_sysroot=S -Dlinux_regs=R
 #   ninja -C B
-# Targets: radeon_dcn (P1c add-on), radeon_dcn_p1b (parity build of driver/p1b).
+# Targets: radeon_dcn (P1c add-on), radeon_dcn_p1b (parity build of driver/p1b),
+# radeon_dcn.accelerant (P2a.5, user add-on against the box's libroot.so).
 project('radeon_dcn', 'c', version: '0.1.0', meson_version: '>=1.3',
   default_options: ['buildtype=plain', 'b_staticpic=false', 'b_pie=false'])
 
@@ -149,4 +150,22 @@ radeon_dcn = custom_target('radeon_dcn',
   input: [host_lib, backend_lib, dc_lib, dc_fpu_lib, dc_patched_lib, dc_patched_fpu_lib],
   output: 'radeon_dcn',
   command: link_cmd + ['--roots', files('tools/dc_roots.txt'), '-o', '@OUTPUT@', '@INPUT@'],
+  build_by_default: true)
+
+# ---- radeon_dcn.accelerant (P2a.5, plan 3.1): user space, linked against the box's libroot.so ----
+accel_args = ['-std=gnu11', '-O2'] + ours + haiku_inc + [
+  '-isystem', sysroot / 'headers/private/graphics/common',
+  '-isystem', sysroot / 'headers/private/graphics/vesa',
+  '-isystem', sysroot / 'headers/os/add-ons/graphics',
+  '-I' + meson.project_source_root() / 'include']
+foreach a : target_args
+  if a not in ['-D_KERNEL_MODE=1', '-mno-red-zone']
+    accel_args += a
+  endif
+endforeach
+accel_lib = static_library('accel_objs', 'src/accelerant/accelerant.c', c_args: accel_args)
+custom_target('radeon_dcn.accelerant', input: accel_lib, output: 'radeon_dcn.accelerant',
+  command: [py, link_addon, '--cc', cc.cmd_array()[0], '--objcopy', objcopy,
+    '--kernel', sysroot / 'lib/libroot.so', '--glue', version_glue, '--user',
+    '-o', '@OUTPUT@', '@INPUT@'],
   build_by_default: true)

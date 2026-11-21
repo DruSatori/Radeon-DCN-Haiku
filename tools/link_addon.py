@@ -3,7 +3,7 @@
 """Link a Haiku x86_64 kernel add-on with the Linux-targeted cross toolchain.
 
   link_addon.py --cc CC --objcopy OBJCOPY --kernel _KERNEL_ --glue GLUE.o
-                [--roots FILE] -o OUT INPUT.a|INPUT.o...
+                [--roots FILE] [--user] -o OUT INPUT.a|INPUT.o...
 
 Three things differ from a box link (makefile-engine TYPE=DRIVER) and are
 fixed here so the result has the box build's ELF shape (plan 3.3 step 4):
@@ -16,6 +16,8 @@ fixed here so the result has the box build's ELF shape (plan 3.3 step 4):
     .dynstr to the box path /boot/system/develop/lib/_KERNEL_ (the Haiku
     kernel resolves add-on symbols against itself and ignores DT_NEEDED, but
     the bytes now match the box build). Refused if the string is shared.
+--user: a user-space add-on (the accelerant): --kernel is libroot.so, whose
+SONAME is the DT_NEEDED the runtime loader wants, so 3 is skipped.
 """
 import argparse
 import os
@@ -94,6 +96,7 @@ def main():
     ap.add_argument('--kernel', required=True)
     ap.add_argument('--glue', required=True)
     ap.add_argument('--roots', help='file of symbols to keep (-u) through --gc-sections')
+    ap.add_argument('--user', action='store_true', help='user add-on: keep DT_NEEDED')
     ap.add_argument('-o', required=True)
     ap.add_argument('inputs', nargs='+')
     a = ap.parse_args()
@@ -109,7 +112,8 @@ def main():
             roots = ['-Wl,-u,' + l.split('#')[0].strip() for l in f if l.split('#')[0].strip()]
     run([a.cc] + LINK + roots + ['-o', a.o, merged, os.path.abspath(a.kernel), a.glue])
     os.unlink(merged)
-    fix_needed(a.o, os.path.abspath(a.kernel))
+    if not a.user:
+        fix_needed(a.o, os.path.abspath(a.kernel))
 
 
 if __name__ == '__main__':

@@ -41,6 +41,7 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
@@ -48,9 +49,13 @@
 
 #include "../../driver/p1a/p1a_gate.h"
 
-#define FW_DIR		"/boot/system/non-packaged/data/firmware/amdgpu/"
-#define FW_PATH		FW_DIR "dcn_3_1_4_dmcub.bin"
-#define TOC_PATH	FW_DIR "psp_13_0_4_toc.bin"	/* PSP:4484-4485 */
+/* loose install first (shadows the package, as find_paths orders them) */
+static const char* const kFwDirs[] = {
+	"/boot/system/non-packaged/data/firmware/amdgpu/",
+	"/boot/system/data/firmware/amdgpu/",	/* radeon_dcn_firmware package */
+};
+#define FW_NAME		"dcn_3_1_4_dmcub.bin"
+#define TOC_NAME	"psp_13_0_4_toc.bin"	/* PSP:4484-4485 */
 #define FW_MAX_SIZE	(4u << 20)
 
 /* PSP buffers in the carve-out mapping (offsets from CARVE_OFFSET), as P1b */
@@ -194,10 +199,15 @@ fill_at(const char* s, const char* name, uint32 boOff, const uint8* src, uint32 
 }
 
 static bool
-read_file(const char* path, uint8** out, size_t* size, size_t max)
+read_file(const char* name, uint8** out, size_t* size, size_t max)
 {
 	struct stat st;
-	int fd = open(path, O_RDONLY);
+	char path[B_PATH_NAME_LENGTH];
+	int fd = -1;
+	for (size_t i = 0; i < B_COUNT_OF(kFwDirs) && fd < 0; i++) {
+		snprintf(path, sizeof(path), "%s%s", kFwDirs[i], name);
+		fd = open(path, O_RDONLY);
+	}
 	if (fd < 0 || fstat(fd, &st) != 0 || st.st_size < 0x30 || (size_t)st.st_size > max) {
 		report("fw: %s: %s\n", path, fd < 0 ? strerror(errno) : "bad size");
 		if (fd >= 0)
@@ -212,6 +222,7 @@ read_file(const char* path, uint8** out, size_t* size, size_t max)
 		report("fw: %s: read/size mismatch\n", path);
 		return false;
 	}
+	report("fw: loaded %s\n", path);
 	return true;
 }
 
@@ -220,7 +231,7 @@ bool
 psp_prepare(void)
 {
 	size_t tocFile;
-	if (!read_file(FW_PATH, &sFw, &sFwSize, FW_MAX_SIZE))
+	if (!read_file(FW_NAME, &sFw, &sFwSize, FW_MAX_SIZE))
 		return false;
 	/* dmcub_firmware_header_v1_0, UC.h:30-41, 425-429 */
 	uint32 hdrSize = le32(sFw + 4), ver = sFw[8] | sFw[9] << 8;
@@ -236,10 +247,10 @@ psp_prepare(void)
 	gHost.fw.image_size = sFwSize;
 	gHost.fw.ucode_version = le32(sFw + 16);
 	report("fw: %s 0x%lx bytes, ucode_version 0x%08x, array_offset 0x%x,"
-		" inst_const_bytes 0x%x, bss 0x%x\n", FW_PATH, (unsigned long)sFwSize,
+		" inst_const_bytes 0x%x, bss 0x%x\n", FW_NAME, (unsigned long)sFwSize,
 		gHost.fw.ucode_version, sFwArrayOff, sFwInstBytes, bss);
 
-	if (!read_file(TOC_PATH, &sToc, &tocFile, PSP_1_MEG))
+	if (!read_file(TOC_NAME, &sToc, &tocFile, PSP_1_MEG))
 		return false;
 	sTocSize = le32(sToc + 20);	/* parse_psp_v1_bin_descriptor, PSP:4439-4452 */
 	sTocOff = le32(sToc + 24);
@@ -247,7 +258,7 @@ psp_prepare(void)
 		report("toc FAIL: size out of bounds (PSP:5161-5165)\n");
 		return false;
 	}
-	report("toc: %s 0x%lx bytes, ucode_size 0x%x array_offset 0x%x\n", TOC_PATH,
+	report("toc: %s 0x%lx bytes, ucode_size 0x%x array_offset 0x%x\n", TOC_NAME,
 		(unsigned long)tocFile, sTocSize, sTocOff);
 	return true;
 }

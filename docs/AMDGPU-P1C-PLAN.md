@@ -4,6 +4,7 @@ Marks: **V** = verified (source line, command output, or hardware result). **I**
 Paths: `amd/` = `linux/drivers/gpu/drm/amd/` (Linux 7.4-rc3, 65e4fd94). `dc/` = `amd/display/dc/`. `box` = `ssh haiku780` (read-only for planning; boot volume 1 GiB, never build or unpack there).
 Inputs: `AMDGPU-P1-PLAN.md` (P1c/P1d rows, sections 7, 8, 9, 11), `DC-SHIM-MEASUREMENT.md` (file set, 118 names, 101 undefined symbols, 44 DM callbacks, single-ASIC patch, 7 stubs, FPU 19 sites / 13 SSE files).
 Start state: `main` at ecf94c2. P1a (HUBP flip) and P1b (DMUB loaded through PSP 13.0.4, `dal_fw`=1, NULL and QUERY_FEATURE_CAPS round trips) are done on hardware.
+Status 2026-11-20: **P1c complete** (P1c.0, 1a, 1b, 2a, 2b, 3 done on hardware; branch `p1c-dc` @ 06f583c). Open from this plan: P1c.1c items 2-3 (DML under a timer storm, DML hash vs quiet run) have no code; `selftest` (`src/kernel/worker.c`) covers only the worker, the 128 KiB stack and the MXCSR wrapper. P1d.0 carries them. Next: `AMDGPU-P1D-PLAN.md`.
 
 ## 0. Decision (user, 2026-11-20)
 
@@ -328,7 +329,7 @@ Convention: **A** = agent may run (build, offline checks, read-only load); **U**
 | **P1c.1c** FPU/stack self-test | 5.3 items 2-3, no GPU writes | DML hash equal under storm; high-water mark recorded; no `atom_exec_count`; FPU site counter list | A (read-only load) | L |
 | **P1c.2a** `dc_hardware_init` dry run | `seamless_boot_edp_requested = true` (keeps the GOP pipe), `allow_seamless_boot_optimization = true`; **all writes dropped and logged** (`func`, address, value); reads real | trace saved to `docs/trace/p1c2a.txt`; user and agent review the list: nothing touching HUBP0/OTG0/DIG-BE of the lit path other than what 8.2 expects; REG_WAIT timeouts expected and counted | U | L (no writes). **DONE 2026-11-20 (V, haiku780, 70c2346, `hwinit-dry`):** 130 writes, 127 refused (GATE_DRY passes only create's 10 audio/HPD regs; DMCUB and SMU mailbox closed), 0 REG_WAIT timeouts; no writes to HUBP0, OTG0 timing, DIG1 enable, HPD1, DCCG pixel clock; 11 DMUB commands blocked; per-block table in 8.2a |
 | **P1c.2b** `dc_hardware_init` real | same flags, write gate open with a **deny list** built from 2a (HUBP0 surface address/flip, OTG0 control/timing) as an assertion; WAL of (offset, old, new) for every write | scanout gate PASS before/after (the P1a gate), picture unchanged for 60 s; `dc_dmub_srv_query_caps_cmd` result logged (`dcn31_hwseq.c:277`); trace saved | U | **H**. **DONE 2026-11-20 (V, haiku780, 9c5640e, `hwinit`):** 125 writes, 0 refused, 0 deny-list hits (13 lit-path ranges), 0 REG_WAIT timeouts, hw_init 80 ms (2a: 5.6 s of DMUB timeouts); caps psr 2 replay 1; 60 s sampling and scanout gate PASS before, after, after 60 s and after reboot. Register evidence only, nobody watched the screen; see 8.2a |
-| **P1c.3** detect + EDID | `skip_detection_link_training = true`, `dc_link_detect(link, DETECT_REASON_BOOT)` per link, `read_edid`, native mode list | link type/caps/lane count printed; EDID bytes equal what the accelerant/`listdev` shows; preferred mode 1920x1080@60; **no link training happened** (trace has no DPCD `DP_LANE_COUNT_SET`/`TRAINING_PATTERN_SET` writes); scanout unchanged | U | M-H |
+| **P1c.3** detect + EDID | `skip_detection_link_training = true`, `dc_link_detect(link, DETECT_REASON_BOOT)` per link, `read_edid`, native mode list | link type/caps/lane count printed; EDID bytes equal what the accelerant/`listdev` shows; preferred mode 1920x1080@60; **no link training happened** (trace has no DPCD `DP_LANE_COUNT_SET`/`TRAINING_PATTERN_SET` writes); scanout unchanged | U | M-H. **DONE 2026-11-20 (V, haiku780, 06f583c, `detect`):** links 0/2/3 no sink; link 1 HDMI sink, 256 B EDID (2 blocks, both checksums ok, verified independently), mfr 0x340f product 0x852a, 'Kiwi-1920A', 2024, hdmi 1 scdc 0 hdcp2 0; preferred 1920x1080@60.000, pixel clock 142380 kHz, htotal 2100 vtotal 1130. 97 detection writes (3 I2C transactions: EDID blocks 0 and 1, HDCP2 version), 0 refused, 0 deny-list hits, 0 REG_WAIT timeouts; 60 s lit-path sampling PASS; clean reboot. DPIA links 4-7 and virtual link 8 skipped (shortcut, DMUB HPD query, P1e). Details in 8.2b. **P1c is complete.** |
 
 ### 8.1 What "dc_create is read-mostly" means (V/I)
 
@@ -377,7 +378,19 @@ BIOS_SCRATCH_6 ACC_MODE is not set after the GOP boot, so `bios_golden_init` and
 
 2b: `bios_golden_init` replaced by a logging no-op (the VBIOS power-gating commands are not sent; dropping them at the inbox does not work because DMCUB reads up to WPTR). ABM, caps and D0 commands executed. SMU received DC's watermark table (real PMFW state change until reboot). Trace pre-read is skipped for Azalia `ENDPOINT_DATA` ports (read-sensitive).
 
-Open for P1c.3: HPD1 is in the 2b deny list but detection may need HPD1 writes; whether `bios_golden_init` must ever run (option: keep it skipped for the GOP handoff).
+Open for P1c.3 (closed 2026-11-20, 8.2b): HPD1 writes are not needed for detection (HPD sense is a read, `dal_hw_hpd_get_value`). Still open, carried to `AMDGPU-P1D-PLAN.md` section 4: whether `bios_golden_init` must ever run before a real modeset.
+
+### 8.2b Results: detect (P1c.3) (V, haiku780, 06f583c, 2026-11-20)
+
+`detect` = `hwinit` (2b) then `dc_link_detect(link, DETECT_REASON_BOOT)` on each physical link with `debug.skip_detection_link_training = true` (`backend/dc/dc_backend.c` `do_detect`), under `GATE_DDC` (`src/kernel/trace.c`): everything refused except `DC_I2C_*` (0x14d60-0x14ddc), `DC_GPIO_DDC1..DDCVGA` (0x17640-0x176ac), `PHY_AUX_CNTL` (0x176fc), `DC_GPIO_AUX_CTRL_5` (0x17774), and **bit 0 only** of `DIO_MEM_PWR_CTRL` (0x14e78). The 13 deny-list ranges stay armed.
+
+| Run | Result |
+|---|---|
+| 1 (`DIO_MEM_PWR_CTRL` refused) | I2C engine setup REG_WAIT timeouts x3, no EDID; lit path unaffected (sampling PASS). Cause: `dcn31_init_hw` sets `I2C_LIGHT_SLEEP_FORCE` (`dc/hwss/dcn31/dcn31_hwseq.c:245-246` -> `dcn10_dio.c:27`) and `dce_i2c_hw` setup_engine clears it (`dc/dce/dce_i2c_hw.c:330`, release sets it again, `:439`); the gate had refused the clear |
+| 2 (bit 0 allowed) | links 0, 2, 3: no sink (3 ms each). Link 1 (HDMI, ddc 1, hpd irq 2, enc 1): sink yes, signal HDMI, 256 B EDID, mfr 0x340f, product 0x852a, 'Kiwi-1920A', week 1 of 2024, `edid_hdmi` 1, scdc 0, hdcp2 version 0; detect 30.6 ms. Preferred timing 1920x1080@60.000, 142380 kHz, htotal 2100, vtotal 1130. 97 writes (3 I2C transactions), 0 refused, 0 deny hits, 0 REG_WAIT timeouts, dm warnings 4, worker stack high water 4264 of 131072 B |
+| Lit path | 60 s sampling PASS: HUBP0 address and EARLIEST_INUSE 0x8000000000 constant, OTG0 ctl 0x00010301, frame counter +60/s, DIG1 BE_EN 0x101, HPD1 sense 1; scanout gate PASS before and after; clean reboot and read-only reload |
+
+Not run (not needed for P1c): DP training (no DP sink; HDMI skips the destructive verify, 8.2), DPIA links 4-7 (`dcb_detect` returns B_UNSUPPORTED for non-PHY endpoints: the DPIA HPD state is a DMUB query, P1e). HPD1 writes were not needed. EDID is a 2-block read without E-DDC segment pointer (`dm_helpers_read_local_edid` shortcut, enough here). P1d continues in `AMDGPU-P1D-PLAN.md`.
 
 ### 8.3 Rollback
 

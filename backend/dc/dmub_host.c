@@ -13,6 +13,7 @@
 #include "dmub_host.h"
 #include "dc.h"
 #include "core_types.h"
+#include "dmub/src/dmub_dcn31.h"
 
 #define PSP_HEADER_BYTES_256	0x100	/* amdgpu_dm_dmub.c, dmub_srv.h:77 */
 #define AUTO_LOAD_WAIT_US	100000	/* amdgpu_dm_dmub.c:305 */
@@ -31,10 +32,36 @@ static uint32_t dmub_rd(void *ctx, uint32_t address)
 	return dm->ops->rd32(dm->host, address);
 }
 
+static struct dmub_host *sHost;	/* the one dmub_host (log_cmds needs its ring) */
+
+/*
+ * The DMCUB only sees inbox1 commands when DMCUB_INBOX1_WPTR is written; log
+ * each command being published (dmub_cmd_header type, sub_type, payload_bytes
+ * and the first payload dwords) before the write goes to the host gate,
+ * which may refuse it (P1c.2a).
+ */
+static void log_cmds(struct dm_lite *dm, struct dmub_host *d, uint32_t wptr)
+{
+	const struct dmub_rb *rb = &d->srv.inbox1.rb;
+
+	if (rb->capacity == 0 || wptr != rb->wrpt)	/* not set_inbox1_wptr (a reset) */
+		return;
+	for (uint32_t p = d->srv.inbox1_last_wptr; p != wptr; p = (p + DMUB_RB_CMD_SIZE) % rb->capacity) {
+		const uint32_t *c = (const uint32_t *)((const uint8_t *)rb->base_address + p);
+
+		dm->ops->log("dmub cmd @0x%x: type %u sub_type %u payload %u: %08x %08x %08x %08x\n",
+			p, c[0] & 0xff, (c[0] >> 8) & 0xff, (c[0] >> 24) & 0x3f, c[1], c[2], c[3], c[4]);
+	}
+}
+
 static void dmub_wr(void *ctx, uint32_t address, uint32_t value)
 {
 	struct dm_lite *dm = ctx;
+	struct dmub_host *d = sHost;
 
+	if (d != NULL && d->srv.regs_dcn31 != NULL
+		&& address == d->srv.regs_dcn31->offset.DMCUB_INBOX1_WPTR)
+		log_cmds(dm, d, value);
 	dm->ops->wr32(dm->host, address, value, "dmub_srv");
 }
 
@@ -60,6 +87,7 @@ int dmub_host_sw_init(struct dm_lite *dm, struct dmub_host *d)
 	uint64 mc = 0;
 
 	memset(d, 0, sizeof(*d));
+	sHost = d;
 	if (fw == NULL || fw->image == NULL || !fw->psp_loaded) {
 		hdcn_log(HDCN_ERR, "dmub: firmware not loaded by the PSP\n");
 		return -EINVAL;
@@ -273,4 +301,6 @@ void dmub_host_fini(struct dm_lite *dm, struct dmub_host *d)
 	if (d->sw_up)
 		dmub_srv_destroy(&d->srv);
 	memset(d, 0, sizeof(*d));
+	if (sHost == d)
+		sHost = NULL;
 }

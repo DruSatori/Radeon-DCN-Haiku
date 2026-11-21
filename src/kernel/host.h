@@ -30,6 +30,7 @@ enum {
 	GATE_DMUB,	/* P1c.1a: PSP mailbox + DMCUB/DMUIF registers (P1b's set) */
 	GATE_SMU,	/* P1c.1b: only MP1_SMN_C2PMSG_67/83/91, allowlisted messages */
 	GATE_OPEN,	/* P1c.2b: all but the deny list */
+	GATE_DRY,	/* P1c.2a dc_hardware_init: only create's 10 audio/HPD registers */
 };
 
 struct host {
@@ -60,6 +61,11 @@ void host_wr32(void* h, uint32 dword, uint32 v, const char* who);
 uint32 trace_seq(void);
 /* reports the writes since seq: totals, refused per register (with caller), SMU messages */
 void trace_report(uint32 since, bool list);
+/* the trace device: fixed-width lines of every kept write (user buffer) */
+size_t trace_read(off_t pos, void* buf, size_t len);
+
+/* shim_impl.c: DC "REG_WAIT timeout" warnings seen */
+uint32 hdcn_regwait_timeouts(void);
 
 /* psp.c: the firmware loading phase (P1b S0/S1) */
 struct p1a_gate;

@@ -96,7 +96,11 @@ enum {
 	DCN_CREATE_FULL = 0,		/* everything (P1c.2 on; not implemented yet) */
 	DCN_CREATE_STOP_AFTER_FW = 1,	/* display firmware up (DMUB), no display core */
 	DCN_CREATE_STOP_AFTER_CORE = 2,	/* display core created, no hardware init */
+	DCN_CREATE_DRY_HWINIT = 3,	/* firmware, core, then hardware init (P1c.2a: host drops its writes) */
 };
+
+/* phases of a create, announced to the host before each (host sets its write gate) */
+enum { DCN_STAGE_FW = 1, DCN_STAGE_CORE = 2, DCN_STAGE_HWINIT = 3 };
 
 typedef struct dcn_host_ops {		/* host -> backend */
 	/* BAR5 dword offsets; out of range is reported and returns ~0, never wraps */
@@ -116,6 +120,7 @@ typedef struct dcn_host_ops {		/* host -> backend */
 	uint16 pci_device, pci_revision;
 	uint32 hw_rev_id;		/* NBIO strap STRAP_ATI_REV_ID (Linux adev->rev_id) */
 	uint32 create_stop;		/* DCN_CREATE_* */
+	void (*stage)(void* h, uint32 stage);	/* DCN_STAGE_*; may be NULL */
 	uint64 fb_mc_base, fb_phys_base;
 } dcn_host_ops;
 

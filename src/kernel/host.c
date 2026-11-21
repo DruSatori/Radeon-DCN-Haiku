@@ -15,7 +15,12 @@
  *             write gate = P1b's set (DMCUB, DMUIF reset, MP0 mailbox)
  *   create    P1c.1b: dc_create only (no dc_hardware_init); write gate = the
  *             3 MP1 SMU mailbox registers with allowlisted messages
+ *   hwinit-dry P1c.2a: dmub, then create (each with its gate as above),
+ *             then dc_hardware_init with GATE_DRY: every write dropped
+ *             except create's 10 audio/HPD registers; DMUB commands are
+ *             logged and never reach the DMCUB (DMCUB registers are closed)
  * After each: the write trace (refused writes per register) and the state.
+ * /dev/misc/radeon_dcn_trace reads back every kept write (trace_read).
  *
  * Reused from driver/p1b (unchanged logic): the carve-out alias mapping
  * (p1b init_driver), the VFCT parse (p1b load_vbios), the report buffer.
@@ -39,7 +44,7 @@
 #include "../../driver/p1a/p1a_gate.h"
 
 #define EXPORT		__attribute__((visibility("default")))
-#define REPORT_SIZE	65536
+#define REPORT_SIZE	(256 * 1024)	/* hwinit-dry logs DMUB timeouts and warnings */
 /*
  * NBIO 7.7 RCC_STRAP0_RCC_DEV0_EPF0_STRAP0 (nbio_7_7_0_offset.h:3506-3507,
  * dword 0x15, BASE_IDX 2; NBIO seg2 0xd20 from this box's IP discovery),
@@ -68,7 +73,9 @@ static int64 sHaikuOff = -1;
 static spinlock sReportLock = B_SPINLOCK_INITIALIZER;
 static char sReport[REPORT_SIZE];
 static size_t sReportLen;
-static const char* sDevices[] = { DEVICE_NAME, NULL };
+#define TRACE_DEVICE	DEVICE_NAME "_trace"
+static const char* sDevices[] = { DEVICE_NAME, TRACE_DEVICE, NULL };
+static uint32 sStageSeq;
 
 /* backends linked into this add-on (plan 1.1 rule 2; native is #2, later) */
 static const dcn_backend_ops* const kBackends[] = { &dcn_backend_dc };
@@ -321,7 +328,7 @@ init_driver(void)
 	};
 	sReady = gate && vbios && fw && gHost.carve != NULL;
 	report("P1c.1 ready: scanout gate %s, VBIOS %s, firmware %s; commands selftest,"
-		" dmub, create: %s\n", gate ? "PASS" : "FAIL", vbios ? "ok" : "missing",
+		" dmub, create, hwinit-dry: %s\n", gate ? "PASS" : "FAIL", vbios ? "ok" : "missing",
 		fw ? "ok" : "missing", sReady ? "allowed" : "REFUSED");
 	return B_OK;
 }
@@ -406,6 +413,54 @@ cmd_create(void)
 	return st;
 }
 
+/* backend stage -> write gate for hwinit-dry; summarizes the stage that ended */
+static void
+host_stage(void* h, uint32 stage)
+{
+	static const int kGate[] = { GATE_CLOSED, GATE_DMUB, GATE_SMU, GATE_DRY };
+	if (stage != DCN_STAGE_FW)
+		trace_report(sStageSeq, false);
+	sStageSeq = trace_seq();
+	gHost.gate = stage < sizeof(kGate) / sizeof(kGate[0]) ? kGate[stage] : GATE_CLOSED;
+	report("--- stage %u from write seq %u: gate %d\n", stage, sStageSeq, gHost.gate);
+}
+
+/* P1c.2a: dmub, create, then dc_hardware_init with every write dropped */
+static status_t
+cmd_hwinit_dry(void)
+{
+	struct p1a_gate g;
+	memset(&g, 0, sizeof(g));
+	report("--- hwinit-dry (P1c.2a)\n");
+	if (!p1a_check_gate(rd, report, sBar0Size, sHaikuOff, &g) || !psp_checks(&g)) {
+		report("hwinit-dry: refused: checks failed now (nothing written)\n");
+		return B_NOT_ALLOWED;
+	}
+	status_t st = worker_start();
+	if (st != B_OK)
+		return st;
+	sStageSeq = trace_seq();
+	gHost.gate = GATE_DMUB;
+	st = psp_load_dmcub();
+	bigtime_t t0 = system_time();
+	if (st == B_OK) {
+		gHost.ops.create_stop = DCN_CREATE_DRY_HWINIT;
+		gHost.ops.stage = host_stage;
+		st = kBackends[0]->create(&gHost.ops, &gHost, &sBackend);
+	}
+	bool hw = gHost.gate == GATE_DRY;
+	gHost.gate = GATE_CLOSED;
+	report("hwinit-dry: %s after %lld us; REG_WAIT timeouts %u\n",
+		!hw ? "did not reach dc_hardware_init" : st == B_OK ? "dc_hardware_init returned"
+			: "dc_hardware_init FAILED", (long long)(system_time() - t0),
+		hdcn_regwait_timeouts());
+	trace_report(sStageSeq, false);
+	report_state("hwinit-dry");
+	report("hwinit-dry: dc_hardware_init writes from seq %u to %u in /dev/" TRACE_DEVICE "\n",
+		sStageSeq, trace_seq());
+	return st;
+}
+
 EXPORT void
 uninit_driver(void)
 {
@@ -421,7 +476,7 @@ uninit_driver(void)
 static status_t
 rdcn_open(const char* name, uint32 flags, void** cookie)
 {
-	*cookie = NULL;
+	*cookie = strcmp(name, TRACE_DEVICE) == 0 ? (void*)1 : NULL;
 	return B_OK;
 }
 
@@ -446,6 +501,10 @@ rdcn_control(void* cookie, uint32 op, void* arg, size_t len)
 static status_t
 rdcn_read(void* cookie, off_t pos, void* buf, size_t* len)
 {
+	if (cookie != NULL) {
+		*len = trace_read(pos, buf, *len);
+		return B_OK;
+	}
 	cpu_status cs = disable_interrupts();
 	acquire_spinlock(&sReportLock);
 	size_t total = sReportLen;
@@ -471,6 +530,10 @@ rdcn_write(void* cookie, off_t pos, const void* buf, size_t* len)
 {
 	char cmd[16];
 	size_t n = *len < sizeof(cmd) - 1 ? *len : sizeof(cmd) - 1;
+	if (cookie != NULL) {
+		*len = 0;
+		return B_NOT_ALLOWED;
+	}
 	if (user_memcpy(cmd, buf, n) != B_OK) {
 		*len = 0;
 		return B_BAD_ADDRESS;
@@ -482,7 +545,8 @@ rdcn_write(void* cookie, off_t pos, const void* buf, size_t* len)
 		worker_selftest();
 		return B_OK;
 	}
-	if (strcmp(cmd, "dmub") != 0 && strcmp(cmd, "create") != 0) {
+	if (strcmp(cmd, "dmub") != 0 && strcmp(cmd, "create") != 0
+		&& strcmp(cmd, "hwinit-dry") != 0) {
 		*len = 0;
 		return B_BAD_VALUE;
 	}
@@ -492,11 +556,12 @@ rdcn_write(void* cookie, off_t pos, const void* buf, size_t* len)
 		return B_NOT_ALLOWED;
 	}
 	if (atomic_test_and_set(&sCommandRan, 1, 0) != 0) {
-		report("%s: refused: dmub/create already ran this boot (reboot)\n", cmd);
+		report("%s: refused: dmub/create/hwinit-dry already ran this boot (reboot)\n", cmd);
 		*len = 0;
 		return B_BUSY;
 	}
-	status_t st = strcmp(cmd, "dmub") == 0 ? cmd_dmub() : cmd_create();
+	status_t st = strcmp(cmd, "dmub") == 0 ? cmd_dmub()
+		: strcmp(cmd, "create") == 0 ? cmd_create() : cmd_hwinit_dry();
 	if (st != B_OK)
 		*len = 0;
 	return st;
@@ -516,5 +581,5 @@ publish_devices(void)
 EXPORT device_hooks*
 find_device(const char* name)
 {
-	return strcmp(name, DEVICE_NAME) == 0 ? &sHooks : NULL;
+	return strcmp(name, DEVICE_NAME) == 0 || strcmp(name, TRACE_DEVICE) == 0 ? &sHooks : NULL;
 }

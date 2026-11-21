@@ -24,7 +24,7 @@ struct alloc_hdr {
 	size_t size;
 };
 
-static int32 sWarnCount, sAllocCount, sAreaCount;
+static int32 sWarnCount, sAllocCount, sAreaCount, sRegWaitTimeouts;
 static int sDebugLog;			/* HDCN_DEBUG messages off by default */
 
 void*
@@ -118,6 +118,8 @@ hdcn_vlog(int level, const char* fmt, va_list ap)
 	if (level >= HDCN_DEBUG && !sDebugLog)
 		return;
 	vsnprintf(line, sizeof(line), fmt, ap);
+	if (strncmp(line, "REG_WAIT timeout", 16) == 0)	/* generic_reg_wait, dc_helper.c */
+		atomic_add(&sRegWaitTimeouts, 1);
 	size_t n = strlen(line);
 	report("dc[%s] %s%s", kLevel[level & 3], line, n == 0 || line[n - 1] != '\n' ? "\n" : "");
 }
@@ -143,4 +145,10 @@ uint32_t
 hdcn_warn_count(void)
 {
 	return (uint32_t)atomic_get(&sWarnCount);
+}
+
+uint32
+hdcn_regwait_timeouts(void)
+{
+	return (uint32)atomic_get(&sRegWaitTimeouts);
 }

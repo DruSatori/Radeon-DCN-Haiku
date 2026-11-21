@@ -58,6 +58,25 @@ static void do_dmub(void *arg)
 		b->dmub_status = dmub_host_smoke(&b->dm, &b->dmub);
 }
 
+/* P1c.2a: as amdgpu_dm_init after dm_dmub_hw_init (amdgpu_dm.c): attach dmub_srv, hw init */
+static void do_hwinit(void *arg)
+{
+	struct dcn_backend *b = arg;
+
+	b->dc->ctx->dmub_srv = dc_dmub_srv_create(b->dc, &b->dmub.srv);
+	if (b->dc->ctx->dmub_srv == NULL) {
+		b->dmub_status = -ENOMEM;
+		return;
+	}
+	dc_hardware_init(b->dc);
+}
+
+static void stage(const dcn_host_ops *ops, void *host, uint32 s)
+{
+	if (ops->stage != NULL)
+		ops->stage(host, s);
+}
+
 static void free_backend(struct dcn_backend *b)
 {
 	atom_lite_destroy(b->dm.adev.mode_info.atom_context);
@@ -71,8 +90,9 @@ static status_t dcb_create(const dcn_host_ops *ops, void *host, struct dcn_backe
 
 	*out = NULL;
 	if (ops->create_stop != DCN_CREATE_STOP_AFTER_FW
-		&& ops->create_stop != DCN_CREATE_STOP_AFTER_CORE)
-		return B_UNSUPPORTED;	/* full bring-up is P1c.2 */
+		&& ops->create_stop != DCN_CREATE_STOP_AFTER_CORE
+		&& ops->create_stop != DCN_CREATE_DRY_HWINIT)
+		return B_UNSUPPORTED;	/* full bring-up is P1c.2b */
 	b = kzalloc_obj(*b);
 	if (b == NULL)
 		return B_NO_MEMORY;
@@ -82,7 +102,8 @@ static status_t dcb_create(const dcn_host_ops *ops, void *host, struct dcn_backe
 	}
 	b->stop = ops->create_stop;
 
-	if (b->stop == DCN_CREATE_STOP_AFTER_FW) {
+	if (b->stop == DCN_CREATE_STOP_AFTER_FW || b->stop == DCN_CREATE_DRY_HWINIT) {
+		stage(ops, host, DCN_STAGE_FW);
 		st = ops->run_big_stack(host, do_dmub, b);
 		if (st == B_OK && b->dmub_status != 0)
 			st = B_IO_ERROR;
@@ -92,8 +113,10 @@ static status_t dcb_create(const dcn_host_ops *ops, void *host, struct dcn_backe
 			free_backend(b);
 			return st;
 		}
-		*out = b;
-		return B_OK;
+		if (b->stop == DCN_CREATE_STOP_AFTER_FW) {
+			*out = b;
+			return B_OK;
+		}
 	}
 
 	/* mirrors amdgpu_dm_init (amdgpu_dm.c:511-597), plan 4.3 */
@@ -114,11 +137,13 @@ static status_t dcb_create(const dcn_host_ops *ops, void *host, struct dcn_backe
 	b->init.flags.seamless_boot_edp_requested = true;
 	b->init.flags.allow_seamless_boot_optimization = true;
 
+	stage(ops, host, DCN_STAGE_CORE);
 	st = ops->run_big_stack(host, do_create, b);
 	if (st == B_OK && b->dc == NULL)
 		st = B_ERROR;
 	if (st != B_OK) {
 		ops->log("dc backend: dc_create failed (%d)\n", (int)st);
+		dmub_host_fini(&b->dm, &b->dmub);
 		free_backend(b);
 		return st;
 	}
@@ -126,15 +151,23 @@ static status_t dcb_create(const dcn_host_ops *ops, void *host, struct dcn_backe
 	/* as amdgpu_dm_init after dc_create (amdgpu_dm.c:687-693) */
 	b->dc->debug.ignore_cable_id = true;
 	*out = b;
-	return B_OK;
+	if (b->stop != DCN_CREATE_DRY_HWINIT)
+		return B_OK;
+	stage(ops, host, DCN_STAGE_HWINIT);
+	st = ops->run_big_stack(host, do_hwinit, b);
+	if (st == B_OK && b->dmub_status != 0)
+		st = B_NO_MEMORY;
+	return st;	/* *out stays set: the host dumps and destroys it either way */
 }
 
 static void do_destroy(void *arg)
 {
 	struct dcn_backend *b = arg;
 
-	if (b->dc != NULL)
+	if (b->dc != NULL) {
+		dc_dmub_srv_destroy(&b->dc->ctx->dmub_srv);	/* as amdgpu_dm_fini */
 		dc_destroy(&b->dc);
+	}
 	dmub_host_fini(&b->dm, &b->dmub);
 }
 

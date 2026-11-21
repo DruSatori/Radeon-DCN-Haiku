@@ -9,6 +9,7 @@
  */
 #include "host.h"
 
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -49,10 +50,10 @@ static const uint32 kCreateAllowed[] = {
 	0x14fe0,	/* HPD4_DC_HPD_TOGGLE_FILT_CNTL (program_hpd_filter, link_factory.c) */
 };
 
-#define TRACE_ENTRIES	32768	/* 768 KiB, allocated at the first gated stage */
+#define TRACE_ENTRIES	65536	/* 1.5 MiB, allocated at the first gated stage */
 struct trace_entry {
-	uint32 seq, dword, value;
-	uint8 refused;
+	uint32 seq, dword, value, old;	/* old: the register read just before the write */
+	uint8 refused, gate;
 	const char* who;
 };
 static struct trace_entry* sTrace;
@@ -106,6 +107,14 @@ allowed(struct host* h, uint32 dword, uint32 v)
 				if (dword == kCreateAllowed[i] / 4)
 					return true;
 			return dword == C2PMSG_83 || dword == C2PMSG_91;
+		case GATE_DRY:
+			/* create's 10 audio/HPD registers only; the SMU mailbox stays closed so
+			 * C2PMSG_91 keeps its "done" value (no 2 s waits, no busy mailbox left
+			 * for the next boot's GOP) */
+			for (size_t i = 0; i < sizeof(kCreateAllowed) / sizeof(kCreateAllowed[0]); i++)
+				if (dword == kCreateAllowed[i] / 4)
+					return true;
+			return false;
 		case GATE_OPEN:
 			return true;
 		default:
@@ -122,6 +131,7 @@ host_wr32(void* hp, uint32 dword, uint32 v, const char* who)
 	bool ok = allowed(h, dword, v);
 	if (sTrace == NULL && h->gate != GATE_CLOSED)
 		sTrace = calloc(TRACE_ENTRIES, sizeof(*sTrace));
+	uint32 old = h->mmio[dword];
 	cpu_status cs = disable_interrupts();
 	acquire_spinlock(&sTraceLock);
 	if (sTrace != NULL) {
@@ -129,7 +139,9 @@ host_wr32(void* hp, uint32 dword, uint32 v, const char* who)
 		e->seq = sSeq;
 		e->dword = dword;
 		e->value = v;
+		e->old = old;
 		e->refused = !ok;
+		e->gate = h->gate;
 		e->who = who;
 	}
 	sSeq++;
@@ -137,9 +149,9 @@ host_wr32(void* hp, uint32 dword, uint32 v, const char* who)
 	restore_interrupts(cs);
 	if (dword == C2PMSG_83)
 		sSmuParam = v;
-	if (dword == C2PMSG_67 && h->gate == GATE_SMU)
+	if (dword == C2PMSG_67 && (h->gate == GATE_SMU || h->gate == GATE_DRY))
 		report("smu: message 0x%02x param 0x%08x from %s: %s\n", v, sSmuParam,
-			who != NULL ? who : "?", ok ? "sent" : "REFUSED (not on the allowlist)");
+			who != NULL ? who : "?", ok ? "sent" : "REFUSED (not on the allowlist / dry)");
 	if (!ok) {
 		if (h->writes_dropped++ < 32)
 			report("reg: gate %d refused %s: [0x%05x] <- 0x%08x\n", h->gate,
@@ -215,4 +227,36 @@ trace_report(uint32 since, bool list)
 	if (more)
 		report("refused: %u more writes to registers beyond the first %d\n", more,
 			(int)MAX_REGS);
+}
+
+/*
+ * /dev/misc/radeon_dcn_trace: every kept write, one fixed-width line each
+ * (so pos maps to an entry): seq, gate, W(ritten)/R(efused), byte offset,
+ * new value, old value (read just before), caller.
+ */
+#define TRACE_LINE	96
+size_t
+trace_read(off_t pos, void* buf, size_t len)
+{
+	uint32 end = sSeq, first = end > TRACE_ENTRIES ? end - TRACE_ENTRIES : 0;
+	size_t done = 0;
+	if (sTrace == NULL || pos < 0)
+		return 0;
+	for (uint64 i = first + pos / TRACE_LINE; i < end && done < len; i++) {
+		struct trace_entry e = sTrace[i % TRACE_ENTRIES];
+		char line[TRACE_LINE + 1];
+		int n = snprintf(line, sizeof(line), "%7u g%u %c 0x%05x new 0x%08x old 0x%08x %s",
+			e.seq, e.gate, e.refused ? 'R' : 'W', e.dword * 4, e.value, e.old,
+			e.who != NULL ? e.who : "?");
+		if (n < 0 || n > TRACE_LINE - 1)
+			n = TRACE_LINE - 1;
+		memset(line + n, ' ', TRACE_LINE - 1 - n);
+		line[TRACE_LINE - 1] = '\n';
+		size_t off = done == 0 ? pos % TRACE_LINE : 0;
+		size_t m = TRACE_LINE - off < len - done ? TRACE_LINE - off : len - done;
+		if (user_memcpy((uint8*)buf + done, line + off, m) != B_OK)
+			return done;
+		done += m;
+	}
+	return done;
 }

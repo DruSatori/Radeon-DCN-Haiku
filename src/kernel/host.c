@@ -672,7 +672,8 @@ static struct {
 	dcn_surface buf[2];
 	uint64 mc[2];
 	bigtime_t from;		/* the loop starts at this time; 0: no flips (plane) */
-	uint32 n, hist[4], timeouts, crcChecked, crcUnknown, crcLag, crcSame, crcTorn, crcRetry;
+	uint32 n, hist[4], timeouts, crcChecked, crcUnknown, crcLag, crcSame, crcTorn, crcRetry,
+		crcSkip2;
 	bigtime_t sumUs, maxUs;
 	uint64 crc[BAR_SLOTS], prev;
 	bool have[BAR_SLOTS], failed;
@@ -755,6 +756,14 @@ flip_until(const char* s, bigtime_t until)
 		bool torn = !read_crc(&rg, &b, &sFlip.crcRetry);
 		/* a retry: the CRC updated mid-read, so the stable pair is the next frame's, not flip k - 1's */
 		bool skip = torn || sFlip.crcRetry != retry0;
+		/*
+		 * >= 2 frames: seen late (flip 0's report) or a missed VUPDATE; the read
+		 * may already be flip k's own frame, so no table check here and no
+		 * "unchanged" check at k + 1 (which then legitimately reads flip k's)
+		 */
+		bool late = !skip && frames >= 2;
+		sFlip.crcSkip2 += late;
+		skip |= late;
 		uint64 crc = (uint64)b << 32 | rg;
 		sFlip.crcTorn += torn;
 		if (!skip && k > 0) {
@@ -790,8 +799,9 @@ flip_report(const char* s)
 		(long long)(sFlip.n ? sFlip.sumUs / sFlip.n : 0), (long long)sFlip.maxUs, sFlip.timeouts);
 	report("%s: CRC checked %u over %u bar positions x direction: unknown (torn / underflow /"
 		" wrong frame) %u, unchanged %u, torn reads (no stable pair) %u, read retries (not a"
-		" failure) %u, lag (not a failure) %u\n", s, sFlip.crcChecked, slots, sFlip.crcUnknown,
-		sFlip.crcSame, sFlip.crcTorn, sFlip.crcRetry, sFlip.crcLag);
+		" failure) %u, lag (not a failure) %u, skipped (2-frame) %u\n", s, sFlip.crcChecked, slots,
+		sFlip.crcUnknown, sFlip.crcSame, sFlip.crcTorn, sFlip.crcRetry, sFlip.crcLag,
+		sFlip.crcSkip2);
 	report("%s: flip checks %s (no failure or refusal, latency <= 2 frames, 0 timeouts, CRC"
 		" unknown/unchanged/torn 0; underflow: the sampler)\n", s, ok ? "PASS" : "FAIL");
 	return ok;

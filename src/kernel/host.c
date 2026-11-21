@@ -672,11 +672,32 @@ static struct {
 	dcn_surface buf[2];
 	uint64 mc[2];
 	bigtime_t from;		/* the loop starts at this time; 0: no flips (plane) */
-	uint32 n, hist[4], timeouts, crcChecked, crcUnknown, crcLag, crcSame, crcTorn;
+	uint32 n, hist[4], timeouts, crcChecked, crcUnknown, crcLag, crcSame, crcTorn, crcRetry;
 	bigtime_t sumUs, maxUs;
 	uint64 crc[BAR_SLOTS], prev;
 	bool have[BAR_SLOTS], failed;
 } sFlip;
+
+/*
+ * OTG0 CRC0 RG/B, read until two consecutive pair reads agree (the hardware
+ * can update it between the two registers); false: no stable pair in 4 tries.
+ * *retries counts the extra pair reads.
+ */
+static bool
+read_crc(uint32* rg, uint32* b, uint32* retries)
+{
+	*rg = rd(OTG0_CRC0_DATA_RG);
+	*b = rd(OTG0_CRC0_DATA_B);
+	for (int n = 0; n < 4; n++) {
+		uint32 rg2 = rd(OTG0_CRC0_DATA_RG), b2 = rd(OTG0_CRC0_DATA_B);
+		if (rg2 == *rg && b2 == *b)
+			return true;
+		*rg = rg2;
+		*b = b2;
+		(*retries)++;
+	}
+	return false;
+}
 
 /* flip k's bar x and whether it moved right from flip k - 1 */
 static uint32
@@ -730,11 +751,13 @@ flip_until(const char* s, bigtime_t until)
 		sFlip.hist[frames < 3 ? frames : 3]++;
 		sFlip.sumUs += dt;
 		sFlip.maxUs = dt > sFlip.maxUs ? dt : sFlip.maxUs;
-		uint32 rg = rd(OTG0_CRC0_DATA_RG), b = rd(OTG0_CRC0_DATA_B);
+		uint32 rg, b, retry0 = sFlip.crcRetry;
+		bool torn = !read_crc(&rg, &b, &sFlip.crcRetry);
+		/* a retry: the CRC updated mid-read, so the stable pair is the next frame's, not flip k - 1's */
+		bool skip = torn || sFlip.crcRetry != retry0;
 		uint64 crc = (uint64)b << 32 | rg;
-		bool torn = rd(OTG0_CRC0_DATA_RG) != rg || rd(OTG0_CRC0_DATA_B) != b;
 		sFlip.crcTorn += torn;
-		if (!torn && k > 0) {
+		if (!skip && k > 0) {
 			uint32 i = bar_key(k - 1, w), j = k > 1 ? bar_key(k - 2, w) : i;
 			sFlip.crcChecked++;
 			if (!sFlip.have[i]) {
@@ -745,7 +768,7 @@ flip_until(const char* s, bigtime_t until)
 					: &sFlip.crcUnknown) += 1;
 			sFlip.crcSame += crc == sFlip.prev;
 		}
-		sFlip.prev = torn ? ~0ull : crc;
+		sFlip.prev = skip ? ~0ull : crc;
 		sFlip.n++;
 	}
 	if (sFlip.failed)
@@ -761,12 +784,14 @@ flip_report(const char* s)
 		slots += sFlip.have[i];
 	bool ok = !sFlip.failed && sFlip.n > 0 && sFlip.timeouts == 0 && sFlip.hist[3] == 0
 		&& sFlip.crcUnknown == 0 && sFlip.crcSame == 0 && sFlip.crcTorn == 0;
-	report("%s: %u flips (A/B, at vsync): latency 0 frames %u, 1 %u, 2 %u, >= 3 %u; mean %lld us"
-		" max %lld us; timeouts %u; CRC checked %u over %u bar positions x direction: unknown (torn /"
-		" underflow / wrong frame) %u, unchanged %u, torn reads %u, lag (not a failure) %u\n", s,
+	report("%s: %u flips (A/B, at vsync): latency 0 frames (latched in the same frame-count"
+		" interval) %u, 1 %u, 2 %u, >= 3 %u; mean %lld us max %lld us; timeouts %u\n", s,
 		sFlip.n, sFlip.hist[0], sFlip.hist[1], sFlip.hist[2], sFlip.hist[3],
-		(long long)(sFlip.n ? sFlip.sumUs / sFlip.n : 0), (long long)sFlip.maxUs, sFlip.timeouts,
-		sFlip.crcChecked, slots, sFlip.crcUnknown, sFlip.crcSame, sFlip.crcTorn, sFlip.crcLag);
+		(long long)(sFlip.n ? sFlip.sumUs / sFlip.n : 0), (long long)sFlip.maxUs, sFlip.timeouts);
+	report("%s: CRC checked %u over %u bar positions x direction: unknown (torn / underflow /"
+		" wrong frame) %u, unchanged %u, torn reads (no stable pair) %u, read retries (not a"
+		" failure) %u, lag (not a failure) %u\n", s, sFlip.crcChecked, slots, sFlip.crcUnknown,
+		sFlip.crcSame, sFlip.crcTorn, sFlip.crcRetry, sFlip.crcLag);
 	report("%s: flip checks %s (no failure or refusal, latency <= 2 frames, 0 timeouts, CRC"
 		" unknown/unchanged/torn 0; underflow: the sampler)\n", s, ok ? "PASS" : "FAIL");
 	return ok;
@@ -794,7 +819,7 @@ sample_lit_path(const char* s, int seconds, uint64 expect, bool plane)
 {
 	uint64 addr0 = 0, inuse0 = 0;
 	uint32 frame0 = 0, stalls = 0, moved = 0, dark = 0, differ = 0;
-	uint32 pend = 0, gated = 0, under = 0, crcMoved = 0, crcTorn = 0, other = 0, crc1 = 0;
+	uint32 pend = 0, gated = 0, under = 0, crcMoved = 0, crcTorn = 0, crcRetry = 0, other = 0, crc1 = 0;
 	bool post = sReverted != 0, flips = plane && !post && sFlip.from != 0;
 	bigtime_t t0 = 0, start = system_time();
 	int i;
@@ -847,8 +872,8 @@ sample_lit_path(const char* s, int seconds, uint64 expect, bool plane)
 				: kBackends[0]->flip_status(sBackend, 0, &dcAddr, &dcPending);
 			uint32 flip = rd(HUBP0_FLIP_CONTROL), uf = rd(OPTC0_INPUT_GLOBAL_CONTROL);
 			uint32 hc = rd(HUBP0_DCHUBP_CNTL), cur = rd(CURSOR0_CONTROL), smu = rd(SMU_C2PMSG_91);
-			uint32 rg = rd(OTG0_CRC0_DATA_RG), b = rd(OTG0_CRC0_DATA_B);
-			bool torn = rd(OTG0_CRC0_DATA_RG) != rg || rd(OTG0_CRC0_DATA_B) != b;
+			uint32 rg, b;
+			bool torn = !read_crc(&rg, &b, &crcRetry);
 			uint32 crc = rg ^ (b << 7 | b >> 25);
 			uint32 otgUf = (uf >> 10) & 1, hubpUf = (hc >> 28) & 7;
 			pend += ((flip >> 8) & 1) || (fs == B_OK && dcPending);
@@ -889,9 +914,9 @@ sample_lit_path(const char* s, int seconds, uint64 expect, bool plane)
 			&& crcTorn == 0;
 		report("%s: plane checks %s: expected 0x%llx; flip pending %u, HUBP power-gated %u,"
 			" underflow %u, CRC changes %u (from t+1 s, static and before a revert only) torn"
-			" reads %u, cursor on / SMU not OK /"
+			" reads %u retried %u, cursor on / SMU not OK /"
 			" flip_status error %u\n", s, pok ? "PASS" : "FAIL", (unsigned long long)expect,
-			pend, gated, under, crcMoved, crcTorn, other);
+			pend, gated, under, crcMoved, crcTorn, crcRetry, other);
 		ok = ok && pok;
 	}
 	return ok;

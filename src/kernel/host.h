@@ -33,6 +33,7 @@ enum {
 	GATE_DRY,	/* P1c.2a dc_hardware_init: only create's 10 audio/HPD registers */
 	GATE_DDC,	/* P1c.3 detection: DC_I2C engine and DDC pads only */
 	GATE_PLAN,	/* P1d.1 modeset plan: every write dropped and recorded (old, new) */
+	GATE_COMMIT,	/* P1d.2 seamless commit: lit path by class (trace.c commit_class) */
 };
 
 struct host {
@@ -65,8 +66,16 @@ uint32 trace_seq(void);
 void trace_report(uint32 since, bool list);
 /* the trace device: fixed-width lines of every kept write (user buffer) */
 size_t trace_read(off_t pos, void* buf, size_t len);
-/* GATE_OPEN writes refused by the deny list (P1c.2b) */
+/* GATE_OPEN writes refused by the deny list (P1c.2b); GATE_COMMIT hard-deny hits */
 uint32 trace_deny_hits(void);
+/* P1d.2 GATE_COMMIT: reset before a commit (or plan) stage; abort refuses every later write */
+void trace_commit_begin(void);
+void trace_commit_abort(const char* why);
+/* writes [from, to) classified as GATE_COMMIT would (GATE_PLAN entries: simulated);
+ * true when nothing would be or was refused on the lit path */
+bool trace_commit_report(uint32 from, uint32 to, const char* s);
+/* dcn_host_ops.dmub_cmd: the commit's DMUB command allowlist */
+void host_dmub_cmd(void* h, const uint32* cmd);
 
 /* shim_impl.c: DC "REG_WAIT timeout" warnings seen */
 uint32 hdcn_regwait_timeouts(void);

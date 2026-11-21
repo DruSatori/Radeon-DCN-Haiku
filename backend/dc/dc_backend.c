@@ -478,6 +478,8 @@ static struct dc_stream_state *build_stream(struct dc_sink *sink, const dcn_mode
 	t->flags.INTERLACE = (m->flags & DCN_MODE_INTERLACE) != 0;
 	st->src = st->dst = (struct rect){ 0, 0, (int)m->hdisplay, (int)m->vdisplay };
 	st->output_color_space = COLOR_SPACE_SRGB;
+	/* keep FMT_BIT_DEPTH_CONTROL as the GOP left it (default is spatial dither at 8 bpc, P1d.1) */
+	st->dither_option = DITHER_OPTION_DISABLE;
 	st->dpms_off = false;
 	return st;
 }
@@ -646,6 +648,7 @@ static const char *const kHookName[H_COUNT] = { "enable_accelerated_mode", "init
 	"enable_stream_timing", "enable_tmds_link_output", "enable_stream", "unblank_stream",
 	"resync_fifo_dccg_dio" };
 static uint32 sHookCalls[H_COUNT];
+static bool sAdopting;	/* an ADOPT dc_commit_streams is running */
 
 static void hook_log(int h, int otg)
 {
@@ -665,6 +668,12 @@ static void w_accel(struct dc *dc, struct dc_state *ctx)
 	for (uint32 i = 0; i < ctx->stream_count; i++)
 		n += ctx->streams[i]->apply_seamless_boot_optimization;
 	hook_log(H_ACCEL, -1);
+	if (sAdopting && n == 0) {	/* never fall back to the full path */
+		sOps->log("hook: enable_accelerated_mode: ADOPT but no seamless stream: not called;"
+			" host told to refuse every further write\n");
+		stage(sOps, dm_lite_from_ctx(dc->ctx)->host, DCN_STAGE_ABORT);
+		return;
+	}
 	sOps->log("hook: enable_accelerated_mode: %u of %u streams seamless -> power_down_all_hw_blocks"
 		" %s\n", n, ctx->stream_count, n != 0 ? "skipped" : "RUNS (encoders, OTGs, clock sources off)");
 	sOrig.accel(dc, ctx);
@@ -841,7 +850,9 @@ static void do_set_mode(void *arg)
 	cp.stream_count = 1;
 	cp.power_source = DC_POWER_SOURCE_AC;
 	t0 = sOps->now_ns();
+	sAdopting = (c->flags & DCN_SETMODE_ADOPT) != 0;
 	r = dc_commit_streams(dc, &cp);
+	sAdopting = false;
 	sOps->log("set_mode: dc_commit_streams -> %s after %lld us; seamless flag after commit %d;"
 		" bios is_accelerated_mode %d\n", dc_status_to_str(r),
 		(long long)(sOps->now_ns() - t0) / 1000, st->apply_seamless_boot_optimization,
@@ -854,7 +865,13 @@ static void do_set_mode(void *arg)
 	}
 	b->stream = st;
 	b->conn = c->conn;
+	if ((c->flags & DCN_SETMODE_ADOPT) && !st->apply_seamless_boot_optimization) {
+		sOps->log("set_mode: ADOPT: seamless flag lost in dc_commit_streams; stop\n");
+		c->st = B_ERROR;
+		return;
+	}
 	if (c->s != NULL) {
+		stage(sOps, b->dm.host, DCN_STAGE_PLANE);
 		b->plane = build_plane(b, c->s);
 		if (b->plane == NULL) {
 			c->st = B_NO_MEMORY;
@@ -877,6 +894,10 @@ static void do_set_mode(void *arg)
 			c->st = B_ERROR;
 			return;
 		}
+	}
+	if (c->s == NULL) {	/* commit only (P1d.2): no plane, no CRC */
+		c->st = B_OK;
+		return;
 	}
 	ok = dc_stream_configure_crc(dc, st, NULL, true, true, 0, true, CRC_POLY_MODE_16);
 	sOps->log("set_mode: OTG CRC continuous -> %d\n", ok);

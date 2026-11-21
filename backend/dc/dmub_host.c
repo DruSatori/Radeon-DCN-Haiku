@@ -51,6 +51,8 @@ static void log_cmds(struct dm_lite *dm, struct dmub_host *d, uint32_t wptr)
 
 		dm->ops->log("dmub cmd @0x%x: type %u sub_type %u payload %u: %08x %08x %08x %08x\n",
 			p, c[0] & 0xff, (c[0] >> 8) & 0xff, (c[0] >> 24) & 0x3f, c[1], c[2], c[3], c[4]);
+		if (dm->ops->dmub_cmd != NULL)
+			dm->ops->dmub_cmd(dm->host, c);
 	}
 }
 

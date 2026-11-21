@@ -81,7 +81,8 @@ static uint32 sDenyHits;
 typedef struct { uint32 first, last; const char* what; } range;
 static const range kHardDeny[] = {	/* may not change in any seamless stage */
 	{ 0x13fa8, 0x13fbc, "OTG0 H timing, V_TOTAL" },
-	{ 0x13fd8, 0x13ffc, "OTG0 V blank/sync, triggers, flow" },
+	{ 0x13fd8, 0x13fe4, "OTG0 V blank/sync, TRIGA_CNTL" },
+	{ 0x13fec, 0x13ffc, "OTG0 TRIGB, force count, flow, stereo" },
 	{ 0x14004, 0x14004, "OTG0_OTG_CONTROL" },
 	{ 0x14010, 0x14010, "OTG0 interlace" },
 	{ 0x1403c, 0x14040, "OTG0 count control" },
@@ -104,6 +105,7 @@ static const range kTrigger[] = {	/* a write acts even with the same value: huma
 	{ 0x14128, 0x14128, "OTG0_OTG_MASTER_UPDATE_LOCK" },
 	{ 0x14068, 0x1406c, "OTG0_OTG_UPDATE_LOCK/DOUBLE_BUFFER_CONTROL" },
 	{ 0x0eb6c, 0x0eb70, "HUBPREQ0_DCSURF_FLIP_CONTROL/2" },
+	{ 0x13fe8, 0x13fe8, "OTG0_OTG_TRIGA_MANUAL_TRIG (one-shot vupdate; DRR must be off)" },
 };
 
 static const char*
@@ -115,6 +117,104 @@ in_ranges(const range* r, size_t n, uint32 dword)
 	return NULL;
 }
 #define CLASS(t, d)	in_ranges(t, sizeof(t) / sizeof(t[0]), d)
+
+/*
+ * P1d.2 GATE_COMMIT (plan 6.1). A write outside the former deny list passes
+ * (as GATE_OPEN); one inside it passes only if value-identical, a trigger,
+ * the DIG1 FE stereosync toggle, or in the plan budget. Byte offsets.
+ */
+#define DIG1_FE_CNTL		(0x1592c / 4)
+#define STEREOSYNC_GATE_EN	(1u << 8)	/* DIG1_DIG_FE_CNTL (dcn_3_1_4_sh_mask.h) */
+#define TRIGA_MANUAL_TRIG	(0x13fe8 / 4)
+#define DMCUB_INBOX1_WPTR	(0x0da58 / 4)
+#define DMCUB_GPINT_DATAIN1	(0x0dae0 / 4)
+/* status 1, DMUB_GPINT__IDLE_OPT_NOTIFY_STREAM_MASK (8), mask 1 = OTG0 (P1d.1 commit) */
+#define GPINT_NOTIFY_OTG0	0x10080001
+/* former deny-list registers outside the classes that P1d.1's commit changed (seq 303-395) */
+static const uint32 kCommitBudget[] = {
+	0x13e28,	/* ODM0_OPTC_INPUT_GLOBAL_CONTROL 0 -> 0x1000 (OPTC_UNDERFLOW_CLEAR) */
+	0x14104,	/* OTG0_OTG_STATIC_SCREEN_CONTROL 0x02010000 -> 0x00020000 (event mask) */
+};
+/* allowed first: a class >= C_SMU is refused */
+enum { C_OPEN, C_SAME, C_TRIGGER, C_FE, C_BUDGET, C_DMUB, C_SMU, C_REFUSED, C_HARD, C_COUNT };
+static const char* const kClassName[C_COUNT] = { "open (not lit path)", "same value",
+	"trigger", "DIG1 FE stereosync (final-value rule)", "plan budget", "DMUB publish/GPINT",
+	"SMU (refused: none at commit)", "REFUSED", "HARD-DENY" };
+static bool sCommitAbort, sDmubVeto, sFeSeen;
+static uint32 sFePre, sDmubSent, sDmubRefused;
+
+static const char* denied(uint32 dword);
+
+/* OTG0 V_TOTAL_MIN/MAX/CONTROL at the no-DRR values P1d.1 read (all 0) */
+static bool
+drr_off(void)
+{
+	return gHost.mmio[0x13fc0 / 4] == 0 && gHost.mmio[0x13fc4 / 4] == 0
+		&& gHost.mmio[0x13fcc / 4] == 0;
+}
+
+/* old: the register's value before this write; pre: DIG1 FE before the stage */
+static int
+commit_class(uint32 dword, uint32 old, uint32 v, uint32 pre)
+{
+	if (dword == C2PMSG_67 || dword == C2PMSG_83 || dword == C2PMSG_91)
+		return C_SMU;	/* closed: C2PMSG_91 keeps "done", so DC does not wait */
+	if (dword >= DMCUB_FIRST && dword <= DMCUB_LAST)
+		return dword == DMCUB_INBOX1_WPTR || (dword == DMCUB_GPINT_DATAIN1
+			&& v == GPINT_NOTIFY_OTG0) ? C_DMUB : C_REFUSED;
+	if (dword == TRIGA_MANUAL_TRIG)
+		return drr_off() ? C_TRIGGER : C_REFUSED;
+	if (CLASS(kTrigger, dword) != NULL)
+		return C_TRIGGER;
+	if (denied(dword) == NULL)
+		return C_OPEN;
+	if (v == old)
+		return C_SAME;
+	if (CLASS(kHardDeny, dword) != NULL)
+		return C_HARD;
+	if (dword == DIG1_FE_CNTL)	/* only STEREOSYNC_GATE_EN may differ; end value checked */
+		return ((v ^ pre) & ~STEREOSYNC_GATE_EN) == 0 ? C_FE : C_REFUSED;
+	for (size_t i = 0; i < sizeof(kCommitBudget) / sizeof(kCommitBudget[0]); i++)
+		if (dword == kCommitBudget[i] / 4)
+			return C_BUDGET;
+	return C_REFUSED;	/* same-value-only or not in the budget */
+}
+
+void
+trace_commit_begin(void)
+{
+	sCommitAbort = sDmubVeto = sFeSeen = false;
+	sDmubSent = sDmubRefused = 0;
+}
+
+void
+trace_commit_abort(const char* why)
+{
+	if (!sCommitAbort)
+		report("COMMIT ABORT: %s; every later write refused\n", why);
+	sCommitAbort = true;
+}
+
+/*
+ * The DMUB commands P1d.1 saw at commit, exact: DMUB_CMD__VBIOS (128)
+ * DIGX_ENCODER_CONTROL (0), 12 bytes: DIG 1, action STREAM_SETUP (0x0f), mode
+ * DVI (2), 4 lanes, pixel clock 14238 x 10 kHz. Once one is refused the inbox
+ * stays closed (the DMCUB would run it with the next publish).
+ */
+void
+host_dmub_cmd(void* hp, const uint32* c)
+{
+	struct host* h = hp;
+	if (h->gate != GATE_COMMIT && h->gate != GATE_PLAN)
+		return;
+	bool ok = !sDmubVeto && (c[0] & 0x3f00ffff) == (12u << 24 | 128) && c[1] == 0x04020f01
+		&& c[2] == 0x0000379e && c[3] == 0;
+	sDmubVeto |= !ok;
+	*(ok ? &sDmubSent : &sDmubRefused) += 1;
+	report("dmub gate%s: cmd type %u sub_type %u %08x %08x %08x -> %s\n",
+		h->gate == GATE_PLAN ? " (as GATE_COMMIT)" : "", c[0] & 0xff, (c[0] >> 8) & 0xff, c[1],
+		c[2], c[3], ok ? "allowed" : "REFUSED (inbox closed for the rest of the stage)");
+}
 
 /*
  * P1c.3 GATE_DDC: what dc_link_detect writes on an HDMI link, or on a link
@@ -245,6 +345,27 @@ allowed(struct host* h, uint32 dword, uint32 v)
 			return false;	/* host_wr32 reports the refusal */
 		case GATE_PLAN:
 			return false;	/* P1d.1: every write dropped and recorded (host_wr32) */
+		case GATE_COMMIT:
+		{
+			if (sCommitAbort)
+				return false;
+			uint32 old = denied(dword) != NULL ? h->mmio[dword] : 0;
+			if (dword == DIG1_FE_CNTL && !sFeSeen) {
+				sFeSeen = true;
+				sFePre = old;
+			}
+			int c = commit_class(dword, old, v, sFePre);
+			if (dword == DMCUB_INBOX1_WPTR && sDmubVeto)
+				c = C_REFUSED;
+			if (c == C_HARD)
+				sDenyHits++;
+			if (c >= C_SMU)
+				report("commit: [0x%05x] 0x%08x -> 0x%08x %s\n", dword * 4, old, v,
+					kClassName[c]);
+			if (c == C_HARD || (c == C_REFUSED && denied(dword) != NULL))
+				trace_commit_abort("lit-path write refused");
+			return c < C_SMU;
+		}
 		case GATE_OPEN:
 		{
 			const char* what = denied(dword);
@@ -395,6 +516,66 @@ trace_report(uint32 since, bool list)
 	if (more)
 		report("refused: %u more writes to registers beyond the first %d\n", more,
 			(int)MAX_REGS);
+}
+
+/*
+ * Writes [from, to) through commit_class: under GATE_COMMIT what happened,
+ * under GATE_PLAN what would have (a dropped write leaves the register as it
+ * was, so "old" is the value the stage's earlier writes would have left).
+ * One line per write that is not "open", then the totals.
+ */
+bool
+trace_commit_report(uint32 from, uint32 to, const char* s)
+{
+	enum { MAX_REGS = 512 };
+	static struct { uint32 dword, sim, pre; } r[MAX_REGS];
+	uint32 nr = 0, n[C_COUNT] = { 0 }, hardSame = 0, dropped = 0, fePre = 0, feEnd = 0;
+	bool fe = false;
+	if (sTrace == NULL)
+		return true;
+	if (to - from > TRACE_ENTRIES)
+		from = to - TRACE_ENTRIES;
+	for (uint32 q = from; q != to; q++) {
+		const struct trace_entry* e = &sTrace[q % TRACE_ENTRIES];
+		bool plan = e->gate == GATE_PLAN;
+		uint32 i = 0;
+		while (i < nr && r[i].dword != e->dword)
+			i++;
+		if (i == nr && nr < MAX_REGS) {
+			r[nr].dword = e->dword;
+			r[nr].sim = r[nr].pre = e->old;
+			nr++;
+		}
+		uint32 old = i < nr && plan ? r[i].sim : e->old;
+		int c = commit_class(e->dword, old, e->value, i < nr ? r[i].pre : e->old);
+		bool drop = !plan && e->refused && c < C_SMU;	/* after an abort or a DMUB refusal */
+		n[c]++;
+		dropped += drop;
+		hardSame += c == C_SAME && CLASS(kHardDeny, e->dword) != NULL;
+		if (i < nr && plan)
+			r[i].sim = e->value;
+		if (e->dword == DIG1_FE_CNTL) {
+			fe = true;
+			fePre = i < nr ? r[i].pre : e->old;
+			feEnd = plan ? e->value : gHost.mmio[DIG1_FE_CNTL];
+		}
+		if (c != C_OPEN)
+			report("%s: seq %u [0x%05x] 0x%08x -> 0x%08x %s%s\n", s, e->seq, e->dword * 4, old,
+				e->value, kClassName[c], drop ? " (dropped: commit aborted / DMUB inbox closed)"
+					: "");
+	}
+	bool feOk = !fe || feEnd == fePre;
+	report("%s as GATE_COMMIT: %u writes: open %u, same value %u (hard-deny registers %u), trigger"
+		" %u, DIG1 FE stereosync %u, plan budget %u, DMUB publish/GPINT %u; refused: SMU %u,"
+		" lit path/DMCUB %u, HARD-DENY %u; dropped after abort/DMUB refusal %u\n", s, to - from,
+		n[C_OPEN], n[C_SAME], hardSame, n[C_TRIGGER], n[C_FE], n[C_BUDGET], n[C_DMUB], n[C_SMU],
+		n[C_REFUSED], n[C_HARD], dropped);
+	if (fe)
+		report("%s: DIG1_DIG_FE_CNTL final-value rule %s: before 0x%08x, at the end 0x%08x\n", s,
+			feOk ? "PASS" : "VIOLATION", fePre, feEnd);
+	report("%s: DMUB commands since the stage began: allowed %u, refused %u\n", s, sDmubSent,
+		sDmubRefused);
+	return n[C_REFUSED] == 0 && n[C_HARD] == 0 && feOk && !sCommitAbort;
 }
 
 /*

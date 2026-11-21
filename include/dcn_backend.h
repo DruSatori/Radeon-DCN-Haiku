@@ -104,8 +104,11 @@ enum {
 /* set_mode flags: take over the running pipe (P1d plan 2.3); B_BUSY if the live timing differs */
 enum { DCN_SETMODE_ADOPT = 1 << 0 };
 
-/* phases of a create, announced to the host before each (host sets its write gate) */
-enum { DCN_STAGE_FW = 1, DCN_STAGE_CORE = 2, DCN_STAGE_HWINIT = 3 };
+/* phases of a create, announced to the host before each (host sets its write gate);
+ * set_mode announces PLANE before a plane add and ABORT when an ADOPT commit lost its
+ * seamless stream (host: refuse every further write) */
+enum { DCN_STAGE_FW = 1, DCN_STAGE_CORE = 2, DCN_STAGE_HWINIT = 3, DCN_STAGE_PLANE = 4,
+	DCN_STAGE_ABORT = 5 };
 
 typedef struct dcn_host_ops {		/* host -> backend */
 	/* BAR5 dword offsets; out of range is reported and returns ~0, never wraps */
@@ -128,6 +131,9 @@ typedef struct dcn_host_ops {		/* host -> backend */
 	void (*stage)(void* h, uint32 stage);	/* DCN_STAGE_*; may be NULL */
 	uint64 fb_mc_base, fb_phys_base;
 	bool hdmi_mode;		/* false: an HDMI sink is driven as DVI (no infoframes; P1d plan 3) */
+	/* each DMUB inbox1 command (64 bytes) before it is published; the host's gate then
+	 * decides the publishing register write; may be NULL */
+	void (*dmub_cmd)(void* h, const uint32* cmd);
 } dcn_host_ops;
 
 typedef struct dcn_backend_ops {	/* core -> backend; 19 ops */

@@ -1,0 +1,124 @@
+P2a.3 - fault injection through the real bring-up path: one boot per fail_at step, disabled true, fail-safe video boot, settings restored
+Source: p2a3_{dmub,create,hwinit,detect,commit,disabled,restored,failsafe}.txt (the 780M box, branch p1c-dc @ 32050dd, 2026-11-21 13:06-14:34). Each boot: syslog lines for the driver summary, the bring-up, both accelerant signature lines and app_server. Key lines only; syslog line numbers are kept as printed. Register-write lists of the commit run are not reproduced (360 dropped writes, same set as docs/trace/p2a2-adopt.txt dry run).
+
+=== fail_at dmub ===
+fail_at dmub framebuffer radeon_dcn_650000 radeon_dcn radeon_dcn_trace 
+1387:KERN: radeon_dcn: P2a graphics node /dev/graphics/radeon_dcn_650000: published; signature framebuffer.accelerant, bring-up at the first VESA_GET_PRIVATE_DATA; settings: fail_at dmub, stop_after commit
+1405:KERN: radeon_dcn: acc: framebuffer.accelerant
+1427:KERN: radeon_dcn: bring-up: fail_at dmub (driver settings): failing it before it runs
+1428:KERN: radeon_dcn: bring-up: dmub FAILED (General system error), injected by fail_at
+1429:KERN: radeon_dcn: bring-up: FAILED, sticky until reboot (General system error) after 36400 us; worker stack high water 0; writes done 0 refused 0
+1433:KERN: framebuffer: acc: framebuffer.accelerant
+1440:KERN: app_server: desktop is composited
+1441:KERN: app_server: compositor paced by a timer
+
+=== fail_at create ===
+fail_at create framebuffer radeon_dcn_650000 radeon_dcn radeon_dcn_trace 
+1411:KERN: radeon_dcn: P2a graphics node /dev/graphics/radeon_dcn_650000: published; signature framebuffer.accelerant, bring-up at the first VESA_GET_PRIVATE_DATA; settings: fail_at create, stop_after commit
+1429:KERN: radeon_dcn: acc: framebuffer.accelerant
+1479:KERN: radeon_dcn: bring-up: fail_at create (driver settings): failing it before it runs
+1480:KERN: radeon_dcn: bring-up: create FAILED (General system error), injected by fail_at
+1481:KERN: radeon_dcn: bring-up: FAILED, sticky until reboot (General system error) after 272264 us; worker stack high water 0; writes done 7 refused 0
+1484:KERN: framebuffer: acc: framebuffer.accelerant
+1485:KERN: app_server: desktop is composited
+1486:KERN: app_server: compositor paced by a timer
+
+=== fail_at hwinit ===
+fail_at hwinit framebuffer radeon_dcn_650000 radeon_dcn radeon_dcn_trace 
+1388:KERN: radeon_dcn: P2a graphics node /dev/graphics/radeon_dcn_650000: published; signature framebuffer.accelerant, bring-up at the first VESA_GET_PRIVATE_DATA; settings: fail_at hwinit, stop_after commit
+1406:KERN: radeon_dcn: acc: framebuffer.accelerant
+1463:KERN: radeon_dcn: bring-up: create (stop after the core) -> No error, dc_hardware_init not reached, after 10239 us; REG_WAIT timeouts 0; deny list hits 0
+1465:KERN: radeon_dcn: bring-up: fail_at hwinit (driver settings): failing it before it runs
+1466:KERN: radeon_dcn: bring-up: hwinit FAILED (General system error), injected by fail_at
+1467:KERN: radeon_dcn: bring-up: FAILED, sticky until reboot (General system error) after 286727 us; worker stack high water 4288; writes done 32 refused 0
+1470:KERN: framebuffer: acc: framebuffer.accelerant
+1471:KERN: app_server: desktop is composited
+1472:KERN: app_server: compositor paced by a timer
+
+=== fail_at detect ===
+fail_at detect framebuffer radeon_dcn_650000 radeon_dcn radeon_dcn_trace 
+1410:KERN: radeon_dcn: P2a graphics node /dev/graphics/radeon_dcn_650000: published; signature framebuffer.accelerant, bring-up at the first VESA_GET_PRIVATE_DATA; settings: fail_at detect, stop_after commit
+1428:KERN: radeon_dcn: acc: framebuffer.accelerant
+1522:KERN: radeon_dcn: bring-up: create (hwinit) -> No error, dc_hardware_init ran, after 80919 us; REG_WAIT timeouts 0; deny list hits 0
+1525:KERN: radeon_dcn: bring-up: fail_at detect (driver settings): failing it before it runs
+1526:KERN: radeon_dcn: bring-up: detect FAILED (General system error), injected by fail_at
+1527:KERN: radeon_dcn: bring-up: FAILED, sticky until reboot (General system error) after 356399 us; worker stack high water 4264; writes done 206 refused 0
+1530:KERN: framebuffer: acc: framebuffer.accelerant
+1531:KERN: app_server: desktop is composited
+1533:KERN: app_server: compositor paced by a timer
+
+=== fail_at commit ===
+fail_at commit framebuffer radeon_dcn_650000 radeon_dcn radeon_dcn_trace 
+1398:KERN: radeon_dcn: P2a graphics node /dev/graphics/radeon_dcn_650000: published; signature framebuffer.accelerant, bring-up at the first VESA_GET_PRIVATE_DATA; settings: fail_at commit, stop_after commit
+1417:KERN: radeon_dcn: acc: framebuffer.accelerant
+1544:KERN: radeon_dcn: COMMIT ABORT: fail_at commit (driver settings); every later write refused
+1630:KERN: radeon_dcn: bring-up commit part as GATE_COMMIT: 93 writes: open 71, same value 15 (hard-deny registers 2), trigger 2, DIG1 FE stereosync 1, plan budget 2, plane budget 0, DMUB publish/GPINT 2, SMU plane allowlist 0
+1631:KERN: radeon_dcn: bring-up commit part as GATE_COMMIT: refused: SMU 0, lit path/DMCUB 0, HARD-DENY 0; dropped after abort/DMUB refusal 93
+1732:KERN: radeon_dcn: bring-up plane part as GATE_COMMIT: 267 writes: open 169, same value 36 (hard-deny registers 1), trigger 6, DIG1 FE stereosync 0, plan budget 0, plane budget 36, DMUB publish/GPINT 2, SMU plane allowlist 18
+1742:KERN: radeon_dcn: bring-up: hard-deny hits 0; lit path REFUSED WRITES, see above; scanout gate after: PASS; write gate closed
+1744:KERN: radeon_dcn: bring-up: FAILED, sticky until reboot (General system error) after 2333237 us; worker stack high water 5864; writes done 303 refused 360
+1747:KERN: framebuffer: acc: framebuffer.accelerant
+1748:KERN: app_server: desktop is composited
+1750:KERN: app_server: compositor paced by a timer
+(snapshot after the aborted commit) HUBP0: format 8 tiling 0x80 viewport 1920x1080 pitch 1920 px -> 0x7e9000 bytes; ADDRESS_HIGH 0x00000080 ADDRESS 0x00000000 FLIP_CONTROL 0x04100000 EARLIEST_INUSE 0x8000000000
+dc[E] dc_dmub_srv_log_diagnostic_data: DMCUB error - collecting diagnostic data (printed 3 times: before the dc_commit_streams result, in the plane add, and after it; the commit-stage dmub gate lines say "allowed" for the 3 commands because the gate check precedes the dropped inbox write)
+set_mode: dc_commit_streams -> DC OK after 552704 us; seamless flag after commit 1; bios is_accelerated_mode 0
+dc[W] REG_WAIT timeout 1us * 10 tries - optc3_lock line:128
+dc[W] REG_WAIT timeout 10us * 10 tries - mpc3_power_on_ogam_lut line:184
+set_mode: plane add (MC 0x8000000000 pitch 1920 px) -> 1 after 520510 us; seamless flag now 0, optimized_required 1
+set_mode: dc_post_update_surfaces_to_stream done; optimized_required 0
+bring-up: set_mode(ADOPT | NO_CRC, plane on the adopted surface) -> No error after 1592500 us
+bring-up commit part as GATE_COMMIT: refused: SMU 0, lit path/DMCUB 0, HARD-DENY 0; dropped after abort/DMUB refusal 93
+bring-up commit part: DMUB commands since the stage began: allowed 3, refused 0
+bring-up plane part as GATE_COMMIT: refused: SMU 0, lit path/DMCUB 0, HARD-DENY 0; dropped after abort/DMUB refusal 267
+bring-up plane part: DMUB commands since the stage began: allowed 3, refused 0
+bring-up: hard-deny hits 0; lit path REFUSED WRITES, see above; scanout gate after: PASS; write gate closed
+bring-up: commit FAILED (General system error), injected by fail_at
+bring-up: FAILED, sticky until reboot (General system error) after 2333237 us; worker stack high water 5864; writes done 303 refused 360
+1584:KERN: radeon_dcn: dmub gate: cmd type 128 sub_type 0 04020f01 0000379e 00000000 -> allowed
+1597:KERN: radeon_dcn: dmub gate: cmd type 73 sub_type 0 0002382e 00022fb3 00030d40 -> allowed
+1604:KERN: radeon_dcn: dmub gate: cmd type 73 sub_type 0 0002382e 00022fb3 00030d40 -> allowed
+
+=== disabled true ===
+== settings
+disabled true
+== /dev/graphics
+framebuffer
+== /dev/misc radeon
+1351:KERN: radeon_dcn: disabled in the driver settings; not loaded
+1371:KERN: framebuffer: acc: framebuffer.accelerant
+1377:KERN: app_server: desktop is composited
+1378:KERN: app_server: compositor paced by a timer
+1353:KERN: radeon_hd: init_hardware
+
+=== settings restored (stop_after none) ===
+== settings
+# P2a: bring-up unreachable until P2a.3/P2a.4 (remove this line then)
+stop_after none
+== /dev/graphics
+framebuffer
+radeon_dcn_650000
+== /dev/misc radeon
+radeon_dcn
+radeon_dcn_trace
+1410:KERN: radeon_dcn: P2a graphics node /dev/graphics/radeon_dcn_650000: published; signature framebuffer.accelerant, bring-up at the first VESA_GET_PRIVATE_DATA; settings: fail_at -, stop_after none
+1428:KERN: radeon_dcn: acc: framebuffer.accelerant
+1430:KERN: radeon_dcn: bring-up: stop_after none: stopped before checks
+1431:KERN: radeon_dcn: bring-up: FAILED, sticky until reboot (Operation not allowed) after 1048 us; worker stack high water 0; writes done 0 refused 0
+1434:KERN: framebuffer: acc: framebuffer.accelerant
+1440:KERN: app_server: desktop is composited
+1442:KERN: app_server: compositor paced by a timer
+
+=== fail-safe video boot (user at the boot menu) ===
+ 14:34:11  up   0:01,  0 users,  load average: 0.02, 0.02, 0.00
+framebuffer
+radeon_dcn_650000
+KERN: radeon_dcn: P2a graphics node /dev/graphics/radeon_dcn_650000: published; signature framebuffer.accelerant, bring-up at the first VESA_GET_PRIVATE_DATA; settings: fail_at -, stop_after none
+KERN: loaded driver /boot/system/non-packaged/add-ons/kernel/drivers/dev/graphics/radeon_dcn
+KERN: vesa: init_hardware()
+276:KERN: radeon_dcn: P2a graphics node /dev/graphics/radeon_dcn_650000: published; signature framebuffer.accelerant, bring-up at the first VESA_GET_PRIVATE_DATA; settings: fail_at -, stop_after none
+288:KERN: vesa: init_hardware()
+295:KERN: framebuffer: framebuffer_init() completed successfully!
+296:KERN: framebuffer: acc: framebuffer.accelerant
+P2a graphics node /dev/graphics/radeon_dcn_650000: published; signature framebuffer.accelerant, bring-up at the first VESA_GET_PRIVATE_DATA; settings: fail_at -, stop_after none
+Fail-safe boot: desktop reached (U); this log shows only framebuffer.accelerant opened and no radeon_dcn "acc:" or bring-up line after the node line (this capture holds no app_server line).

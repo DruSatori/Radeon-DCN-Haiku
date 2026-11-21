@@ -3,7 +3,7 @@
 Marks: **V** = verified (source line, command output, or hardware result). **I** = inference.
 Paths: `ours` = this repo (`p1c-dc` @ 3752ad4). `Haiku` = the Renku/Haiku tree in WSL `~/renku/Source` (app_server files read at `origin/main` e9cb87f8c3 of 2026-11-21; driver and accelerant files read in the working branch `hyperv/acpi-gicc-gicr`). The paths are the same as in github.com/haiku/haiku (I: that site was not fetched). `box` = `ssh haiku780` (Haiku hrev60107+618, built 2026-11-13; read-only use only).
 Inputs: `AMDGPU-P1-PLAN.md` (9, 11), `AMDGPU-P1D-PLAN.md` (7.1-7.3, 6.3, 8e), `include/dcn_backend.h`, `src/kernel/{host,trace,scanout}.c`, `backend/dc/dc_backend.c`, `meson.build`, `tools/`.
-Start state: P1d done on hardware (seamless adopt of the GOP-lit 1920x1080@60 HDMI pipe, plane on our buffer, vsync flips, 10 min soak, no blink). No ioctl layer, no accelerant, no node under `/dev/graphics`.
+Status (2026-11-21): **P2a.0-P2a.3 done on the box (results in 5a-5c); P2a.4 next.** Start state before P2a: P1d done on hardware (seamless adopt of the GOP-lit 1920x1080@60 HDMI pipe, plane on our buffer, vsync flips, 10 min soak, no blink). No ioctl layer, no accelerant, no node under `/dev/graphics`.
 
 ## 0. Summary and recommendations
 
@@ -127,7 +127,7 @@ Adopt at load (P1d 1): 1920x1080, OTG total 2100x1130, 142 380 kHz, hsync +/-, v
 | Item | Blocks P2a? | Plan |
 |---|---|---|
 | 1 "unchanged" check after a 2-frame flip | no (dev tool only) | fix when `flips`/`soak` are next run |
-| 2 `0x0ea98` plan vs real | no; not on the commit/flip path of any real run | stays open; P2a.2a will show whether the same-address plane changes it |
+| 2 `0x0ea98` plan vs real | no; not on the commit/flip path of any real run | stays open; answered in 5b: same-address does not change it (plan 0x00050006, real 0x00010007, as in P1d); cause of the plan/real difference still open |
 | 3 revert restores only HUBP0 | only variant A | irrelevant in S |
 | 4 CRC left on | no | `DCN_SETMODE_NO_CRC` in production (2.1) |
 | 5 trace ring wrap | no: bring-up writes about 700 (hwinit 125, detect 97, commit 93, plane 275, 8b-8e) and the gate is closed afterwards | none |
@@ -214,25 +214,149 @@ Disk: the box boot volume is 1.0 GiB, 353.7 MiB free (V `df`). The add-on, accel
 
 | Step | What | Exit criterion | Who | Risk | Rollback | Size |
 |---|---|---|---|---|---|---|
-| **P2a.0** build | kernel changes of 2.1 except the poller: `rdcn_bringup`, ioctl layer (signature + VESA trio), shared area, frame-buffer area, publish rule, `DCN_SETMODE_NO_CRC`, surface rule, settings (`disabled`, `fail_at`, `stop_after`), reload guard; `scanout_selftest` and a selftest for the state machine with a fake backend | `-Werror` build, `check_build.sh` gates, `license_gate.sh`, `selftest` passes, size and stack gates unchanged; `nm` shows no new undefined kernel symbols except `vm_clone_area`, `_user_get_area_info` (both exported, used by `framebuffer`, V) | A | L | none | ~450 |
-| **P2a.1** publish only | install with bring-up unreachable (build flag or `stop_after = none`); node `/dev/graphics/radeon_dcn_<bdf>` published; **no accelerant installed** | reboot: `ls /dev/graphics` lists ours plus `framebuffer`; syslog shows our signature line, then `framebuffer: acc: framebuffer.accelerant`; desktop identical to today and `compositor paced by a timer`; trace seq stays 0 (no register write); `/dev/misc/radeon_dcn` still answers (confirms 2.1 "published names independent of link dir") | A (install, reboot, read) | L | remove link, reboot | ~0 |
-| **P2a.2a** dry `plan` on the adopted surface | the P1d `plan` run with surface = adopted GOP surface under `GATE_PLAN` (2b hwinit writes real as in `plan`; commit dropped) | trace review: no hard-deny change, same classes as 8a; the HUBP0 address write is value-identical; record whether `0x0ea98` and the flip-pending check behave; REG_WAIT timeouts expected as in 8a | A (run), A (review) | L-M | reboot | ~40 |
-| **P2a.2b** real `adopt` command (variant S) | new text command `adopt <s>`: `detect` bring-up, then `set_mode(ADOPT, plane on the GOP surface, NO_CRC)` under `GATE_COMMIT`, then background sampler for `<s>` s; **the normal desktop (framebuffer driver, app_server running) stays live** | user: no blink, desktop unchanged and live (drag windows, open a video) for 30 min; hard-deny 0; underflow 0; frame rate 60 +- 2; SMU resp 1; then the **load test** (all CPUs busy plus a memory-bandwidth hog; UMA carve-out is system DRAM, I) with underflow counters; scanout gate PASS | U | **M-H** (first plane commit under a live app_server; same-address plane) | reboot | ~80 |
-| **P2a.3** fault injection through the real path | ioctl trigger live; settings `fail_at = dmub, create, hwinit, detect, commit` one boot each; **the accelerant is `framebuffer.accelerant` selected by signature** | each boot: bring-up returns the error, app_server falls back to `framebuffer` (the log shows both signature lines), desktop up, picture intact, trace shows no write after the failing step (`commit`: refused after the abort) ; also `disabled true` boot: no node; fail-safe video boot: our node never opened | U (light) | M | remove setting, reboot | ~0 |
-| **P2a.4** first real start, `framebuffer.accelerant` | no failure injection; signature `framebuffer.accelerant`; bring-up at `VESA_GET_PRIVATE_DATA`; app_server draws into our cloned area (variant S) | desktop up; syslog `desktop is composited` + `paced by a timer` (as today); `OTG0`/`HUBP0`/DIG snapshot equal to load, sampler PASS; **user checks**: no blink at app_server start, a gradient strip and the colour patches look as before (FMT dither, colour range), WebPositive/video playback; `killall app_server` twice: restarts, no second bring-up (state UP); 3 reboots; one fail-safe video boot | U | **M** | remove link, reboot; fail-safe boot | ~0 |
+| **P2a.0** build (built, 423b334) | kernel changes of 2.1 except the poller: `rdcn_bringup`, ioctl layer (signature + VESA trio), shared area, frame-buffer area, publish rule, `DCN_SETMODE_NO_CRC`, surface rule, settings (`disabled`, `fail_at`, `stop_after`), reload guard; `scanout_selftest` and a selftest for the state machine with a fake backend | `-Werror` build, `check_build.sh` gates, `license_gate.sh`, `selftest` passes, size and stack gates unchanged; `nm` shows no new undefined kernel symbols except `vm_clone_area`, `_user_get_area_info` (both exported, used by `framebuffer`, V) | A | L | none | ~450 |
+| **P2a.1** publish only (**DONE**, 5a) | install with bring-up unreachable (build flag or `stop_after = none`); node `/dev/graphics/radeon_dcn_<bdf>` published; **no accelerant installed** | reboot: `ls /dev/graphics` lists ours plus `framebuffer`; syslog shows our signature line, then `framebuffer: acc: framebuffer.accelerant`; desktop identical to today and `compositor paced by a timer`; trace seq stays 0 (no register write); `/dev/misc/radeon_dcn` still answers (confirms 2.1 "published names independent of link dir") | A (install, reboot, read) | L | remove link, reboot | ~0 |
+| **P2a.2a** dry `plan` on the adopted surface (**DONE**, 5b) | the P1d `plan` run with surface = adopted GOP surface under `GATE_PLAN` (2b hwinit writes real as in `plan`; commit dropped) | trace review: no hard-deny change, same classes as 8a; the HUBP0 address write is value-identical; record whether `0x0ea98` and the flip-pending check behave; REG_WAIT timeouts expected as in 8a | A (run), A (review) | L-M | reboot | ~40 |
+| **P2a.2b** real `adopt` command (variant S) (**DONE**, 5b) | new text command `adopt <s>`: `detect` bring-up, then `set_mode(ADOPT, plane on the GOP surface, NO_CRC)` under `GATE_COMMIT`, then background sampler for `<s>` s; **the normal desktop (framebuffer driver, app_server running) stays live** | user: no blink, desktop unchanged and live (drag windows, open a video) for 30 min; hard-deny 0; underflow 0; frame rate 60 +- 2; SMU resp 1; then the **load test** (all CPUs busy plus a memory-bandwidth hog; UMA carve-out is system DRAM, I) with underflow counters; scanout gate PASS | U | **M-H** (first plane commit under a live app_server; same-address plane) | reboot | ~80 |
+| **P2a.3** fault injection through the real path (**DONE**, 5c) | ioctl trigger live; settings `fail_at = dmub, create, hwinit, detect, commit` one boot each; **the accelerant is `framebuffer.accelerant` selected by signature** | each boot: bring-up returns the error, app_server falls back to `framebuffer` (the log shows both signature lines), desktop up, picture intact, trace shows no write after the failing step (`commit`: refused after the abort) ; also `disabled true` boot: no node; fail-safe video boot: our node never opened | U (light) | M | remove setting, reboot | ~0 |
+| **P2a.4** first real start, `framebuffer.accelerant` (**NEXT**) | no failure injection; signature `framebuffer.accelerant`; bring-up at `VESA_GET_PRIVATE_DATA`; app_server draws into our cloned area (variant S) | desktop up; syslog `desktop is composited` + `paced by a timer` (as today); `OTG0`/`HUBP0`/DIG snapshot equal to load, sampler PASS; **user checks**: no blink at app_server start, a gradient strip and the colour patches look as before (FMT dither, colour range), WebPositive/video playback; `killall app_server` twice: restarts, no second bring-up (state UP); 3 reboots; one fail-safe video boot | U | **M** | remove link, reboot; fail-safe boot | ~0 |
 | **P2a.5** `radeon_dcn.accelerant` + retrace | build the accelerant (3.1, 3.2) and the poller (3.5); signature `radeon_dcn.accelerant`; install loose, create the accelerants dir | desktop up; syslog `compositor paced by the vertical retrace`; mode list 1 entry, `GET_EDID_INFO` returns the sink EDID (Screen panel shows it); retrace period 16.67 ms +- 0.3 over 10 min (a log in the poller); poller CPU < 1%; a missing/corrupt accelerant falls back (test once with the file removed, then with a copy that returns B_ERROR in init) | A (build), U (run) | M | switch signature back or delete the file, reboot | ~400 (350 accelerant + 60 poller, + Meson/sysroot 30) |
 | **P2a.6** soak, packaging, exit | 1 h normal use incl. video and window dragging, 30 min under CPU/memory load, 3 cold boots from the **package** install; `radeon_dcn` and firmware `.hpkg` built | **P2a exit:** underflow 0, sampler PASS, no KDL, no visible artefact, app_server restart and fail-safe boot both work, package installs and boots without the loose files | U | M | remove package, reboot | ~60 (recipe) |
 | **P2a.7** (optional) own buffer, variant A | `scanout_buffer`/`scanout_fill` at 32 MiB, GOP copy (with `movntdqa` read), `frame_buffer_update`, `revert` ioctl, `set_surface` once | no blink, copy under 1 s or a black frame accepted; KDL visible; fail-safe boot still shows a picture; revert works | U | H | revert, reboot | ~150 |
 
 Risk labels: L no write or only proven writes; M proven writes in a new setting; H first time on this path.
 
+## 5a. Results: P2a.1 (V, `ssh haiku780`, `p1c-dc` @ 423b334, 2026-11-21)
+
+Logs (agent scratchpad): no dedicated `p2a1_*` file. The same configuration (`stop_after none`, no failure injection) is the boot header of `p2a2b_adopt_report.txt` and `p2a2b_load_report.txt` and the whole of `p2a3_restored.txt` (the boot after P2a.3 with the settings put back; the syslog line numbers below are that file's). The P2a.1 boot's own result is from the session (U); the lines below are the same code path (I).
+
+### P2a.1 publish only (DONE)
+
+| Item | Result |
+|---|---|
+| Nodes | `/dev/graphics`: `framebuffer`, `radeon_dcn_650000`; `/dev/misc`: `radeon_dcn`, `radeon_dcn_trace`. Node line (1410): `P2a graphics node /dev/graphics/radeon_dcn_650000: published; signature framebuffer.accelerant, bring-up at the first VESA_GET_PRIVATE_DATA; settings: fail_at -, stop_after none`. **One driver publishes both a `graphics/` and a `misc/` name** (answers the section 8 devfs question) |
+| app_server path | opened our node first: `radeon_dcn: acc: framebuffer.accelerant` (1428); the bring-up answered `stop_after none: stopped before checks` and `FAILED, sticky until reboot (Operation not allowed) after 1048 us; worker stack high water 0; writes done 0 refused 0` (1430-1431); app_server then fell back: `framebuffer: acc: framebuffer.accelerant` (1434). Both signature lines, in that order |
+| Desktop | `desktop is composited` (1440), `compositor paced by a timer` (1442); identical to today (U) |
+| Writes | **0 done, 0 refused**; scanout gate PASS at load (1386); the node answered the signature and nothing touched hardware |
+| Accelerant | none of ours installed; the signature answered is `framebuffer.accelerant` |
+
+**Exit (section 5 P2a.1): met** on every term, including "`/dev/misc/radeon_dcn` still answers" (the same boots ran `adopt` and read the trace device through it).
+
+## 5b. Results: P2a.2 (V, `ssh haiku780`, `p1c-dc` @ 32050dd, 2026-11-21)
+
+Logs (agent scratchpad): `p2a2a_plan_{report,trace_raw,rc}.txt` (dry), `p2a2b_adopt_report.txt` (`adopt 1800`, written 11:32), `p2a2b_load_report.txt` (`adopt 900` under load, written 12:49). Committed excerpt: `docs/trace/p2a2-adopt.txt` (settings and node line, dry-run summaries and key writes, adopt summaries and key writes, the sampler every 300 s and the verdicts). The state-machine self-test with the fake backend (`p2a2_selftest2.txt`): PASS.
+
+### P2a.2a `plan-adopt` (dry, every write dropped, DONE)
+
+| Item | Result |
+|---|---|
+| Surface | plane on the adopted GOP surface MC 0x8000000000 (= load-time HUBP0), the scanout validator accepts it; EDID preferred DTD equals the load-time adopt: yes |
+| `set_mode(ADOPT \| NO_CRC)` | No error, **1.59 s** (1593526 us; DMUB and REG_WAIT timeouts, as in 8a); REG_WAIT timeouts **2** (`optc3_lock` line 128, `mpc3_power_on_ogam_lut` line 184), deny list hits 0 |
+| Hooks | `enable_accelerated_mode` 1, `init_pipes` 1, `resync_fifo_dccg_dio` 1; `enable_stream_timing`, `enable_tmds_link_output`, `enable_stream`, `unblank_stream` 0 (as 8a) |
+| GATE_COMMIT, commit part | 93 writes: open 71, same value 14 (hard-deny registers 2), trigger 2, DIG1 FE stereosync 2, plan budget 2, DMUB 2; refused 0, hard-deny 0 (equals the P1d.2 plan run, 8b) |
+| GATE_COMMIT, plane part | 267 writes: open 169, same value 35, trigger 6, plane budget 37, DMUB 2, SMU plane allowlist 18; refused 0, hard-deny 0; DMUB allowed 3, refused 0. Total **360 dropped** (`trace: 360 register writes attempted, 0 written, 360 refused`) |
+| HUBP0 address write | **value-identical**: `[0x0eb2c]` 0x80 -> 0x80 and `[0x0eb28]` 0 -> 0, both "same value" (seq 590/591) |
+| `0x0ea98` | seq 579, 0 -> **0x00050006** (the plan value of 8c item 5; the real run writes 0x00010007, below) |
+| `flip_status` | No error, in use 0x0, pending **0**: with the address unchanged the dropped flip has nothing to latch, as the log's own comment predicts; `get_vblank` count 1533 |
+| Sampler 60 s | PASS (frame rate, HUBP0 address, OTG0/DIG1/HPD1 all unchanged); scanout gate PASS after the run and after the 60 s |
+
+**Exit (section 5 P2a.2a): met.** No hard-deny change, the same classes as 8a/8b, the HUBP0 address write is value-identical, the REG_WAIT timeouts are the expected ones; `0x0ea98` and the flip-pending check are recorded above.
+
+### P2a.2b `adopt 1800` (idle, real, the framebuffer desktop live, DONE)
+
+| Item | Result |
+|---|---|
+| User at the monitor | **no blink; the desktop worked normally for the 30 min** (U). Dragging windows and a video are not itemised in the run notes (I: covered by "worked normally") |
+| Bring-up | `adopt: UP (No error) after 706587 us`, **0.71 s** from the first step to UP (checks 36 ms, DMUB/PSP load about 0.24 s, `dc_create` + `dc_hardware_init` 83 ms of which the core 10 ms, detect 40 ms over 4 links, `set_mode` 45 ms; the remaining ~0.27 s is not itemised in the log, I: report printing; the step times are derived from the p2a3 `fail_at` boot times); worker stack high water 5864 of 131072 B; **665 writes done, 0 refused** |
+| `set_mode(ADOPT \| NO_CRC)` | No error, 45.2 ms (commit 8.7 ms, plane add 18.6 ms); seamless flag 1 after the commit, 0 after the plane add; `bios is_accelerated_mode` 1 |
+| GATE_COMMIT, commit part | **93 writes** (seq 303-395): open 71, same value 15, trigger 2, DIG1 FE stereosync 1 (seq 373, `0x1592c` 0x01000000 -> 0x01000100, bit 8), plan budget 2, DMUB 2; refused 0, hard-deny 0. **Identical to 8b** |
+| GATE_COMMIT, plane part | **269 writes**: open 171, same value 37, trigger 6, plane budget 35, DMUB 2, SMU plane allowlist 18 (6 messages); refused 0, hard-deny 0, dropped 0; DMUB allowed 3, refused 0. 8e had 275 (plane budget 42, same value 36): the difference is the same-address plane (I) |
+| HUBP0 address, `0x0ea98` | `[0x0eb2c]` 0x80 -> 0x80 and `[0x0eb28]` 0 -> 0 **same value** (seq 592/593), as in the dry run; `0x0ea98` 0 -> **0x00010007** (seq 581), **the real P1d value** (8c item 5); the plan run's 0x00050006 stays plan-only |
+| Scanout gate | PASS after the commit (`hard-deny hits 0; lit path clean; scanout gate after: PASS; write gate closed`); no gate line is printed after the sampler (I: nothing writes after it) |
+| Sampler 1800 s | **PASS after 1800 of 1800 s**: frame rate outside 60 +- 2/s 0 (59 or 60 fps in every 30 s line), HUBP0 not 0x8000000000 0, OTG0/DIG1 BE/HPD1 off 0, snapshot differs 0 (DIG1 FE bit 8 masked, 8b), underflow 0, flip pending 0, cursor on / SMU not 1 0, writes refused 0 |
+
+### P2a.2b `adopt 900` under load (DONE)
+
+Reboot, `adopt 900`, then 16 `yes` and 4 `dd bs=64M` (load average about 16-20, U; 20 busy threads on the box's 16 CPUs, I from 8a).
+
+| Item | Result |
+|---|---|
+| Bring-up | `adopt: UP (No error) after 706499 us`, **665 writes, 0 refused**; `set_mode` 51.9 ms (commit 8.7 ms, plane add 25.7 ms); commit part 93 and plane part 269 writes, same classes and counts as the idle run; `0x0ea98` 0x00010007 again |
+| Sampler 900 s | **PASS after 900 of 900 s**, every counter 0 as above (59 or 60 fps), underflow 0 |
+| User | the display stayed steady; **WebPositive (on a news site) froze while the mouse kept moving and everything else stayed alive**, so not the display path (U). Cause not investigated (I: starved by the 20 busy threads) |
+
+### P2a.2 against the section 5 exit
+
+| Criterion | Result |
+|---|---|
+| No blink, desktop unchanged and live 30 min | **met** (U, 1800 s) |
+| Hard-deny 0; underflow 0; frame rate 60 +- 2; SMU resp 1 | **met** in both runs: 0 / 0 / 59-60 / 0 bad seconds |
+| Load test with underflow counters; scanout gate PASS | **met** for 900 s (sampler PASS, gate PASS after the commit); P2a.6 still has the 30 min load run |
+| Same-address plane (R2) | **closed**: the plane add on the live pipe held HUBP0 at 0x8000000000 for 1800 s, flip pending 0 |
+
+**P2a.2 exit met.**
+
+## 5c. Results: P2a.3 (V, `ssh haiku780`, `p1c-dc` @ 32050dd, 2026-11-21; I: no source commit between P2a.2 and these boots)
+
+Logs (agent scratchpad): `p2a3_{dmub,create,hwinit,detect,commit,disabled,restored,failsafe}.txt`. Committed excerpt: `docs/trace/p2a3-faults.txt` (per boot: settings, node and signature lines, bring-up lines, the commit run's abort and summaries, the settings-restored and fail-safe boots). Boots 13:06-13:21, fail-safe 14:34. The five `fail_at` boots ran with `stop_after commit`; the user watched lightly (the screen was read from the logs).
+
+### P2a.3 `fail_at` boots, `disabled true`, fail-safe video (DONE)
+
+| Boot | Bring-up line | Writes at the failure | Time | Then |
+|---|---|---|---|---|
+| `fail_at dmub` | `dmub FAILED (General system error), injected by fail_at` | **0** done, 0 refused | 36.4 ms | `framebuffer: acc: framebuffer.accelerant`, `desktop is composited`, `paced by a timer` |
+| `fail_at create` | `create FAILED ...` | **7** done (PSP ring, TOC, TMR, DMUB load of the dmub step), 0 refused | 272.3 ms | same |
+| `fail_at hwinit` | `create (stop after the core) -> No error, dc_hardware_init not reached, after 10239 us`, then `hwinit FAILED` | **32** done (7 + the 25 of the SMU prelude), 0 refused | 286.7 ms | same |
+| `fail_at detect` | `create (hwinit) -> No error, dc_hardware_init ran, after 80919 us`, then `detect FAILED` | **206** done (through `dc_hardware_init`), 0 refused | 356.4 ms | same |
+| `fail_at commit` | `COMMIT ABORT: fail_at commit (driver settings); every later write refused`, then `commit FAILED` | **303** done (PSP, create, hwinit, detect), **360 refused** (commit part 93 + plane part 267) | 2.33 s | same |
+
+Every boot: both signature lines in order (`radeon_dcn: acc: framebuffer.accelerant`, then `framebuffer: acc: framebuffer.accelerant`), `ls /dev/graphics` = `framebuffer` + `radeon_dcn_650000`, state `FAILED, sticky until reboot`, the load-time HUBP0 snapshot at 0x8000000000 with the scanout gate PASS.
+
+| Boot | Result |
+|---|---|
+| `fail_at commit`, hardware | hard-deny hits 0; gate PASS after; **HUBP0 `ADDRESS_HIGH` 0x80, `ADDRESS` 0, `EARLIEST_INUSE` 0x8000000000 unchanged** (the section 2.3 "unproven" claim is now shown). The 93 + 267 writes are the same counts as the dry run, each marked `(dropped: commit aborted / DMUB inbox closed)` |
+| `disabled true` | `radeon_dcn: disabled in the driver settings; not loaded` (1351); `/dev/graphics` = `framebuffer` only; no radeon names under `/dev/misc`; desktop up with `framebuffer.accelerant`. `radeon_hd: init_hardware` (1353) is logged too; its outcome is not in the capture (plan 1.4: it refuses DCN-class chips, V) |
+| Settings restored | `stop_after none`, `fail_at -`: the P2a.1 state again (5a); node published, bring-up stopped before checks, desktop up |
+| Fail-safe video boot (user at the boot menu) | desktop up (U); only `framebuffer.accelerant` opened (`framebuffer: acc:` line 296); **our node published (276) but never opened**: no `radeon_dcn: acc:` line and no bring-up line; `vesa: init_hardware()` loaded as expected |
+
+### Aborted commit: DC runs to the end
+
+With every write dropped DC still performs the whole commit, as in the P2a.2a dry run (set_mode 1592500 us here, 1593526 us there; the same two REG_WAIT timeouts, `optc3_lock` line 128 and `mpc3_power_on_ogam_lut` line 184):
+
+- `dc_commit_streams` 552.7 ms, plane add 520.5 ms, `set_mode` 1.59 s; `bring-up: FAILED ... after 2333237 us` against about 0.36 s to reach detect. app_server's first ioctl is held for that long.
+- 3 x `dc[E] dc_dmub_srv_log_diagnostic_data: DMCUB error - collecting diagnostic data` (I: the three DMUB commands never reach the firmware because their inbox write is dropped), and `bios is_accelerated_mode 0` (1 on a real commit, 5b).
+- The summary says `DMUB commands since the stage began: allowed 3, refused 0`: allowed by the gate, delivered 0 (I).
+
+### P2a.3 against the section 5 exit
+
+| Criterion | Result |
+|---|---|
+| Each boot: bring-up returns the error, app_server falls back, both signature lines, desktop up, picture intact | **met** (logs; picture by the light watch, U) |
+| Trace shows no write after the failing step (`commit`: refused after the abort) | **met**: writes at the failure 0 / 7 / 32 / 206 with 0 refused, and 303 done / 360 refused after the commit abort |
+| `disabled true`: no node | **met** |
+| Fail-safe video boot: our node never opened | **met** |
+
+**P2a.3 exit met.** With 5a and 5b: **P2a.1, P2a.2 and P2a.3 are done; P2a.4 is next** (remove the settings file's `stop_after none` line and any `fail_at`, then the first real bring-up under the unmodified `framebuffer.accelerant`).
+
+### Open items before P2a.4 (none blocks it)
+
+1. **`fail_at hwinit` is not a separate step.** `dc_hardware_init` runs inside `create`; the `hwinit` injection stops `create` after the core (10.2 ms, the 25 SMU-prelude writes; the 49-write DMUB hw_init stage and the 125 `dc_hardware_init` writes are not run). The five boots still cover five distinct write prefixes (0, 7, 32, 206, 303). Rename or document the setting value.
+2. **An aborted commit still runs DC to the end**: 2.33 s total (`set_mode` 1.59 s) against about 0.36 s to detect, delaying app_server's start, with 3 DMCUB errors and 2 REG_WAIT timeouts (all writes dropped). Consider leaving DC early after `trace_commit_abort`; it only matters on a real commit failure.
+3. **Cosmetic wording**: the commit summary says `lit path REFUSED WRITES` when the writes were dropped by the abort, and `DMUB commands ... allowed 3, refused 0` although none was delivered.
+4. **`bios is_accelerated_mode` 0** on the aborted commit, 1 on a real one (I: set by the real DMUB STREAM_SETUP); harmless while the state is FAILED.
+5. **syslog rotates at boot on this box**: read `syslog.1` plus `syslog` when a run spans a reboot.
+6. **Report line overflow** (8d item 2, still present): the `adopt sampler: ... first 32` line is cut and the next line follows it directly, in both adopt reports.
+7. **`0x0ea98`** (2.6 item 2): same-address does not change the picture: plan 0x00050006 (dry run), real 0x00010007 (P2a.2b, as in P1d). Why the dry run differs is not explained (I: a read-modify-write pre-image changed by the dropped earlier writes); not on the flip path.
+8. **WebPositive froze under the load test** (display unaffected): not investigated; note what runs in the P2a.6 load run.
+9. **Not yet covered, by plan**: the first real start by app_server through the ioctl (P2a.4), `killall app_server`, three reboots, FMT dither and colour patches (2.6 item 6), the 30 min load run and the 1 h soak (P2a.6).
+
 ## 6. Risks and open questions
 
 | Risk | Level | Mitigation |
 |---|---|---|
 | R1 bring-up blocks app_server's first ioctl (seconds if REG_WAITs misbehave); a hang means no desktop | M | lazy trigger so fail-safe boot skips it; no thread cancel is possible (DC owns the worker), so the stage log pinpoints the step; `disabled true`; measured times in P2a.2 |
-| R2 same-address plane add behaves differently from P1d's different-address one | M | P2a.2a dry first, P2a.2b watched; variant A stays as the proven alternative |
-| R3 **real-desktop load**: the carve-out is system DRAM (I), so CPU/GPU/memcpy traffic competes with display fetch; P1d soaked only a static image and a bar. DML watermarks with `disable_stutter`/`disable_z10`/`MPC_SPLIT_AVOID` (V, `dc_backend.c:450-452`) were computed for one plane; an underflow shows as flicker | M | load test in P2a.2b and P2a.6; underflow flags in the sampler and the poller log |
+| R2 same-address plane add behaves differently from P1d's different-address one | M, **closed in 5b** | P2a.2a dry first, P2a.2b watched; variant A stays as the proven alternative |
+| R3 **real-desktop load**: the carve-out is system DRAM (I), so CPU/GPU/memcpy traffic competes with display fetch; P1d soaked only a static image and a bar. DML watermarks with `disable_stutter`/`disable_z10`/`MPC_SPLIT_AVOID` (V, `dc_backend.c:450-452`) were computed for one plane; an underflow shows as flicker | M, **partly closed in 5b** (900 s load, underflow 0; P2a.6 still owes 30 min) | load test in P2a.2b and P2a.6; underflow flags in the sampler and the poller log |
 | R4 stack depth, FPU in the ioctl context | L | all DC work already runs on the worker with a 128 KiB stack (high water 5864, V); the ioctl thread only waits |
 | R5 a replaced binary reloads the driver over a live DC (`binary_updated`, V) | M | reload guard (2.1), install = copy + reboot |
 | R6 HDMI hot-plug / sink power cycle: no HPD handling before P1e; the TMDS output keeps running, so a replug of the same monitor should recover, a different monitor does not | L | document; P1e |
@@ -261,9 +385,9 @@ Not solved by P2a (by design): modes other than 1920x1080@60 (P2b, blanking full
 - GitHub `haiku/haiku` was not fetched; all Haiku source cites are from the local Renku tree (same paths, I).
 - The box's app_server and accelerant binaries were not disassembled; the code that runs on the box is assumed equal to the tree's (R9).
 - `driver_settings` API behaviour for a driver named `radeon_dcn` on this box; `load_driver_settings` was not run.
-- Whether devfs publishes a `graphics/` name and a `misc/` name from one driver linked only in `dev/graphics` (P2a.1 answers it).
+- Whether devfs publishes a `graphics/` name and a `misc/` name from one driver linked only in `dev/graphics`: **yes** (5a).
 - `vesa_info.h` C compatibility, the exact `vm_clone_area` prototype in this hrev (private, header read: `vm/vm.h`, not compiled), and `B_CLONEABLE_AREA` on a write-combined physical mapping cloned by a user team.
-- PSP + DMUB load and `dc_create` timings are not in the P1c/P1d docs (hwinit 80 ms, detect 30 ms per link, commit+plane 55 ms are); the full bring-up time is unmeasured.
-- Same-address plane behaviour (R2) and real-desktop underflow behaviour (R3) are open until P2a.2.
+- PSP + DMUB load and `dc_create` timings are not in the P1c/P1d docs (hwinit 80 ms, detect 30 ms per link, commit+plane 55 ms are); the full bring-up time is now measured: 0.71 s to UP (5b).
+- Same-address plane behaviour (R2): closed in 5b. Real-desktop underflow behaviour (R3): 900 s under load clean (5b); the 30 min load run is P2a.6.
 - The packagefs boot-state selection as a recovery for a system-package install was not checked in the loader source.
 - Whether UMA carve-out bandwidth contention matters (I) was not measured.

@@ -1,0 +1,86 @@
+P1d.4 `flips 120` - fill, GATE_COMMIT summaries, first flip, sampler (every 10 s), flip summary, revert and post-revert
+Source: p1d4_flips_report.txt (box haiku780, branch p1c-dc @ 65ac441, run 2026-11-21, rc=0). Writes were applied to hardware. The commit-part and plane-part write lists are the same as 8c (docs/trace/p1d3-plane.txt) apart from the DCHUBP_CNTL read-modify-write values (8d); they are not repeated. The raw trace kept only the last 65536 of 83374 writes, so the first flip is shown from the report. The summary line "flips
+
+scanout: buffer A at VRAM 0x2000000 and B (same image): GOP copy 1920x1080 read back ok, marker and patches ok; pixels differing on VRAM read-back A 0 B 0, 5161330 us
+set_mode: dc_commit_streams -> DC OK after 8602 us; seamless flag after commit 1; bios is_accelerated_mode 1
+plane commit part as GATE_COMMIT: 93 writes: open 71, same value 15 (hard-deny registers 2), trigger 2, DIG1 FE stereosync 1, plan budget 2, plane budget 0, DMUB publish/GPINT 2, SMU plane allowlist 0
+plane commit part as GATE_COMMIT: refused: SMU 0, lit path/DMCUB 0, HARD-DENY 0; dropped after abort/DMUB refusal 0
+plane plane part as GATE_COMMIT: 275 writes: open 171, same value 36 (hard-deny registers 1), trigger 6, DIG1 FE stereosync 0, plan budget 0, plane budget 42, DMUB publish/GPINT 2, SMU plane allowlist 18
+plane plane part as GATE_COMMIT: refused: SMU 0, lit path/DMCUB 0, HARD-DENY 0; dropped after abort/DMUB refusal 0
+plane plane part: DMUB commands since the stage began: allowed 3, refused 0
+flips: seamless adopted (flag survived dc_commit_streams); hard-deny hits 0; lit path clean; revert timer 120 s: armed (HUBP0 back to the GOP surface)
+flips: flip loop from 117 s before the deadline, bar 64 px grey, 8 px/flip
+flips: EARLIEST_INUSE 0x8002000000: buffer A reached after 7 us
+
+flips first flip: seq 671 [0x14144] 0x00000000 -> 0x00000000 same value
+flips first flip: seq 672 [0x14128] 0x00000000 -> 0x00000001 trigger
+flips first flip: seq 673 [0x0eb70] 0x00000040 -> 0x00000040 trigger
+flips first flip: seq 674 [0x0eb6c] 0x04100200 -> 0x04100200 trigger
+flips first flip: seq 675 [0x0eb24] 0x00000000 -> 0x00000000 same value
+flips first flip: seq 676 [0x0eb6c] 0x04100200 -> 0x04100200 trigger
+flips first flip: seq 677 [0x0eb6c] 0x04100200 -> 0x04100200 trigger
+flips first flip: seq 678 [0x0eb68] 0x00000000 -> 0x00000000 same value
+flips first flip: seq 679 [0x0eb2c] 0x00000080 -> 0x00000080 same value
+flips first flip: seq 680 [0x0eb28] 0x02000000 -> 0x02800000 plane budget
+flips first flip: seq 681 [0x14128] 0x00000101 -> 0x00000000 trigger
+flips first flip: seq 682 [0x13fe8] 0x00000000 -> 0x00000001 trigger
+flips first flip as GATE_COMMIT: 12 writes: open 0, same value 4 (hard-deny registers 0), trigger 7, DIG1 FE stereosync 0, plan budget 0, plane budget 1, DMUB publish/GPINT 0, SMU plane allowlist 0
+flips first flip as GATE_COMMIT: refused: SMU 0, lit path/DMCUB 0, HARD-DENY 0; dropped after abort/DMUB refusal 0
+flips first flip: DMUB commands since the stage began: allowed 3, refused 0
+
+flips: t+ 0 s HUBP0 addr 0x8002000000 inuse 0x8002000000 OTG0 ctl 0x00010301 status 0x00020021 frame 20662 DIG1 BE_EN 0x00000101 HPD1 0x00000012 sense 1
+flips: t+ 0 s flip_status ok pending 0 in use 0x2000000; FLIP_CONTROL pending 0; underflow OTG 0 HUBP 0; CRC RG 0x07997e56 B 0x52bf1704; cursor 0; SMU resp 0x1
+flips: t+10 s HUBP0 addr 0x8002800000 inuse 0x8002800000 OTG0 ctl 0x00010301 status 0x00020021 frame 21263 DIG1 BE_EN 0x00000101 HPD1 0x00000012 sense 1
+flips: t+10 s flip_status ok pending 0 in use 0x2800000; FLIP_CONTROL pending 0; underflow OTG 0 HUBP 0; CRC RG 0x627fe38f B 0x52bf23ee; cursor 0; SMU resp 0x1
+flips: t+10 s flips 437, latency frames 0/1/2/3+ 2/435/0/0 max 24151 us, timeouts 0, CRC unknown 0 unchanged 0 lag 0
+flips: t+20 s HUBP0 addr 0x8002000000 inuse 0x8002000000 OTG0 ctl 0x00010301 status 0x00020021 frame 21862 DIG1 BE_EN 0x00000101 HPD1 0x00000012 sense 1
+flips: t+20 s flip_status ok pending 0 in use 0x2000000; FLIP_CONTROL pending 0; underflow OTG 0 HUBP 0; CRC RG 0xb24c5c3a B 0x52bf4305; cursor 0; SMU resp 0x1
+flips: t+20 s flips 1036, latency frames 0/1/2/3+ 2/1034/0/0 max 24151 us, timeouts 0, CRC unknown 0 unchanged 0 lag 0
+flips: t+30 s HUBP0 addr 0x8002800000 inuse 0x8002800000 OTG0 ctl 0x00010301 status 0x00020021 frame 22463 DIG1 BE_EN 0x00000101 HPD1 0x00000012 sense 1
+flips: t+30 s flip_status ok pending 0 in use 0x2800000; FLIP_CONTROL pending 0; underflow OTG 0 HUBP 0; CRC RG 0x3c2febb9 B 0x52bf6079; cursor 0; SMU resp 0x1
+flips: t+30 s flips 1637, latency frames 0/1/2/3+ 2/1635/0/0 max 24151 us, timeouts 0, CRC unknown 0 unchanged 0 lag 0
+flips: t+40 s HUBP0 addr 0x8002800000 inuse 0x8002800000 OTG0 ctl 0x00010301 status 0x00020021 frame 23063 DIG1 BE_EN 0x00000101 HPD1 0x00000012 sense 1
+flips: t+40 s flip_status ok pending 0 in use 0x2800000; FLIP_CONTROL pending 0; underflow OTG 0 HUBP 0; CRC RG 0xe4da68f1 B 0x52bfc3e6; cursor 0; SMU resp 0x1
+flips: t+40 s flips 2237, latency frames 0/1/2/3+ 4/2233/0/0 max 24151 us, timeouts 0, CRC unknown 0 unchanged 0 lag 0
+flips: t+50 s HUBP0 addr 0x8002800000 inuse 0x8002800000 OTG0 ctl 0x00010301 status 0x00020025 frame 23663 DIG1 BE_EN 0x00000101 HPD1 0x00000012 sense 1
+flips: t+50 s flip_status ok pending 0 in use 0x2800000; FLIP_CONTROL pending 0; underflow OTG 0 HUBP 0; CRC RG 0xb0318b98 B 0x52bf0d1d; cursor 0; SMU resp 0x1
+flips: t+50 s flips 2837, latency frames 0/1/2/3+ 5/2832/0/0 max 24151 us, timeouts 0, CRC unknown 0 unchanged 0 lag 0
+flips: t+60 s HUBP0 addr 0x8002800000 inuse 0x8002800000 OTG0 ctl 0x00010301 status 0x00010021 frame 24263 DIG1 BE_EN 0x00000101 HPD1 0x00000012 sense 1
+flips: t+60 s flip_status ok pending 0 in use 0x2800000; FLIP_CONTROL pending 0; underflow OTG 0 HUBP 0; CRC RG 0x7e043f4d B 0x52bf50bf; cursor 0; SMU resp 0x1
+flips: t+60 s flips 3437, latency frames 0/1/2/3+ 5/3432/0/0 max 24151 us, timeouts 0, CRC unknown 0 unchanged 0 lag 0
+flips: t+70 s HUBP0 addr 0x8002800000 inuse 0x8002800000 OTG0 ctl 0x00010301 status 0x00020021 frame 24863 DIG1 BE_EN 0x00000101 HPD1 0x00000012 sense 1
+flips: t+70 s flip_status ok pending 0 in use 0x2800000; FLIP_CONTROL pending 0; underflow OTG 0 HUBP 0; CRC RG 0x4baa3293 B 0x52bf847c; cursor 0; SMU resp 0x1
+flips: t+70 s flips 4037, latency frames 0/1/2/3+ 6/4031/0/0 max 24151 us, timeouts 0, CRC unknown 0 unchanged 0 lag 0
+flips: t+80 s HUBP0 addr 0x8002800000 inuse 0x8002800000 OTG0 ctl 0x00010301 status 0x00020025 frame 25463 DIG1 BE_EN 0x00000101 HPD1 0x00000012 sense 1
+flips: t+80 s flip_status ok pending 0 in use 0x2800000; FLIP_CONTROL pending 0; underflow OTG 0 HUBP 0; CRC RG 0x649adf7a B 0x52bf3cca; cursor 0; SMU resp 0x1
+flips: t+80 s flips 4637, latency frames 0/1/2/3+ 6/4631/0/0 max 24151 us, timeouts 0, CRC unknown 0 unchanged 0 lag 0
+flips: t+90 s HUBP0 addr 0x8002800000 inuse 0x8002800000 OTG0 ctl 0x00010301 status 0x00020025 frame 26063 DIG1 BE_EN 0x00000101 HPD1 0x00000012 sense 1
+flips: t+90 s flip_status ok pending 0 in use 0x2800000; FLIP_CONTROL pending 0; underflow OTG 0 HUBP 0; CRC RG 0xc5b35d79 B 0x52bf8ed0; cursor 0; SMU resp 0x1
+flips: t+90 s flips 5237, latency frames 0/1/2/3+ 8/5229/0/0 max 24151 us, timeouts 0, CRC unknown 0 unchanged 0 lag 0
+flips: t+100 s HUBP0 addr 0x8002800000 inuse 0x8002800000 OTG0 ctl 0x00010301 status 0x00020021 frame 26663 DIG1 BE_EN 0x00000101 HPD1 0x00000012 sense 1
+flips: t+100 s flip_status ok pending 0 in use 0x2800000; FLIP_CONTROL pending 0; underflow OTG 0 HUBP 0; CRC RG 0x52ca2772 B 0x52bf5174; cursor 0; SMU resp 0x1
+flips: t+100 s flips 5837, latency frames 0/1/2/3+ 11/5826/0/0 max 24151 us, timeouts 0, CRC unknown 0 unchanged 0 lag 0
+flips: t+110 s HUBP0 addr 0x8002800000 inuse 0x8002800000 OTG0 ctl 0x00010301 status 0x00020021 frame 27263 DIG1 BE_EN 0x00000101 HPD1 0x00000012 sense 1
+flips: t+110 s flip_status ok pending 0 in use 0x2800000; FLIP_CONTROL pending 0; underflow OTG 0 HUBP 0; CRC RG 0xa0ac72c1 B 0x52bffaed; cursor 0; SMU resp 0x1
+flips: t+110 s flips 6437, latency frames 0/1/2/3+ 11/6426/0/0 max 24151 us, timeouts 0, CRC unknown 0 unchanged 0 lag 0
+flips: t+118 s HUBP0 addr 0x8002800000 inuse 0x8002800000 OTG0 ctl 0x00010301 status 0x00010021 frame 27743 DIG1 BE_EN 0x00000101 HPD1 0x00000012 sense 1
+flips: t+118 s flip_status ok pending 0 in use 0x2800000; FLIP_CONTROL pending 0; underflow OTG 0 HUBP 0; CRC RG 0x59356f17 B 0x52bf3ef8; cursor 0; SMU resp 0x1
+flips: t+118 s flips 6917, latency frames 0/1/2/3+ 15/6902/0/0 max 24151 us, timeouts 0, CRC unknown 0 unchanged 0 lag 0
+
+flips: 118 s sampling PASS: frame rate outside 60 +- 2/s 0, HUBP0 address not the expected surface 0, OTG0/DIG1 BE/HPD1 off 0, OTG0 timing/DIG1/HPD1 differ from load 0
+flips: plane checks PASS: expected 0x8002000000; flip pending 0, HUBP power-gated 0, underflow 0, CRC changes 0 (from t+1 s, static and before a revert only) torn reads 0, cursor on / SMU not OK / flip_status error 0
+flips: 6917 flips (A/B, at vsync): latency 0 frames 15, 1 6902, 2 0, >= 3 0; mean 16333 us max 24151 us; timeouts 0; CRC checked 6913 over 465 bar positions x direction: unknown (torn / underflow / wrong frame) 0, unchanged 0, torn reads 3, lag (not a faiflips: flip checks FAIL (no failure or refusal, latency <= 2 frames, 0 timeouts, CRC unknown/unchanged/torn 0; underflow: the sampler)
+COMMIT ABORT: revert; every later write refused
+revert (flip loop done, 1 s before the deadline): wrote HUBP0 ADDRESS_HIGH 0x00000080 then ADDRESS 0x00000000 (the GOP surface); no DC call until reboot
+flips: EARLIEST_INUSE 0x8000000000: the GOP surface after the revert reached after 7442 us
+plane after revert: t+ 0 s HUBP0 addr 0x8000000000 inuse 0x8000000000 OTG0 ctl 0x00010301 status 0x00020002 frame 27745 DIG1 BE_EN 0x00000101 HPD1 0x00000012 sense 1
+plane after revert: t+ 0 s flip_status not called (reverted) pending 0 in use 0x0; FLIP_CONTROL pending 0; underflow OTG 0 HUBP 0; CRC RG 0x6ba79995 B 0x52bf9df5; cursor 0; SMU resp 0x1
+plane after revert: t+ 1 s HUBP0 addr 0x8000000000 inuse 0x8000000000 OTG0 ctl 0x00010301 status 0x00020002 frame 27805 DIG1 BE_EN 0x00000101 HPD1 0x00000012 sense 1
+plane after revert: t+ 1 s flip_status not called (reverted) pending 0 in use 0x0; FLIP_CONTROL pending 0; underflow OTG 0 HUBP 0; CRC RG 0x1e6aa31a B 0x52bf0419; cursor 0; SMU resp 0x1
+plane after revert: t+ 2 s HUBP0 addr 0x8000000000 inuse 0x8000000000 OTG0 ctl 0x00010301 status 0x00020002 frame 27865 DIG1 BE_EN 0x00000101 HPD1 0x00000012 sense 1
+plane after revert: t+ 2 s flip_status not called (reverted) pending 0 in use 0x0; FLIP_CONTROL pending 0; underflow OTG 0 HUBP 0; CRC RG 0x9e0cbaf1 B 0x52bf98b5; cursor 0; SMU resp 0x1
+plane after revert: t+ 3 s HUBP0 addr 0x8000000000 inuse 0x8000000000 OTG0 ctl 0x00010301 status 0x00020002 frame 27925 DIG1 BE_EN 0x00000101 HPD1 0x00000012 sense 1
+plane after revert: t+ 3 s flip_status not called (reverted) pending 0 in use 0x0; FLIP_CONTROL pending 0; underflow OTG 0 HUBP 0; CRC RG 0x9e0cbaf1 B 0x52bf98b5; cursor 0; SMU resp 0x1
+plane after revert: 3 s sampling PASS: frame rate outside 60 +- 2/s 0, HUBP0 address not the expected surface 0, OTG0/DIG1 BE/HPD1 off 0, OTG0 timing/DIG1/HPD1 differ from load 0
+plane after revert: plane checks PASS: expected 0x8000000000; flip pending 0, HUBP power-gated 0, underflow 0, CRC changes 0 (from t+1 s, static and before a revert only) torn reads 0, cursor on / SMU not OK / flip_status error 0
+flips: scanout gate after 120 s: PASS

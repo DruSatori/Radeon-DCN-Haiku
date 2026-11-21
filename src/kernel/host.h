@@ -32,6 +32,7 @@ enum {
 	GATE_OPEN,	/* P1c.2b: all but the deny list */
 	GATE_DRY,	/* P1c.2a dc_hardware_init: only create's 10 audio/HPD registers */
 	GATE_DDC,	/* P1c.3 detection: DC_I2C engine and DDC pads only */
+	GATE_PLAN,	/* P1d.1 modeset plan: every write dropped and recorded (old, new) */
 };
 
 struct host {
@@ -83,6 +84,11 @@ void probe_connectors(void);
 
 /* worker.c self-test (P1c.1c, no GPU access) */
 void worker_selftest(void);
+
+/* scanout.c: host-owned scanout surfaces, VRAM [8 MiB, 64 MiB) (P1d plan 5.2, 7.2) */
+bool scanout_valid(const dcn_surface* s);
+bool scanout_buffer(int i, uint32 width, uint32 height, dcn_surface* s);
+void scanout_selftest(void);
 
 /* carve.c: sub-allocator over the DC part of the carve-out mapping */
 void carve_init(uint8* base, uint64 mc, size_t size);

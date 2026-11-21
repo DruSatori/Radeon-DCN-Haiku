@@ -74,6 +74,49 @@ static const struct { uint32 first, last; const char* what; } kDeny[] = {
 static uint32 sDenyHits;
 
 /*
+ * P1d plan 6.1 classes, used to label the GATE_PLAN record (P1d.1) and,
+ * once that record is reviewed, the P1d.2 commit gate. Byte offsets,
+ * inclusive (dcn_3_1_4_offset.h; DENTIST is seg1 0xc0 + 0x64).
+ */
+typedef struct { uint32 first, last; const char* what; } range;
+static const range kHardDeny[] = {	/* may not change in any seamless stage */
+	{ 0x13fa8, 0x13fbc, "OTG0 H timing, V_TOTAL" },
+	{ 0x13fd8, 0x13ffc, "OTG0 V blank/sync, triggers, flow" },
+	{ 0x14004, 0x14004, "OTG0_OTG_CONTROL" },
+	{ 0x14010, 0x14010, "OTG0 interlace" },
+	{ 0x1403c, 0x14040, "OTG0 count control" },
+	{ 0x14070, 0x14070, "OTG0 0x14070 (plan: MASTER_EN)" },
+	{ 0x00500, 0x0050c, "DCCG OTG0 pixel rate / DTO / PHYPLL rate" },
+	{ 0x0d44c, 0x0d44c, "DCCG PHYBSYMCLK_CLOCK_CNTL" },
+	{ 0x15a98, 0x15a98, "DIG1_FORCE_DIG_DISABLE" },
+	{ 0x14f14, 0x14f14, "DIO_LINKB_CNTL" },
+	{ 0x14f70, 0x14f80, "HPD1" },
+	{ 0x174bc, 0x174c0, "UNIPHYB_LINK_CNTL/XBAR" },
+	{ 0x17b00, 0x17be4, "DCIO_UNIPHY1" },
+};
+static const range kSameOnly[] = {	/* may be written with the value already there */
+	{ 0x13fc0, 0x13fcc, "OTG0 V_TOTAL_MIN/MAX/MID/CONTROL" },
+	{ 0x1592c, 0x1592c, "DIG1_DIG_FE_CNTL" },
+	{ 0x159c4, 0x159c8, "DIG1_DIG_BE_CNTL/BE_EN_CNTL" },
+};
+static const range kTrigger[] = {	/* a write acts even with the same value: human review */
+	{ 0x00490, 0x00490, "DENTIST_DISPCLK_CNTL (DIO FIFO resync)" },
+	{ 0x14128, 0x14128, "OTG0_OTG_MASTER_UPDATE_LOCK" },
+	{ 0x14068, 0x1406c, "OTG0_OTG_UPDATE_LOCK/DOUBLE_BUFFER_CONTROL" },
+	{ 0x0eb6c, 0x0eb70, "HUBPREQ0_DCSURF_FLIP_CONTROL/2" },
+};
+
+static const char*
+in_ranges(const range* r, size_t n, uint32 dword)
+{
+	for (size_t i = 0; i < n; i++)
+		if (dword >= r[i].first / 4 && dword <= r[i].last / 4)
+			return r[i].what;
+	return NULL;
+}
+#define CLASS(t, d)	in_ranges(t, sizeof(t) / sizeof(t[0]), d)
+
+/*
  * P1c.3 GATE_DDC: what dc_link_detect writes on an HDMI link, or on a link
  * with HPD low, when read: dce_i2c_hw (DC_I2C_*) and the DDC pad setup of
  * hw_ddc set_config (DC_GPIO_DDCn_*, PHY_AUX_CNTL AUX_PAD_RXSEL,
@@ -200,6 +243,8 @@ allowed(struct host* h, uint32 dword, uint32 v)
 					denied(dword));
 			}
 			return false;	/* host_wr32 reports the refusal */
+		case GATE_PLAN:
+			return false;	/* P1d.1: every write dropped and recorded (host_wr32) */
 		case GATE_OPEN:
 		{
 			const char* what = denied(dword);
@@ -291,9 +336,10 @@ trace_report(uint32 since, bool list)
 	}
 	report("trace: %u register writes attempted, %u written, %u refused\n", done + refused,
 		done, refused);
-	/* refused writes grouped by register: count, last value, first caller */
-	enum { MAX_REGS = 256 };
-	static struct { uint32 dword, count, last; const char* who; } regs[MAX_REGS];
+	/* refused writes grouped by register: count, old (first), last value, first caller */
+	enum { MAX_REGS = 1024 };
+	static struct { uint32 dword, count, old, last, changed; bool noread; const char* who; }
+		regs[MAX_REGS];
 	uint32 nregs = 0, more = 0;
 	for (uint32 s = since; s != end; s++) {
 		const struct trace_entry* e = &sTrace[s % TRACE_ENTRIES];
@@ -308,16 +354,44 @@ trace_report(uint32 since, bool list)
 				continue;
 			}
 			regs[nregs].dword = e->dword;
-			regs[nregs].count = 0;
+			regs[nregs].count = regs[nregs].changed = 0;
+			regs[nregs].old = e->old;
+			regs[nregs].noread = e->noread;
 			regs[nregs].who = e->who;
 			nregs++;
 		}
 		regs[i].count++;
 		regs[i].last = e->value;
+		regs[i].changed += e->noread || e->value != e->old;
 	}
-	for (uint32 i = 0; i < nregs; i++)
-		report("refused [0x%05x] x%u last 0x%08x first by %s\n", regs[i].dword * 4,
-			regs[i].count, regs[i].last, regs[i].who != NULL ? regs[i].who : "?");
+	/*
+	 * One line per register: CHANGE if any write differed from the value
+	 * read just before it (a dropped write leaves the register as it was, so
+	 * under GATE_PLAN "old" is the live value), else same; and the P1d class.
+	 */
+	uint32 hard = 0, hardSame = 0, sameBad = 0, trig = 0;
+	for (uint32 i = 0; i < nregs; i++) {
+		const char* h = CLASS(kHardDeny, regs[i].dword);
+		const char* o = CLASS(kSameOnly, regs[i].dword);
+		const char* t = CLASS(kTrigger, regs[i].dword);
+		if (h != NULL)
+			*(regs[i].changed ? &hard : &hardSame) += 1;
+		sameBad += o != NULL && regs[i].changed;
+		trig += t != NULL;
+		char old[11] = "-";
+		if (!regs[i].noread)
+			snprintf(old, sizeof(old), "0x%08x", regs[i].old);
+		report("refused [0x%05x] x%u old %s last 0x%08x %s%s%s first by %s\n",
+			regs[i].dword * 4, regs[i].count, old, regs[i].last,
+			regs[i].changed ? "CHANGE" : "same", h != NULL ? " [HARD-DENY]"
+				: o != NULL ? " [same-value-only]" : t != NULL ? " [trigger]" : "",
+			regs[i].changed && o != NULL ? " VIOLATION" : "",
+			regs[i].who != NULL ? regs[i].who : "?");
+	}
+	if (nregs != 0)
+		report("refused: %u registers; hard-deny: %u would change, %u same-value;"
+			" same-value-only violations %u; trigger registers written %u\n", nregs, hard,
+			hardSame, sameBad, trig);
 	if (more)
 		report("refused: %u more writes to registers beyond the first %d\n", more,
 			(int)MAX_REGS);

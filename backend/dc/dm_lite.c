@@ -294,6 +294,12 @@ enum dc_edid_status dm_helpers_parse_edid_caps(struct dc_link *link,
 			i += len + 1;
 		}
 	}
+	/* P1d policy (plan 3): without hdmi_mode DC picks SIGNAL_TYPE_DVI_SINGLE_LINK, as the GOP drives it */
+	if (caps->edid_hdmi && !dm_lite_from_ctx(link->ctx)->ops->hdmi_mode) {
+		caps->edid_hdmi = false;
+		dm_lite_from_ctx(link->ctx)->ops->log("dm-lite: link %u: HDMI VSDB present; hdmi_mode off,"
+			" edid_hdmi cleared (sink driven as DVI)\n", link->link_index);
+	}
 	return EDID_OK;
 }
 

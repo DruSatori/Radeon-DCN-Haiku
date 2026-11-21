@@ -24,7 +24,17 @@
  *             skipped, then 60 s of lit-path sampling
  *   detect    P1c.3: as hwinit, then dc_link_detect on each physical link
  *             under GATE_DDC (DDC/I2C engine only) and each sink's EDID,
- *             then the 60 s sampling
+ *             then the 60 s sampling (an HDMI sink is detected as DVI
+ *             unless hdmi_mode, P1d plan 3)
+ *   plan      P1d.1: as detect, then under GATE_PLAN (every write dropped
+ *             and recorded with its old value; DMCUB and SMU mailbox closed):
+ *             adopt_boot, DML validate quiet and under a 1 kHz timer storm
+ *             (P1c.1c 2-3), set_mode ADOPT (dc_commit_streams with the
+ *             seamless stream, then the plane on buffer A), one flip to B,
+ *             flip status and vblank; then the 60 s sampling
+ *   plan-full P1d.1 second boot: as plan without the seamless flag (the
+ *             full modeset DC would run), every write dropped as in plan
+ * At load, a register-only adopt_boot reports the lit mode and surface.
  * After each: the write trace (refused writes per register) and the state.
  * /dev/misc/radeon_dcn_trace reads back every kept write (trace_read).
  *
@@ -38,6 +48,8 @@
 #include <boot_item.h>
 #include <frame_buffer_console.h>
 
+#include <edid.h>
+
 #include <errno.h>
 #include <fcntl.h>
 #include <stdarg.h>
@@ -50,7 +62,7 @@
 #include "../../driver/p1a/p1a_gate.h"
 
 #define EXPORT		__attribute__((visibility("default")))
-#define REPORT_SIZE	(256 * 1024)	/* hwinit-dry logs DMUB timeouts and warnings */
+#define REPORT_SIZE	(512 * 1024)	/* hwinit-dry / plan log DMUB timeouts and warnings */
 /*
  * NBIO 7.7 RCC_STRAP0_RCC_DEV0_EPF0_STRAP0 (nbio_7_7_0_offset.h:3506-3507,
  * dword 0x15, BASE_IDX 2; NBIO seg2 0xd20 from this box's IP discovery),
@@ -82,6 +94,12 @@ static size_t sReportLen;
 #define TRACE_DEVICE	DEVICE_NAME "_trace"
 static const char* sDevices[] = { DEVICE_NAME, TRACE_DEVICE, NULL };
 static uint32 sStageSeq;
+/* P1d.0: what the GOP left lit, read at load (adopt_boot on a PROBE backend) */
+static dcn_mode sBootMode;
+static dcn_surface sBootSurface;
+static uint32 sBootConn;
+static bool sBootAdopted;
+#define VESA_EDID_BOOT_INFO	"vesa_edid/v1"	/* vesa_info.h; added by the EFI loader's EDID_ACTIVE */
 
 /* backends linked into this add-on (plan 1.1 rule 2; native is #2, later) */
 static const dcn_backend_ops* const kBackends[] = { &dcn_backend_dc };
@@ -257,6 +275,105 @@ init_hardware(void)
 	return found ? B_OK : B_ERROR;
 }
 
+static void
+report_adopt(const char* s, const dcn_mode* m, const dcn_surface* f, uint32 conn,
+	const char* clock)
+{
+	report("%s: %ux%u %u kHz (%s), htotal %u vtotal %u hsync %u-%u %c vsync %u-%u %c, surface"
+		" offset 0x%llx pitch %u %ux%u format %u, conn %u\n", s, m->hdisplay, m->vdisplay,
+		m->clock_khz, clock, m->htotal, m->vtotal, m->hsync_start, m->hsync_end,
+		m->flags & DCN_MODE_PHSYNC ? '+' : '-', m->vsync_start, m->vsync_end,
+		m->flags & DCN_MODE_PVSYNC ? '+' : '-', (unsigned long long)f->carve_offset,
+		f->pitch_bytes, f->width, f->height, f->format, conn);
+}
+
+static bool
+same_geometry(const dcn_mode* a, const dcn_mode* b)
+{
+	return a->hdisplay == b->hdisplay && a->hsync_start == b->hsync_start
+		&& a->hsync_end == b->hsync_end && a->htotal == b->htotal
+		&& a->vdisplay == b->vdisplay && a->vsync_start == b->vsync_start
+		&& a->vsync_end == b->vsync_end && a->vtotal == b->vtotal;
+}
+
+/* an 18-byte EDID detailed timing descriptor as a mode; false for a display descriptor */
+static bool
+dtd_mode(const uint8* t, dcn_mode* m)
+{
+	uint32 ha = t[2] | (t[4] >> 4) << 8, hb = t[3] | (t[4] & 0xf) << 8;
+	uint32 va = t[5] | (t[7] >> 4) << 8, vb = t[6] | (t[7] & 0xf) << 8;
+	uint32 hso = t[8] | (t[11] >> 6 & 3) << 8, hsw = t[9] | (t[11] >> 4 & 3) << 8;
+	uint32 vso = (t[10] >> 4) | (t[11] >> 2 & 3) << 4, vsw = (t[10] & 0xf) | (t[11] & 3) << 4;
+	memset(m, 0, sizeof(*m));
+	m->clock_khz = (t[0] | t[1] << 8) * 10;
+	if (m->clock_khz == 0 || ha == 0 || va == 0)
+		return false;
+	m->hdisplay = ha;
+	m->hsync_start = ha + hso;
+	m->hsync_end = ha + hso + hsw;
+	m->htotal = ha + hb;
+	m->vdisplay = va;
+	m->vsync_start = va + vso;
+	m->vsync_end = va + vso + vsw;
+	m->vtotal = va + vb;
+	if ((t[17] & 0x18) == 0x18)	/* digital separate sync: bit 1 H+, bit 2 V+ */
+		m->flags = (t[17] & 2 ? DCN_MODE_PHSYNC : 0) | (t[17] & 4 ? DCN_MODE_PVSYNC : 0);
+	if (t[17] & 0x80)
+		m->flags |= DCN_MODE_INTERLACE;
+	return true;
+}
+
+/* the pixel clock of the boot EDID's detailed timing that has the live geometry */
+static bool
+boot_edid_clock(dcn_mode* m)
+{
+	const edid1_info* e = get_boot_item(VESA_EDID_BOOT_INFO, NULL);
+	if (e == NULL)
+		return false;
+	for (int i = 0; i < EDID1_NUM_DETAILED_MONITOR_DESC; i++) {
+		const edid1_detailed_timing* t = &e->detailed_monitor[i].data.detailed_timing;
+		if (e->detailed_monitor[i].monitor_desc_type != EDID1_IS_DETAILED_TIMING)
+			continue;
+		dcn_mode d = {
+			.hdisplay = t->h_active, .hsync_start = t->h_active + t->h_sync_off,
+			.hsync_end = t->h_active + t->h_sync_off + t->h_sync_width,
+			.htotal = t->h_active + t->h_blank, .vdisplay = t->v_active,
+			.vsync_start = t->v_active + t->v_sync_off,
+			.vsync_end = t->v_active + t->v_sync_off + t->v_sync_width,
+			.vtotal = t->v_active + t->v_blank,
+		};
+		if (same_geometry(&d, m)) {
+			m->clock_khz = t->pixel_clock * 10;
+			return true;
+		}
+	}
+	return false;
+}
+
+/* P1d.0: register-only adopt_boot at load (no DC, no write) */
+static void
+adopt_at_load(void)
+{
+	struct dcn_backend* pb;
+	gHost.ops.create_stop = DCN_CREATE_PROBE;
+	status_t st = kBackends[0]->create(&gHost.ops, &gHost, &pb);
+	if (st == B_OK) {
+		st = kBackends[0]->adopt_boot(pb, &sBootMode, &sBootSurface, &sBootConn);
+		kBackends[0]->destroy(pb);
+	}
+	if (st != B_OK) {
+		report("adopt: nothing adoptable (%s)\n", strerror(st));
+		return;
+	}
+	sBootAdopted = true;
+	bool clk = boot_edid_clock(&sBootMode);
+	report_adopt("adopt", &sBootMode, &sBootSurface, sBootConn,
+		clk ? "boot EDID DTD with these timings" : "clock unknown at load: no boot EDID DTD"
+			" with these timings; taken from the sink EDID at plan");
+	report("adopt: surface %s by the scanout validator (the GOP surface is outside the P1d"
+		" range by design)\n", scanout_valid(&sBootSurface) ? "ACCEPTED" : "rejected");
+}
+
 EXPORT status_t
 init_driver(void)
 {
@@ -332,10 +449,11 @@ init_driver(void)
 		.fb_mc_base = gHost.fb_mc_base,
 		.fb_phys_base = gHost.carve_phys - gHost.carve_vram_off,
 	};
+	adopt_at_load();
 	sReady = gate && vbios && fw && gHost.carve != NULL;
 	report("P1c.1 ready: scanout gate %s, VBIOS %s, firmware %s; commands selftest,"
-		" dmub, create, hwinit-dry, hwinit, detect: %s\n", gate ? "PASS" : "FAIL", vbios ? "ok" : "missing",
-		fw ? "ok" : "missing", sReady ? "allowed" : "REFUSED");
+		" dmub, create, hwinit-dry, hwinit, detect, plan, plan-full: %s\n", gate ? "PASS" : "FAIL",
+		vbios ? "ok" : "missing", fw ? "ok" : "missing", sReady ? "allowed" : "REFUSED");
 	return B_OK;
 }
 
@@ -536,6 +654,144 @@ detect_links(void)
 }
 
 /*
+ * P1c.1c items 2-3 inside the plan: a 1 kHz timer on every CPU (the DC
+ * worker may run on any) whose hook clobbers xmm0-15 (Haiku's interrupt
+ * entry must save and restore the interrupted DML's state) while DML
+ * validates the same state again; the backend compares every run's DML
+ * hash with the first (dump: "p1d: DML ...").
+ */
+static int32 sStormTicks, sStormBad, sStormCpus;
+static timer sStormTimers[64];
+
+static int32
+storm_hook(timer* t)
+{
+	uint64 pat = 0x5aa5c33c00000000ull | (uint32)(atomic_get(&sStormTicks) + 1), back;
+	__asm__ __volatile__(
+		"movq %1, %%xmm0\n\tpshufd $0, %%xmm0, %%xmm0\n\t"
+		"movdqa %%xmm0, %%xmm1\n\tmovdqa %%xmm0, %%xmm2\n\tmovdqa %%xmm0, %%xmm3\n\t"
+		"movdqa %%xmm0, %%xmm4\n\tmovdqa %%xmm0, %%xmm5\n\tmovdqa %%xmm0, %%xmm6\n\t"
+		"movdqa %%xmm0, %%xmm7\n\tmovdqa %%xmm0, %%xmm8\n\tmovdqa %%xmm0, %%xmm9\n\t"
+		"movdqa %%xmm0, %%xmm10\n\tmovdqa %%xmm0, %%xmm11\n\tmovdqa %%xmm0, %%xmm12\n\t"
+		"movdqa %%xmm0, %%xmm13\n\tmovdqa %%xmm0, %%xmm14\n\tmovdqa %%xmm0, %%xmm15\n\t"
+		"movq %%xmm15, %0" : "=r"(back) : "r"(pat));
+	if (back != (pat & 0xffffffffull) * 0x100000001ull)
+		atomic_add(&sStormBad, 1);
+	atomic_add(&sStormTicks, 1);
+	return B_HANDLED_INTERRUPT;
+}
+
+static void
+storm_start(void* unused, int cpu)
+{
+	if (cpu < (int)(sizeof(sStormTimers) / sizeof(sStormTimers[0]))) {
+		add_timer(&sStormTimers[cpu], storm_hook, 1000, B_PERIODIC_TIMER);
+		atomic_add(&sStormCpus, 1);
+	}
+}
+
+static void
+dml_storm(const char* s, uint32 conn, const dcn_mode* m, const dcn_surface* a)
+{
+	enum { QUIET = 5, MAX_STORM = 2000 };
+	status_t st = B_OK;
+	uint32 n = 0;
+	for (int i = 0; i < QUIET && st == B_OK; i++)
+		st = kBackends[0]->validate_mode(sBackend, conn, m, a);
+	if (st != B_OK) {
+		report("%s: DML validate failed (%s); no storm run\n", s, strerror(st));
+		return;
+	}
+	sStormTicks = sStormBad = sStormCpus = 0;
+	bigtime_t t0 = system_time();
+	call_all_cpus_sync(storm_start, NULL);
+	while (st == B_OK && n < MAX_STORM && system_time() - t0 < 2000000) {
+		st = kBackends[0]->validate_mode(sBackend, conn, m, a);
+		n++;
+	}
+	bigtime_t dt = system_time() - t0;
+	int cpus = atomic_get(&sStormCpus);
+	for (int i = 0; i < cpus; i++)
+		cancel_timer(&sStormTimers[i]);
+	report("%s: DML storm: %d quiet runs, then %u runs under a 1 kHz xmm-clobbering timer on"
+		" each of %d CPUs, %d ticks in %lld us, hook readback errors %d, last status %s\n", s,
+		QUIET, n, cpus, (int)atomic_get(&sStormTicks), (long long)dt,
+		(int)atomic_get(&sStormBad), strerror(st));
+}
+
+/*
+ * P1d.1: the modeset under GATE_PLAN. Every register write is dropped and
+ * recorded with the value it would replace; DMUB commands are published
+ * only by a DMCUB_INBOX1_WPTR write (refused, so the DMCUB never sees them)
+ * and SMU messages only by C2PMSG_67 (refused; C2PMSG_91 keeps its last
+ * "done", so DC reads OK without waiting). The VRAM buffers are not touched.
+ */
+static void
+run_plan(bool full)
+{
+	const char* s = full ? "plan-full" : "plan";
+	static uint8 edid[2048];
+	size_t len = sizeof(edid);
+	dcn_mode live, m;
+	dcn_surface gop, a, b;
+	uint32 conn;
+	uint32 seq = trace_seq();
+	report("--- %s (P1d.1) from write seq %u: gate %d (every write dropped and recorded;"
+		" DMCUB and SMU mailbox closed)\n", s, seq, GATE_PLAN);
+	gHost.gate = GATE_PLAN;
+	status_t st = kBackends[0]->adopt_boot(sBackend, &live, &gop, &conn);
+	if (st != B_OK) {
+		report("%s: adopt_boot: %s; stop\n", s, strerror(st));
+		goto out;
+	}
+	st = kBackends[0]->read_edid(sBackend, conn, edid, &len);
+	if (st != B_OK || len < 128 || !dtd_mode(edid + 54, &m)) {
+		report("%s: no preferred EDID timing on conn %u; stop\n", s, conn);
+		goto out;
+	}
+	live.clock_khz = same_geometry(&live, &m) ? m.clock_khz : 0;
+	report_adopt(s, &live, &gop, conn, live.clock_khz != 0
+		? "sink EDID preferred DTD has the live geometry" : "NO EDID DTD with the live geometry");
+	report("%s: EDID preferred mode %ux%u %u kHz hsync %u-%u %c vsync %u-%u %c; equal to the"
+		" load-time adopt: %s\n", s, m.hdisplay, m.vdisplay, m.clock_khz, m.hsync_start,
+		m.hsync_end, m.flags & DCN_MODE_PHSYNC ? '+' : '-', m.vsync_start, m.vsync_end,
+		m.flags & DCN_MODE_PVSYNC ? '+' : '-', sBootAdopted && same_geometry(&sBootMode, &live)
+			&& sBootSurface.carve_offset == gop.carve_offset
+			&& sBootSurface.pitch_bytes == gop.pitch_bytes && sBootConn == conn ? "yes" : "NO");
+	if (!scanout_buffer(0, m.hdisplay, m.vdisplay, &a)
+		|| !scanout_buffer(1, m.hdisplay, m.vdisplay, &b)) {
+		report("%s: buffers A/B do not fit %ux%u; stop\n", s, m.hdisplay, m.vdisplay);
+		goto out;
+	}
+	dml_storm(s, conn, &m, &a);
+	bigtime_t t0 = system_time();
+	st = kBackends[0]->set_mode(sBackend, conn, &m, &a, full ? 0 : DCN_SETMODE_ADOPT);
+	report("%s: set_mode(%s, buffer A at 0x%llx) -> %s after %lld us\n", s,
+		full ? "full path" : "ADOPT", (unsigned long long)a.carve_offset, strerror(st),
+		(long long)(system_time() - t0));
+	if (st == B_OK) {
+		uint64 addr = 0, count = 0, ts = 0;
+		bool pending = false;
+		st = kBackends[0]->set_surface(sBackend, 0, &b, DCN_FLIP_VSYNC);
+		report("%s: flip to buffer B at 0x%llx -> %s\n", s, (unsigned long long)b.carve_offset,
+			strerror(st));
+		st = kBackends[0]->flip_status(sBackend, 0, &addr, &pending);
+		report("%s: flip_status -> %s: in use 0x%llx pending %d (writes dropped: the"
+			" flip never latches, so pending 1 and in use unknown = ~0)\n", s, strerror(st), (unsigned long long)addr, pending);
+		st = kBackends[0]->get_vblank(sBackend, 0, &count, &ts);
+		report("%s: get_vblank -> %s: count %llu at %lld ns\n", s, strerror(st),
+			(unsigned long long)count, (long long)ts);
+	}
+out:
+	gHost.gate = GATE_CLOSED;
+	trace_report(seq, false);
+	report("%s: writes from seq %u to %u in /dev/" TRACE_DEVICE "; REG_WAIT timeouts %u (since"
+		" load); deny list hits %u\n", s, seq, trace_seq(), hdcn_regwait_timeouts(),
+		trace_deny_hits());
+	report_state(s);
+}
+
+/*
  * P1c.2a (dry): dmub, create, then dc_hardware_init with every write dropped.
  * P1c.2b: the same with dc_hardware_init's writes real (GATE_OPEN: all but
  * the deny list, trace.c) and bios_golden_init skipped (dc_backend.c), then
@@ -543,12 +799,13 @@ detect_links(void)
  * before the sampling.
  */
 static status_t
-cmd_hwinit(bool dry, bool detect)
+cmd_hwinit(bool dry, bool detect, int plan)
 {
-	const char* s = detect ? "detect" : dry ? "hwinit-dry" : "hwinit";
+	const char* s = plan ? (plan == 2 ? "plan-full" : "plan") : detect ? "detect"
+		: dry ? "hwinit-dry" : "hwinit";
 	struct p1a_gate g;
 	memset(&g, 0, sizeof(g));
-	report("--- %s (P1c.%s)\n", s, detect ? "3" : dry ? "2a" : "2b");
+	report("--- %s (P%s)\n", s, plan ? "1d.1" : detect ? "1c.3" : dry ? "1c.2a" : "1c.2b");
 	if (!p1a_check_gate(rd, report, sBar0Size, sHaikuOff, &g) || !psp_checks(&g)) {
 		report("%s: refused: checks failed now (nothing written)\n", s);
 		return B_NOT_ALLOWED;
@@ -577,6 +834,8 @@ cmd_hwinit(bool dry, bool detect)
 		sStageSeq, trace_seq());
 	if (detect && hw && st == B_OK)
 		detect_links();
+	if (plan && hw && st == B_OK)
+		run_plan(plan == 2);
 	if (!dry && hw) {
 		sample_lit_path(s, 60);
 		report("%s: scanout gate after 60 s: %s\n", s,
@@ -667,11 +926,13 @@ rdcn_write(void* cookie, off_t pos, const void* buf, size_t* len)
 		cmd[--n] = '\0';
 	if (strcmp(cmd, "selftest") == 0) {
 		worker_selftest();
+		scanout_selftest();
 		return B_OK;
 	}
+	int plan = strcmp(cmd, "plan") == 0 ? 1 : strcmp(cmd, "plan-full") == 0 ? 2 : 0;
 	if (strcmp(cmd, "dmub") != 0 && strcmp(cmd, "create") != 0
 		&& strcmp(cmd, "hwinit-dry") != 0 && strcmp(cmd, "hwinit") != 0
-		&& strcmp(cmd, "detect") != 0) {
+		&& strcmp(cmd, "detect") != 0 && plan == 0) {
 		*len = 0;
 		return B_BAD_VALUE;
 	}
@@ -687,7 +948,7 @@ rdcn_write(void* cookie, off_t pos, const void* buf, size_t* len)
 	}
 	status_t st = strcmp(cmd, "dmub") == 0 ? cmd_dmub()
 		: strcmp(cmd, "create") == 0 ? cmd_create()
-		: cmd_hwinit(strcmp(cmd, "hwinit-dry") == 0, strcmp(cmd, "detect") == 0);
+		: cmd_hwinit(strcmp(cmd, "hwinit-dry") == 0, strcmp(cmd, "detect") == 0 || plan, plan);
 	if (st != B_OK)
 		*len = 0;
 	return st;

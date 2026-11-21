@@ -137,7 +137,9 @@ backend_lib = static_library('backend_dc',
 host_lib = static_library('host',
   'src/kernel/host.c', 'src/kernel/shim_impl.c', 'src/kernel/worker.c',
   'src/kernel/trace.c', 'src/kernel/carve.c', 'src/kernel/psp.c', 'src/kernel/probe.c',
+  'src/kernel/scanout.c',
   c_args: addon_args + haiku_inc + haiku_kernel_inc + dc_nofpu + ours + [
+    '-isystem', sysroot / 'headers/private/graphics/common',
     '-I' + meson.project_source_root() / 'include', '-I' + meson.project_source_root() / 'shim'])
 
 radeon_dcn = custom_target('radeon_dcn',

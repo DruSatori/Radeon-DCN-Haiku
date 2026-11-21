@@ -98,7 +98,11 @@ enum {
 	DCN_CREATE_STOP_AFTER_CORE = 2,	/* display core created, no hardware init */
 	DCN_CREATE_DRY_HWINIT = 3,	/* firmware, core, then hardware init (P1c.2a: host drops its writes) */
 	DCN_CREATE_HWINIT = 4,		/* as 3, writes real, VBIOS golden init skipped (P1c.2b) */
+	DCN_CREATE_PROBE = 5,		/* host ops only, for adopt_boot at load: no firmware, no DC */
 };
+
+/* set_mode flags: take over the running pipe (P1d plan 2.3); B_BUSY if the live timing differs */
+enum { DCN_SETMODE_ADOPT = 1 << 0 };
 
 /* phases of a create, announced to the host before each (host sets its write gate) */
 enum { DCN_STAGE_FW = 1, DCN_STAGE_CORE = 2, DCN_STAGE_HWINIT = 3 };
@@ -123,6 +127,7 @@ typedef struct dcn_host_ops {		/* host -> backend */
 	uint32 create_stop;		/* DCN_CREATE_* */
 	void (*stage)(void* h, uint32 stage);	/* DCN_STAGE_*; may be NULL */
 	uint64 fb_mc_base, fb_phys_base;
+	bool hdmi_mode;		/* false: an HDMI sink is driven as DVI (no infoframes; P1d plan 3) */
 } dcn_host_ops;
 
 typedef struct dcn_backend_ops {	/* core -> backend; 19 ops */
@@ -130,7 +135,8 @@ typedef struct dcn_backend_ops {	/* core -> backend; 19 ops */
 	const char* name;
 	status_t (*create)(const dcn_host_ops* ops, void* host, struct dcn_backend** out);
 	void (*destroy)(struct dcn_backend* b);
-	/* what firmware left lit; read-only */
+	/* what firmware left lit; read-only, registers only (works on a PROBE backend);
+	 * m->clock_khz is 0: the host takes it from the EDID DTD with these timings */
 	status_t (*adopt_boot)(struct dcn_backend* b, dcn_mode* m, dcn_surface* s, uint32* conn);
 	uint32 (*connector_count)(struct dcn_backend* b);
 	status_t (*connector_info)(struct dcn_backend* b, uint32 conn, dcn_connector_info* i);

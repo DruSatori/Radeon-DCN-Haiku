@@ -3,7 +3,7 @@
 Marks: **V** = verified (source line, command output, or hardware result). **I** = inference.
 Paths: `ours` = this repo (`p1c-dc` @ 3752ad4). `Haiku` = the Renku/Haiku tree in WSL `~/renku/Source` (app_server files read at `origin/main` e9cb87f8c3 of 2026-11-21; driver and accelerant files read in the working branch `hyperv/acpi-gicc-gicr`). The paths are the same as in github.com/haiku/haiku (I: that site was not fetched). `box` = `ssh haiku780` (Haiku hrev60107+618, built 2026-11-13; read-only use only).
 Inputs: `AMDGPU-P1-PLAN.md` (9, 11), `AMDGPU-P1D-PLAN.md` (7.1-7.3, 6.3, 8e), `include/dcn_backend.h`, `src/kernel/{host,trace,scanout}.c`, `backend/dc/dc_backend.c`, `meson.build`, `tools/`.
-Status (2026-11-21): **P2a.0-P2a.3 done on the box (results in 5a-5c); P2a.4 next.** Start state before P2a: P1d done on hardware (seamless adopt of the GOP-lit 1920x1080@60 HDMI pipe, plane on our buffer, vsync flips, 10 min soak, no blink). No ioctl layer, no accelerant, no node under `/dev/graphics`.
+Status (2026-11-21): **P2a.0-P2a.4 done on the box (results in 5a-5d); P2a.5 next.** Start state before P2a: P1d done on hardware (seamless adopt of the GOP-lit 1920x1080@60 HDMI pipe, plane on our buffer, vsync flips, 10 min soak, no blink). No ioctl layer, no accelerant, no node under `/dev/graphics`.
 
 ## 0. Summary and recommendations
 
@@ -199,12 +199,12 @@ Today the box has `/boot/system/non-packaged/add-ons/kernel/drivers/bin/{radeon_
 
 | Situation | Action | Verified? |
 |---|---|---|
-| desktop never appears / app_server loops | reboot, boot loader menu, "Use fail-safe video mode": `AccelerantHWInterface` skips the scan and uses `framebuffer` (V code). Our driver is loaded but never brought up (lazy bring-up), so the GOP surface is untouched (S: even if it had been, same VRAM) | code V; EFI menu item present (`boot/platform/efi/menu.cpp:37`, V); behaviour is P2a.4 exit |
+| desktop never appears / app_server loops | reboot, boot loader menu, "Use fail-safe video mode": `AccelerantHWInterface` skips the scan and uses `framebuffer` (V code). Our driver is loaded but never brought up (lazy bring-up), so the GOP surface is untouched (S: even if it had been, same VRAM) | code V; EFI menu item present (`boot/platform/efi/menu.cpp:37`, V); behaviour V in 5d (use the toggle, not the mode picker) |
 | driver crashes at load | loader menu "Disable user add-ons": `DirectoryIterator` skips the first 3 of 4 driver paths, i.e. user and **system non-packaged** (`legacy_drivers.cpp:941-950`, V). Covers loose installs only | V |
 | driver installed as a system package | that safe-mode switch does not skip `/boot/system/add-ons`; use fail-safe video mode (lazy bring-up makes it enough for display faults), or the loader's package-state selection (I: not checked), or `settings: disabled true` (2.1) over ssh/console | partly I |
 | remote | `ssh haiku780 'rm .../dev/graphics/radeon_dcn; shutdown -r'`; or `echo disabled true` into `~/config/settings/kernel/drivers/radeon_dcn` | I (settings API) |
 | picture wrong after bring-up, ssh up | `shutdown -r`; nothing is written to disk, the GOP restores at power-on (P1 plan 9) | V (every P1d stage ended so) |
-| app_server killed | launch_daemon restarts it; state stays UP; picture persists meanwhile | I |
+| app_server killed | launch_daemon restarts it; state stays UP; picture persists meanwhile | U, twice (5d; not in the saved logs) |
 
 Disk: the box boot volume is 1.0 GiB, 353.7 MiB free (V `df`). The add-on, accelerant and firmware add 2.3 MB. Build never happens there (WSL cross build).
 
@@ -219,8 +219,8 @@ Disk: the box boot volume is 1.0 GiB, 353.7 MiB free (V `df`). The add-on, accel
 | **P2a.2a** dry `plan` on the adopted surface (**DONE**, 5b) | the P1d `plan` run with surface = adopted GOP surface under `GATE_PLAN` (2b hwinit writes real as in `plan`; commit dropped) | trace review: no hard-deny change, same classes as 8a; the HUBP0 address write is value-identical; record whether `0x0ea98` and the flip-pending check behave; REG_WAIT timeouts expected as in 8a | A (run), A (review) | L-M | reboot | ~40 |
 | **P2a.2b** real `adopt` command (variant S) (**DONE**, 5b) | new text command `adopt <s>`: `detect` bring-up, then `set_mode(ADOPT, plane on the GOP surface, NO_CRC)` under `GATE_COMMIT`, then background sampler for `<s>` s; **the normal desktop (framebuffer driver, app_server running) stays live** | user: no blink, desktop unchanged and live (drag windows, open a video) for 30 min; hard-deny 0; underflow 0; frame rate 60 +- 2; SMU resp 1; then the **load test** (all CPUs busy plus a memory-bandwidth hog; UMA carve-out is system DRAM, I) with underflow counters; scanout gate PASS | U | **M-H** (first plane commit under a live app_server; same-address plane) | reboot | ~80 |
 | **P2a.3** fault injection through the real path (**DONE**, 5c) | ioctl trigger live; settings `fail_at = dmub, create, hwinit, detect, commit` one boot each; **the accelerant is `framebuffer.accelerant` selected by signature** | each boot: bring-up returns the error, app_server falls back to `framebuffer` (the log shows both signature lines), desktop up, picture intact, trace shows no write after the failing step (`commit`: refused after the abort) ; also `disabled true` boot: no node; fail-safe video boot: our node never opened | U (light) | M | remove setting, reboot | ~0 |
-| **P2a.4** first real start, `framebuffer.accelerant` (**NEXT**) | no failure injection; signature `framebuffer.accelerant`; bring-up at `VESA_GET_PRIVATE_DATA`; app_server draws into our cloned area (variant S) | desktop up; syslog `desktop is composited` + `paced by a timer` (as today); `OTG0`/`HUBP0`/DIG snapshot equal to load, sampler PASS; **user checks**: no blink at app_server start, a gradient strip and the colour patches look as before (FMT dither, colour range), WebPositive/video playback; `killall app_server` twice: restarts, no second bring-up (state UP); 3 reboots; one fail-safe video boot | U | **M** | remove link, reboot; fail-safe boot | ~0 |
-| **P2a.5** `radeon_dcn.accelerant` + retrace | build the accelerant (3.1, 3.2) and the poller (3.5); signature `radeon_dcn.accelerant`; install loose, create the accelerants dir | desktop up; syslog `compositor paced by the vertical retrace`; mode list 1 entry, `GET_EDID_INFO` returns the sink EDID (Screen panel shows it); retrace period 16.67 ms +- 0.3 over 10 min (a log in the poller); poller CPU < 1%; a missing/corrupt accelerant falls back (test once with the file removed, then with a copy that returns B_ERROR in init) | A (build), U (run) | M | switch signature back or delete the file, reboot | ~400 (350 accelerant + 60 poller, + Meson/sysroot 30) |
+| **P2a.4** first real start, `framebuffer.accelerant` (**DONE**, 5d) | no failure injection; signature `framebuffer.accelerant`; bring-up at `VESA_GET_PRIVATE_DATA`; app_server draws into our cloned area (variant S) | desktop up; syslog `desktop is composited` + `paced by a timer` (as today); `OTG0`/`HUBP0`/DIG snapshot equal to load, sampler PASS; **user checks**: no blink at app_server start, a gradient strip and the colour patches look as before (FMT dither, colour range), WebPositive/video playback; `killall app_server` twice: restarts, no second bring-up (state UP); 3 reboots; one fail-safe video boot | U | **M** | remove link, reboot; fail-safe boot | ~0 |
+| **P2a.5** `radeon_dcn.accelerant` + retrace (**NEXT**) | build the accelerant (3.1, 3.2) and the poller (3.5); signature `radeon_dcn.accelerant`; install loose, create the accelerants dir | desktop up; syslog `compositor paced by the vertical retrace`; mode list 1 entry, `GET_EDID_INFO` returns the sink EDID (Screen panel shows it); retrace period 16.67 ms +- 0.3 over 10 min (a log in the poller); poller CPU < 1%; a missing/corrupt accelerant falls back (test once with the file removed, then with a copy that returns B_ERROR in init) | A (build), U (run) | M | switch signature back or delete the file, reboot | ~400 (350 accelerant + 60 poller, + Meson/sysroot 30) |
 | **P2a.6** soak, packaging, exit | 1 h normal use incl. video and window dragging, 30 min under CPU/memory load, 3 cold boots from the **package** install; `radeon_dcn` and firmware `.hpkg` built | **P2a exit:** underflow 0, sampler PASS, no KDL, no visible artefact, app_server restart and fail-safe boot both work, package installs and boots without the loose files | U | M | remove package, reboot | ~60 (recipe) |
 | **P2a.7** (optional) own buffer, variant A | `scanout_buffer`/`scanout_fill` at 32 MiB, GOP copy (with `movntdqa` read), `frame_buffer_update`, `revert` ioctl, `set_surface` once | no blink, copy under 1 s or a black frame accepted; KDL visible; fail-safe boot still shows a picture; revert works | U | H | revert, reboot | ~150 |
 
@@ -349,6 +349,57 @@ With every write dropped DC still performs the whole commit, as in the P2a.2a dr
 7. **`0x0ea98`** (2.6 item 2): same-address does not change the picture: plan 0x00050006 (dry run), real 0x00010007 (P2a.2b, as in P1d). Why the dry run differs is not explained (I: a read-modify-write pre-image changed by the dropped earlier writes); not on the flip path.
 8. **WebPositive froze under the load test** (display unaffected): not investigated; note what runs in the P2a.6 load run.
 9. **Not yet covered, by plan**: the first real start by app_server through the ioctl (P2a.4), `killall app_server`, three reboots, FMT dither and colour patches (2.6 item 6), the 30 min load run and the 1 h soak (P2a.6).
+
+## 5d. Results: P2a.4 (V, `ssh haiku780`, `p1c-dc` @ 32050dd, 2026-11-21; I: the build is the one of P2a.2/P2a.3, the commits since are docs only)
+
+Logs (agent scratchpad): `p2a4_boot1.txt` (first real start, 14:57, full driver report), `p2a4_boot{2,3,4}.txt` (three reboots, 15:02-15:04), `p2a4_failsafe.txt` (first fail-safe attempt, 15:11), `p2a4_failsafe2.txt` (valid fail-safe boot, 15:17). Committed excerpt: `docs/trace/p2a4-start.txt` (node line, bring-up lines, commit and plane summaries, load and after snapshots, the three reboots, both fail-safe boots). The user watched every boot (U). The two app_server kills are a session observation only: no saved log holds them.
+
+### P2a.4 first real start (DONE)
+
+The settings file holds one comment line (no `stop_after`, no `fail_at`); the node line reads `settings: fail_at -, stop_after commit` (the default stage), signature `framebuffer.accelerant`.
+
+| Item | Result |
+|---|---|
+| app_server path | opened our node: `radeon_dcn: acc: framebuffer.accelerant`; the first `VESA_GET_PRIVATE_DATA` ran the bring-up; **no `framebuffer: acc:` fallback line** after it; `desktop is composited`, `compositor paced by a timer` (as today). I: the desktop is drawn into the node's frame-buffer area (variant S); no log line names the area clone |
+| Bring-up | `UP (No error) after 700695 us`, **0.70 s**; **665 writes done, 0 refused**, hard-deny 0, lit path clean, `scanout gate after: PASS; write gate closed`; worker stack high water 5864 of 131072 B. Steps: PSP ring/TOC/TMR/DMUB-load fences 1.2 + 49.6 + 64.6 ms, `create` incl. `dc_hardware_init` 83091 us, detect about 40 ms (link 1 32.2 ms, links 0/2/3 about 3 ms each), `set_mode` 49332 us (commit 8660 us, plane add 23112 us) |
+| Commit and plane parts | commit **93 writes** (open 71, same value 15, trigger 2, DIG1 FE stereosync 1, plan budget 2, DMUB 2), plane **269 writes** (open 171, same value 36, trigger 6, plane budget 36, DMUB 2, SMU allowlist 18); refused 0, hard-deny 0, DMUB allowed 3 / refused 0. **The same counts and classes as `adopt` (5b)**; `0x0ea98` 0 -> 0x00010007, `[0x0eb2c]` 0x80 -> 0x80 and `[0x0eb28]` 0 -> 0 same value |
+| `set_mode` check | `live OTG0 ... 1920x1080 total 2100x1130 fp 88/4 sync 44/5 ...: MATCH`; seamless flag 1 after the commit, 0 after the plane add; `bios is_accelerated_mode 1` |
+| Snapshot against load (driver report) | HUBP0 after the bring-up equals the load-time line: ADDRESS_HIGH 0x80, ADDRESS 0, `EARLIEST_INUSE` 0x8000000000, FLIP_CONTROL 0x04100000, format 8, tiling 0x80, viewport 1920x1080, pitch 1920 px, OTG master_en 1, blank 0; HUBP1-3 blank 1 as before. `DCHUBP_CNTL` reads 0x000f0400 against 0x000f1002 at load: status and plane-add bits, not compared by value (P1D plan 8a) |
+| User, start | **no blink at app_server start; WebPositive up and clean; colours "pretty much spot on"** (U) |
+| app_server killed twice | `kill` of the app_server team (128 -> 913 -> 988; the plan row says `killall`, the same effect): it restarted each time, opened our node again, Tracker and Deskbar came back, the desktop was normal (U); the driver report shows **one bring-up** (one `UP` line, no second run), so the state stayed UP. The `radeon_dcn: acc:` count (3 in the session) is not in a saved log |
+| Three reboots | 15:02, 15:03, 15:04: UP after **690231, 694277, 704187 us**, 665 writes, 0 refused, hard-deny 0, gate PASS, app_server, Tracker and Deskbar running; no blink on any boot (U). Stack high water 5224 / 5864 / 5864 B |
+
+### P2a.4 fail-safe video boot (DONE)
+
+| Boot | Result |
+|---|---|
+| First attempt (mode picker) | The user chose "Select fail-safe video mode" (a picker), **not** the "Use fail-safe video mode" toggle. app_server opened our node and the bring-up ran (UP after 690787 us, normal). **Not a driver fault.** I (Haiku master `AccelerantHWInterface.cpp`, `use_fail_safe_video_mode()`, about lines 77 and 254; not re-read for this note): app_server skips the non-VESA accelerants only when `B_SAFEMODE_FAIL_SAFE_VIDEO_MODE` is set, and the picker does not set it. **Procedure: use the toggle** |
+| Second attempt (toggle on) | desktop up (U); only `framebuffer: acc: framebuffer.accelerant`; our node published (node line) but **never opened**; **0 bring-up lines** in the report; `screenmode` prints `1920 1080, 24 bits, -nan Hz` (the framebuffer driver reports no refresh rate) |
+
+### Evidence limits
+
+- The syslog `acc:` counts printed in the `boot2-4` files are **not evidence**: syslog rotates at boot and each file was read seconds after boot. The bring-up reports are the evidence for the reboots. In `p2a4_failsafe2.txt` the `2:`/`3:` prefixed lines are (I) two syslog files, the previous boot and this one: the `2:` UP line (690787 us) is the first attempt's; only the `3:` lines and `bringup_lines=0` belong to the fail-safe boot.
+- The head of `p2a4_boot1.txt` shows a `framebuffer: acc:` line before the `radeon_dcn: acc:` line (I: the previous boot, in the older syslog file). The driver report prints no state line; "one bring-up" rests on the single `UP` line and the user's session.
+- No sampler ran: the bring-up through the ioctl has none (the sampler is a text command of the misc node, exclusive with the graphics path, section 7 item 4).
+
+### P2a.4 against the section 5 exit
+
+| Criterion | Result |
+|---|---|
+| Desktop up; `desktop is composited` + `paced by a timer` | **met** (boot 1 and the reboots) |
+| `OTG0`/`HUBP0`/DIG snapshot equal to load, sampler PASS | **partly met**: the post-commit snapshot (HUBP0 as above, OTG0 `MATCH`, DIG1 FE only bit 8 changed, as in 8b) and the scanout gate PASS on all four starts. **The sampler term was not run**: the sampler is a time series (frame rate, address, underflow), the gate PASS is one read after the commit. 5b holds the 1800 s and 900 s PASS with the same 665 writes. **Moves to P2a.5** (the poller log carries frame rate and underflow flags, R3) and the P2a.6 exit |
+| User: no blink at app_server start | **met** (U, four starts) |
+| User: gradient strip, colour patches as before | **colour patches met by eye** ("pretty much spot on", U); **no gradient strip was shown**, so the FMT dither question (2.6 item 6, R10) has an informal answer only. **Moves to P2a.6** as an explicit user step (gradient strip, banding check) |
+| User: WebPositive/video playback | WebPositive up and clean (U); **video playback was not tried**. Moves to P2a.6 (1 h soak with video) |
+| `killall app_server` twice: restarts, no second bring-up | **met** (U and the single `UP` line; not in a saved log) |
+| 3 reboots | **met** (690-704 ms, 665 writes, 0 refused, no blink) |
+| One fail-safe video boot | **met** on the second attempt (toggle); the first used the wrong menu item |
+
+**P2a.4 exit met, with two terms carried forward** (the time-series sampler to P2a.5/P2a.6; the gradient strip and video to P2a.6). **P2a.5 is next.** Risk R1 is measured: the first ioctl is held 0.69-0.70 s (whether the user noticed the delay is not recorded). R10: colour patches fine by eye, gradient open.
+
+### Box state after P2a.4
+
+Bring-up enabled (settings file: a comment line only). Backups on the box: `~/radeon_dcn.settings.orig` and `~/radeon_dcn.settings.p2a3`. Recovery as in section 4.3, now with the toggle note above.
 
 ## 6. Risks and open questions
 

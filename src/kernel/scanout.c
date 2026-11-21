@@ -7,7 +7,11 @@
  * (64 MiB: DC slice, PSP buffers) and the TMR (128 MiB). Buffers A and B
  * are 8 MiB each at 32 and 40 MiB (P1a used 32 MiB).
  * P1d.3: buffer A is filled through a write-combined BAR0 mapping with the
- * test image (test_image). shortcut: B (the P1d.4 bar pattern) is not filled yet.
+ * test image (test_image), built in RAM first and copied with an exact
+ * read-back. P1d.4: B gets the same image; the flip loop then draws a grey
+ * bar into the off-screen buffer before each flip (scanout_bar), restoring
+ * the columns the bar leaves from the RAM image, so the bar steps 8 px per
+ * frame across a static picture (plan 5.3: a moving bar, never a strobe).
  */
 #include "host.h"
 
@@ -30,6 +34,13 @@
 #define GREY		0xff808080u
 #define BLACK		0xff000000u
 static const uint32 kPatch[3] = { BLACK, GREY, WHITE };
+/* P1d.4 state: the RAM image, the mapping of A/B kept for the flip loop, each bar's x */
+static uint32* sImage;
+static uint32 sImageW, sImageH;
+static area_id sVram = -1;
+static uint32* sBuf[2];
+static uint32 sBufPitch;
+static int32 sBarX[2] = { -1, -1 };
 
 static void
 rect(uint32* d, uint32 pitchPx, uint32 x, uint32 y, uint32 w, uint32 h, uint32 c)
@@ -114,43 +125,137 @@ test_image(uint32* d, uint32 dp, const uint32* s, uint32 sp, uint32 w, uint32 h,
 	return *bad == 0;
 }
 
+/* d <- s (w x h), then read back through d; the number of pixels that differ */
+static uint32
+copy_checked(uint32* d, uint32 dp, const uint32* s, uint32 sp, uint32 w, uint32 h)
+{
+	uint32 bad = 0;
+	for (uint32 y = 0; y < h; y++)
+		memcpy(d + (size_t)y * dp, s + (size_t)y * sp, w * 4);
+	__asm__ __volatile__("sfence" ::: "memory");
+	for (uint32 y = 0; y < h; y++)
+		for (uint32 x = 0; x < w; x++)
+			bad += ((const volatile uint32*)d)[(size_t)y * dp + x] != s[(size_t)y * sp + x];
+	return bad;
+}
+
 /*
- * P1d.3: buffer A <- the test image over the GOP surface gop, through a
- * write-combined mapping of BAR0 [0, end of A) (BAR0 is VRAM from 0, P1a).
- * Reads the GOP surface, writes only A, and unmaps again before returning.
+ * Move a buffer's bar (full height, SCANOUT_BAR_W wide, grey) from old (-1:
+ * none) to x: the columns of the old bar that the new one does not cover get
+ * the image back, the new bar's columns that the old one did not cover get
+ * grey. Writes only columns [min(old, x), max(old, x) + SCANOUT_BAR_W).
+ */
+static void
+bar_move(uint32* d, uint32 dp, const uint32* img, uint32 ip, uint32 h, int32 old, int32 x)
+{
+	for (uint32 y = 0; y < h; y++) {
+		uint32* row = d + (size_t)y * dp;
+		const uint32* src = img + (size_t)y * ip;
+		for (int32 i = old; old >= 0 && i < old + SCANOUT_BAR_W; i++)
+			if (i < x || i >= x + SCANOUT_BAR_W)
+				row[i] = src[i];
+		for (int32 i = x; i < x + SCANOUT_BAR_W; i++)
+			if (old < 0 || i < old || i >= old + SCANOUT_BAR_W)
+				row[i] = GREY;
+	}
+}
+
+/* flip k's bar x: ping-pong over [0, width - SCANOUT_BAR_W] in SCANOUT_BAR_STEP steps */
+uint32
+scanout_bar_x(uint32 k, uint32 width)
+{
+	if (width < SCANOUT_BAR_W + SCANOUT_BAR_STEP)
+		return 0;
+	uint32 last = (width - SCANOUT_BAR_W) / SCANOUT_BAR_STEP;	/* positions 0..last */
+	uint32 i = k % (2 * last);
+	return (i <= last ? i : 2 * last - i) * SCANOUT_BAR_STEP;
+}
+
+/* P1d.4: buffer i (0 A, 1 B; off screen) gets its bar at x; the image elsewhere */
+void
+scanout_bar(int i, uint32 x)
+{
+	if (i < 0 || i > 1 || sBuf[i] == NULL || x + SCANOUT_BAR_W > sImageW)
+		return;
+	bar_move(sBuf[i], sBufPitch, sImage, sImageW, sImageH, sBarX[i], (int32)x);
+	__asm__ __volatile__("sfence" ::: "memory");
+	sBarX[i] = (int32)x;
+}
+
+void
+scanout_release(void)
+{
+	if (sVram >= 0)
+		delete_area(sVram);
+	sVram = -1;
+	sBuf[0] = sBuf[1] = NULL;
+	free(sImage);
+	sImage = NULL;
+}
+
+/*
+ * P1d.3: buffer A <- the test image over the GOP surface gop (built in RAM,
+ * then copied through a write-combined mapping of BAR0 [0, end of the last
+ * buffer) and read back exactly; BAR0 is VRAM from 0, P1a). Reads the GOP
+ * surface, writes only A (and B). b NULL (plane): unmaps before returning;
+ * else (P1d.4) B gets the same image and the mapping stays for scanout_bar.
  */
 bool
-scanout_fill(uint64 bar0, uint64 bar0Size, const dcn_surface* gop, const dcn_surface* a)
+scanout_fill(uint64 bar0, uint64 bar0Size, const dcn_surface* gop, const dcn_surface* a,
+	const dcn_surface* b)
 {
-	uint64 end = a->carve_offset + BUFFER_SIZE;
+	uint64 end = (b != NULL ? b->carve_offset : a->carve_offset) + BUFFER_SIZE;
 	uint64 gopEnd = gop->carve_offset + (uint64)gop->pitch_bytes * gop->height;
 	void* virt;
-	uint32 bad;
+	uint32 bad = 4, badA = 0, badB = 0;
 	if (!scanout_valid(a) || (uint64)a->pitch_bytes * a->height > BUFFER_SIZE
 		|| gop->width != a->width || gop->height != a->height || gop->pitch_bytes % 4 != 0
 		|| gop->pitch_bytes < gop->width * 4 || gopEnd > a->carve_offset || bar0 == 0
-		|| end > bar0Size) {
-		report("scanout: fill refused: A 0x%llx or the GOP surface (0x%llx, pitch %u) out of"
+		|| end > bar0Size || (b != NULL && (!scanout_valid(b) || b->width != a->width
+			|| b->height != a->height || b->pitch_bytes != a->pitch_bytes
+			|| b->carve_offset != a->carve_offset + BUFFER_SIZE))) {
+		report("scanout: fill refused: A 0x%llx, B or the GOP surface (0x%llx, pitch %u) out of"
 			" range\n", (unsigned long long)a->carve_offset,
 			(unsigned long long)gop->carve_offset, gop->pitch_bytes);
 		return false;
 	}
 	bigtime_t t0 = system_time();
+	scanout_release();
+	sImage = malloc((size_t)a->width * a->height * 4);
+	if (sImage == NULL) {
+		report("scanout: no memory for the %ux%u image\n", a->width, a->height);
+		return false;
+	}
 	area_id area = map_physical_memory(DRIVER_NAME " vram", bar0, end,
 		B_ANY_KERNEL_ADDRESS | B_WRITE_COMBINING_MEMORY,
 		B_KERNEL_READ_AREA | B_KERNEL_WRITE_AREA, &virt);
 	if (area < 0) {
 		report("scanout: map BAR0 0x%llx bytes: %s\n", (unsigned long long)end, strerror(area));
+		scanout_release();
 		return false;
 	}
-	bool ok = test_image((uint32*)((uint8*)virt + a->carve_offset), a->pitch_bytes / 4,
-		(const uint32*)((uint8*)virt + gop->carve_offset), gop->pitch_bytes / 4, a->width,
-		a->height, &bad);
-	delete_area(area);
-	report("scanout: buffer A at VRAM 0x%llx: GOP copy %ux%u %s, marker and patches %s,"
-		" %lld us\n", (unsigned long long)a->carve_offset, a->width, a->height,
-		bad & 1 ? "READ-BACK MISMATCH" : "read back ok", bad & 6 ? "WRONG" : "ok",
-		(long long)(system_time() - t0));
+	sVram = area;
+	sImageW = a->width;
+	sImageH = a->height;
+	sBufPitch = a->pitch_bytes / 4;
+	sBarX[0] = sBarX[1] = -1;
+	bool ok = test_image(sImage, a->width, (const uint32*)((uint8*)virt + gop->carve_offset),
+		gop->pitch_bytes / 4, a->width, a->height, &bad);
+	sBuf[0] = (uint32*)((uint8*)virt + a->carve_offset);
+	if (ok)
+		badA = copy_checked(sBuf[0], sBufPitch, sImage, a->width, a->width, a->height);
+	if (ok && b != NULL) {
+		sBuf[1] = (uint32*)((uint8*)virt + b->carve_offset);
+		badB = copy_checked(sBuf[1], sBufPitch, sImage, a->width, a->width, a->height);
+	}
+	ok = ok && badA == 0 && badB == 0;
+	report("scanout: buffer A at VRAM 0x%llx%s: GOP copy %ux%u %s, marker and patches %s;"
+		" pixels differing on VRAM read-back A %u B %u, %lld us\n",
+		(unsigned long long)a->carve_offset, b != NULL ? " and B (same image)" : "", a->width,
+		a->height, bad & 1 ? "READ-BACK MISMATCH" : "read back ok", bad & 6 ? "WRONG" : "ok",
+		badA, badB, (long long)(system_time() - t0));
+	if (!ok || b == NULL)
+		scanout_release();
 	return ok;
 }
 
@@ -179,6 +284,60 @@ scanout_buffer(int i, uint32 width, uint32 height, dcn_surface* s)
 	s->height = height;
 	s->format = DCN_FMT_XRGB8888;
 	return scanout_valid(s) && (uint64)s->pitch_bytes * height <= BUFFER_SIZE;
+}
+
+/*
+ * P1d.4 bar in RAM: two buffers (pitch past the width, padding poisoned)
+ * driven as the flip loop does for two full ping-pong sweeps; after every
+ * move the buffer is exactly the image with the bar at x (so each frame
+ * differs from the last only in the bar), x stays inside the width, steps
+ * are SCANOUT_BAR_STEP and both ends are reached.
+ */
+static void
+bar_selftest(void)
+{
+	enum { W = 800, H = 12, DP = 832 };
+	uint32 last = (W - SCANOUT_BAR_W) / SCANOUT_BAR_STEP, n = 4 * last + 1;
+	uint32* img = malloc((size_t)W * H * 4);
+	uint32* buf[2] = { malloc((size_t)DP * H * 4), malloc((size_t)DP * H * 4) };
+	int32 old[2] = { -1, -1 };
+	uint32 wrong = 0, range = 0, steps = 0, ends = 0, prev = 0;
+	if (img == NULL || buf[0] == NULL || buf[1] == NULL)
+		wrong = 1;
+	for (size_t i = 0; wrong == 0 && i < (size_t)W * H; i++)
+		img[i] = 0xff000000u | (uint32)(i * 2654435761u >> 8);
+	for (int b = 0; wrong == 0 && b < 2; b++) {
+		memset(buf[b], 0x5a, (size_t)DP * H * 4);
+		for (uint32 y = 0; y < H; y++)
+			memcpy(buf[b] + (size_t)y * DP, img + (size_t)y * W, W * 4);
+	}
+	for (uint32 k = 0; wrong == 0 && k < n; k++) {
+		int t = (k + 1) & 1;	/* the flip loop's target: B first, A on screen */
+		uint32 x = scanout_bar_x(k, W);
+		range += x + SCANOUT_BAR_W > W || x % SCANOUT_BAR_STEP != 0;
+		steps += k > 0 && x != prev + SCANOUT_BAR_STEP && x + SCANOUT_BAR_STEP != prev;
+		ends += x == 0 || x == last * SCANOUT_BAR_STEP;
+		prev = x;
+		if (range != 0)
+			break;
+		bar_move(buf[t], DP, img, W, H, old[t], (int32)x);
+		old[t] = (int32)x;
+		for (uint32 y = 0; y < H; y++)
+			for (uint32 i = 0; i < DP; i++) {
+				uint32 want = i >= W ? 0x5a5a5a5au : i >= x && i < x + SCANOUT_BAR_W ? GREY
+					: img[(size_t)y * W + i];
+				wrong += buf[t][(size_t)y * DP + i] != want;
+			}
+	}
+	free(img);
+	free(buf[0]);
+	free(buf[1]);
+	/* k = 0 .. 4 last: the ends at k = 0, last, 2 last, 3 last, 4 last */
+	bool ok = wrong == 0 && range == 0 && steps == 0 && ends == 5;
+	report("selftest: bar %u px grey, %u px/flip, %u positions over %u px, %u flips over 2"
+		" buffers: pixels wrong %u, out of range %u, uneven steps %u, ends reached %u of 5: %s\n",
+		SCANOUT_BAR_W, SCANOUT_BAR_STEP, last + 1, W, n, wrong, range, steps, ends,
+		ok ? "PASS" : "FAIL");
 }
 
 void
@@ -234,4 +393,5 @@ scanout_selftest(void)
 		" overrun %s, corrupt patch caught %s, too-small surface refused %s: %s\n", W, H, SP, DP,
 		img ? "ok" : "FAIL", outside ? "yes" : "NO", caught ? "yes" : "NO", small ? "yes" : "NO",
 		img && outside && caught && small ? "PASS" : "FAIL");
+	bar_selftest();
 }

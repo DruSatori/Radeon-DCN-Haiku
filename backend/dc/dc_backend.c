@@ -928,8 +928,10 @@ static void do_flip(void *arg)
 	su.surface = b->plane;
 	su.flip_addr = &fa;
 	ok = dc_update_planes_and_stream(b->dc, &su, 1, b->stream, NULL);
-	sOps->log("flip: to MC 0x%llx %s -> %d\n", (unsigned long long)fa.address.grph.addr.quad_part,
-		fa.flip_immediate ? "immediate" : "at vsync", ok);
+	if (!ok)	/* P1d.4 flips 60/s: no line per flip */
+		sOps->log("flip: to MC 0x%llx %s FAILED\n",
+			(unsigned long long)fa.address.grph.addr.quad_part,
+			fa.flip_immediate ? "immediate" : "at vsync");
 	c->st = ok ? B_OK : B_ERROR;
 }
 

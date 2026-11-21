@@ -101,8 +101,16 @@ void worker_selftest(void);
 /* scanout.c: host-owned scanout surfaces, VRAM [8 MiB, 64 MiB) (P1d plan 5.2, 7.2) */
 bool scanout_valid(const dcn_surface* s);
 bool scanout_buffer(int i, uint32 width, uint32 height, dcn_surface* s);
-/* P1d.3: A <- GOP copy + static marker via write-combined BAR0; false unless read back ok */
-bool scanout_fill(uint64 bar0, uint64 bar0Size, const dcn_surface* gop, const dcn_surface* a);
+/* P1d.3: A (and B, P1d.4) <- GOP copy + static marker via write-combined BAR0; false
+ * unless read back ok. With b the mapping stays for scanout_bar until scanout_release */
+bool scanout_fill(uint64 bar0, uint64 bar0Size, const dcn_surface* gop, const dcn_surface* a,
+	const dcn_surface* b);
+/* P1d.4 flip test (plan 5.3): a full-height grey bar stepping across the image */
+#define SCANOUT_BAR_W		64
+#define SCANOUT_BAR_STEP	8
+uint32 scanout_bar_x(uint32 k, uint32 width);	/* flip k's bar x (ping-pong) */
+void scanout_bar(int i, uint32 x);		/* buffer i (0 A, 1 B) gets its bar at x */
+void scanout_release(void);
 void scanout_selftest(void);
 
 /* carve.c: sub-allocator over the DC part of the carve-out mapping */

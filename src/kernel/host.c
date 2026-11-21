@@ -50,6 +50,10 @@
  *             grey bar stepping 8 px per flip (drawn off screen); the loop
  *             reverts 1 s before the deadline (the timer is the backstop)
  *   soak <s>  P1d.5 (70..600): as flips with A static until the last 61 s
+ *   plan-adopt P2a.2a: as plan with the plane on the adopted GOP surface
+ *             (variant S), ADOPT | NO_CRC, no flip
+ *   adopt <s> P2a.2b (1..3600): the graphics node's bring-up (cmd_adopt), then
+ *             a sampler thread for <s> s; the command returns after the commit
  * At load, a register-only adopt_boot reports the lit mode and surface.
  * P2a.0: when the load-time checks pass, also publishes
  * /dev/graphics/radeon_dcn_<bus><dev><fn> for app_server with the ioctls of
@@ -346,10 +350,10 @@ struct bringup {
 	int32 state;
 	status_t result;
 	int failAt, stopAfter;		/* step index; -1: none */
-	status_t (*step)(int i, bool fail);
+	status_t (*step)(struct bringup* b, int i, bool fail);
 	const char* name;		/* log prefix */
 };
-static status_t bringup_step(int i, bool fail);
+static status_t bringup_step(struct bringup* b, int i, bool fail);
 static struct bringup sBu = { BU_IDLE, B_NO_INIT, -1, STEP_COUNT - 1, bringup_step, "bring-up" };
 static area_id sSharedArea = -1, sFbArea = -1;
 static struct vesa_shared_info* sShared;
@@ -368,7 +372,7 @@ bringup_run(struct bringup* b)
 			st = B_NOT_ALLOWED;
 			break;
 		}
-		st = b->step(i, i == b->failAt);
+		st = b->step(b, i, i == b->failAt);
 		if (st != B_OK)
 			report("%s: %s FAILED (%s)%s\n", b->name, kStep[i], strerror(st),
 				i == b->failAt ? ", injected by fail_at" : "");
@@ -414,7 +418,7 @@ static struct {
 } sFake;
 
 static status_t
-fake_step(int i, bool fail)
+fake_step(struct bringup* unused, int i, bool fail)
 {
 	sFake.calls[i]++;
 	if (i == STEP_DETECT)
@@ -664,8 +668,8 @@ init_driver(void)
 		sReady = false;
 	}
 	report("P1c.1 ready: scanout gate %s, VBIOS %s, firmware %s; commands selftest, dmub,"
-		" create, hwinit-dry, hwinit, detect, plan, plan-full, storm, commit <s>, plane <s>, flips <s>,"
-		" soak <s>: %s\n",
+		" create, hwinit-dry, hwinit, detect, plan, plan-full, plan-adopt, storm, commit <s>, plane <s>,"
+		" flips <s>, soak <s>, adopt <s>: %s\n",
 		gate ? "PASS" : "FAIL", vbios ? "ok" : "missing", fw ? "ok" : "missing", sReady ? "allowed" : "REFUSED");
 	bringup_settings();
 	snprintf(sGfxName, sizeof(sGfxName), "graphics/" DRIVER_NAME "_%02x%02x%02x", gHost.pci.bus,
@@ -1243,9 +1247,10 @@ dml_storm(const char* s, uint32 conn, const dcn_mode* m, const dcn_surface* a)
  * storm: the same prelude, then only the DML storm. commit (P1d.2): the same
  * prelude (reads only), then set_mode ADOPT without a plane under GATE_COMMIT.
  */
-enum { RUN_PLAN = 1, RUN_PLAN_FULL, RUN_STORM, RUN_COMMIT, RUN_PLANE, RUN_FLIPS, RUN_SOAK };
-static const char* const kRun[] = { "detect", "plan", "plan-full", "storm", "commit", "plane",
-	"flips", "soak" };
+enum { RUN_PLAN = 1, RUN_PLAN_FULL, RUN_PLAN_ADOPT, RUN_STORM, RUN_COMMIT, RUN_PLANE, RUN_FLIPS,
+	RUN_SOAK, RUN_ADOPT };
+static const char* const kRun[] = { "detect", "plan", "plan-full", "plan-adopt", "storm", "commit",
+	"plane", "flips", "soak", "adopt" };
 
 /* P1d.3: wait until HUBP0 EARLIEST_INUSE is mc (the switch has latched) */
 static void
@@ -1395,23 +1400,36 @@ run_plan(int mode, int seconds)
 				gopMc);
 		goto out;
 	}
+	/* P2a.2a variant S: the plane on the adopted surface, as bringup_commit, and no flip */
+	bool onGop = mode == RUN_PLAN_ADOPT;
+	if (onGop)
+		report("%s: plane on the adopted surface MC 0x%llx (load-time HUBP0 0x%llx), scanout"
+			" validator %s\n", s, (unsigned long long)(gHost.fb_mc_base + gop.carve_offset),
+			(unsigned long long)((uint64)(sGopHi & 0xffff) << 32 | sGopLo),
+			scanout_valid(&gop) ? "accepts it" : "REJECTS it");
 	uint32 pseq = trace_seq();
 	trace_commit_begin();	/* the DMUB allowlist labels the plan's commands */
 	bigtime_t t0 = system_time();
-	st = kBackends[0]->set_mode(sBackend, conn, &m, &a, full ? 0 : DCN_SETMODE_ADOPT);
-	report("%s: set_mode(%s, buffer A at 0x%llx) -> %s after %lld us\n", s,
-		full ? "full path" : "ADOPT", (unsigned long long)a.carve_offset, strerror(st),
+	st = kBackends[0]->set_mode(sBackend, conn, &m, onGop ? &gop : &a,
+		full ? 0 : onGop ? DCN_SETMODE_ADOPT | DCN_SETMODE_NO_CRC : DCN_SETMODE_ADOPT);
+	report("%s: set_mode(%s, %s at 0x%llx) -> %s after %lld us\n", s,
+		full ? "full path" : onGop ? "ADOPT | NO_CRC" : "ADOPT", onGop ? "adopted surface" : "buffer A",
+		(unsigned long long)(onGop ? gop.carve_offset : a.carve_offset), strerror(st),
 		(long long)(system_time() - t0));
 	uint32 fseq = trace_seq();	/* the flip to B is P1d.4: reported apart */
 	if (st == B_OK) {
 		uint64 addr = 0, count = 0, ts = 0;
 		bool pending = false;
-		st = kBackends[0]->set_surface(sBackend, 0, &b, DCN_FLIP_VSYNC);
-		report("%s: flip to buffer B at 0x%llx -> %s\n", s, (unsigned long long)b.carve_offset,
-			strerror(st));
+		if (!onGop) {
+			st = kBackends[0]->set_surface(sBackend, 0, &b, DCN_FLIP_VSYNC);
+			report("%s: flip to buffer B at 0x%llx -> %s\n", s, (unsigned long long)b.carve_offset,
+				strerror(st));
+		}
 		st = kBackends[0]->flip_status(sBackend, 0, &addr, &pending);
 		report("%s: flip_status -> %s: in use 0x%llx pending %d (writes dropped: the"
-			" flip never latches, so pending 1 and in use unknown = ~0)\n", s, strerror(st), (unsigned long long)addr, pending);
+			" flip never latches, so pending 1 and in use unknown = ~0%s)\n", s, strerror(st),
+			(unsigned long long)addr, pending, onGop ? "; on the adopted surface the HUBP"
+			" already scans the requested address: pending 0 expected" : "");
 		st = kBackends[0]->get_vblank(sBackend, 0, &count, &ts);
 		report("%s: get_vblank -> %s: count %llu at %lld ns\n", s, strerror(st),
 			(unsigned long long)count, (long long)ts);
@@ -1446,7 +1464,7 @@ cmd_hwinit(bool dry, bool detect, int plan, int seconds)
 	report("--- %s (P%s)\n", s, plan == RUN_SOAK ? "1d.5" : plan == RUN_FLIPS ? "1d.4"
 		: plan == RUN_PLANE ? "1d.3" : plan == RUN_COMMIT ? "1d.2"
 		: plan == RUN_STORM ? "1c.1c"
-		: plan ? "1d.1" : detect ? "1c.3" : dry ? "1c.2a" : "1c.2b");
+		: plan == RUN_PLAN_ADOPT ? "2a.2a" : plan ? "1d.1" : detect ? "1c.3" : dry ? "1c.2a" : "1c.2b");
 	if (!p1a_check_gate(rd, report, sBar0Size, sHaikuOff, &g) || !psp_checks(&g)) {
 		report("%s: refused: checks failed now (nothing written)\n", s);
 		return B_NOT_ALLOWED;
@@ -1607,7 +1625,7 @@ bringup_commit(const char* s, bool fail)
 
 /* the real steps (plan 2.1), from cmd_hwinit and run_plan's commit path */
 static status_t
-bringup_step(int i, bool fail)
+bringup_step(struct bringup* b, int i, bool fail)
 {
 	const char* s = "bring-up";
 	struct p1a_gate g;
@@ -1639,7 +1657,7 @@ bringup_step(int i, bool fail)
 		{
 			bigtime_t t0 = system_time();
 			/* hwinit runs inside create: stop after the core when no step may go past it */
-			bool core = sBu.stopAfter == STEP_CREATE || sBu.failAt == STEP_HWINIT;
+			bool core = b->stopAfter == STEP_CREATE || b->failAt == STEP_HWINIT;
 			gHost.gate = GATE_DMUB;
 			gHost.ops.create_stop = core ? DCN_CREATE_STOP_AFTER_CORE : DCN_CREATE_HWINIT;
 			gHost.ops.stage = host_stage;
@@ -1664,22 +1682,122 @@ bringup_step(int i, bool fail)
 }
 
 static status_t
-rdcn_bringup(void)
+rdcn_bringup(struct bringup* b)
 {
 	bigtime_t t0 = system_time();
-	bool first = atomic_get(&sBu.state) == BU_IDLE;
-	status_t st = bringup_run(&sBu);
+	bool first = atomic_get(&b->state) == BU_IDLE;
+	status_t st = bringup_run(b);
 	if (first && st != B_BUSY)
-		report("bring-up: %s (%s) after %lld us; worker stack high water %u; writes done %u"
-			" refused %u\n", st == B_OK ? "UP" : "FAILED, sticky until reboot", strerror(st),
-			(long long)(system_time() - t0), worker_stack_high_water(), gHost.writes_done,
-			gHost.writes_dropped);
+		report("%s: %s (%s) after %lld us; worker stack high water %u; writes done %u"
+			" refused %u\n", b->name, st == B_OK ? "UP" : "FAILED, sticky until reboot",
+			strerror(st), (long long)(system_time() - t0), worker_stack_high_water(),
+			gHost.writes_done, gHost.writes_dropped);
+	return st;
+}
+
+/*
+ * P2a.2b adopt <s>: the graphics node's bring-up steps (bringup_step, so the
+ * same code app_server will run; its own machine, so the settings' fail_at /
+ * stop_after do not apply), then a kernel thread samples the lit path once a
+ * second for <s> s while the framebuffer driver's desktop stays live;
+ * registers only, no DC call, gate closed. Variant S has no dead-man revert:
+ * the plane is on the surface the GOP scanned, so there is nothing to go back
+ * to; a sampler failure is logged only.
+ */
+static struct bringup sAdoptBu = { BU_IDLE, B_NO_INIT, -1, STEP_COUNT - 1, bringup_step, "adopt" };
+static thread_id sAdoptThread = -1;
+static int32 sAdoptStop, sAdoptSeconds;
+
+static int32
+adopt_sampler(void* unused)
+{
+	const char* s = "adopt sampler";
+	int seconds = sAdoptSeconds;
+	uint64 mc = gHost.fb_mc_base + sLive.gop.carve_offset;
+	uint32 stalls = 0, moved = 0, dark = 0, differ = 0, under = 0, pend = 0, other = 0, bad = 0;
+	uint32 dropped0 = gHost.writes_dropped, frame0 = rd(OTG0_FRAME_COUNT) & 0xffffff;
+	bigtime_t start = system_time(), t0 = start;
+	int i;
+	report("%s: %d s from now, every second: frame rate 60 +- 2, HUBP0 address and EARLIEST_INUSE"
+		" == 0x%llx, OTG0/DIG1/HPD1 as at load (DIG1 FE bit 8 masked), underflow OTG/HUBP, flip"
+		" pending, cursor off, SMU resp 1; a line per bad second (first 32), a summary every 30 s;"
+		" no revert (variant S)\n", s, seconds, (unsigned long long)mc);
+	for (i = 1; i <= seconds && atomic_get(&sAdoptStop) == 0; i++) {
+		snooze_until(start + i * 1000000LL, B_SYSTEM_TIMEBASE);
+		bigtime_t t = system_time();
+		uint32 frame = rd(OTG0_FRAME_COUNT) & 0xffffff;
+		uint32 fps = (uint32)(((frame - frame0) & 0xffffff) * 1000000ull / (t - t0));
+		uint64 addr = (uint64)(rd(HUBP0_ADDRESS_HIGH) & 0xffff) << 32 | rd(HUBP0_ADDRESS);
+		uint64 inuse = inuse_mc();
+		uint32 otg = rd(0x14004), be = rd(0x159c8), hpd = rd(0x14f70);
+		uint32 uf = rd(OPTC0_INPUT_GLOBAL_CONTROL), hc = rd(HUBP0_DCHUBP_CNTL);
+		uint32 flip = rd(HUBP0_FLIP_CONTROL), cur = rd(CURSOR0_CONTROL), smu = rd(SMU_C2PMSG_91);
+		uint32 diff = 0, otgUf = (uf >> 10) & 1, hubpUf = (hc >> 28) & 7;
+		for (size_t r = 0; r < sizeof(kSnapRegs) / sizeof(kSnapRegs[0]); r++) {
+			uint32 m = kSnapRegs[r] == 0x1592c ? ~DIG1_FE_STEREOSYNC : ~0u;
+			diff += ((rd(kSnapRegs[r]) ^ sSnap[r]) & m) != 0;
+		}
+		bool b[] = { fps < 58 || fps > 62, addr != mc || inuse != mc,
+			!(otg & 1) || !(be & 1) || !((hpd >> 1) & 1), diff != 0, otgUf || hubpUf,
+			((flip >> 8) & 1) != 0, (cur & 1) || smu != 1 };
+		stalls += b[0];
+		moved += b[1];
+		dark += b[2];
+		differ += b[3];
+		under += b[4];	/* the status bits are sticky (no write may clear them): seconds since the first */
+		pend += b[5];
+		other += b[6];
+		if ((b[0] || b[1] || b[2] || b[3] || b[4] || b[5] || b[6]) && bad++ < 32)
+			report("%s: t+%d s BAD: %u fps, HUBP0 0x%llx inuse 0x%llx, OTG0 ctl 0x%08x DIG1 BE_EN"
+				" 0x%08x HPD1 0x%08x, %u snapshot registers differ, underflow OTG %u HUBP %u, flip"
+				" pending %u, cursor %u, SMU 0x%x\n", s, i, fps, (unsigned long long)addr,
+				(unsigned long long)inuse, otg, be, hpd, diff, otgUf, hubpUf, (flip >> 8) & 1,
+				cur & 1, smu);
+		if (i % 30 == 0 || i == seconds)
+			report("%s: t+%d s: %u fps; bad seconds: frame rate %u, address %u, off %u, differ %u,"
+				" underflow %u, flip pending %u, cursor/SMU %u; writes refused since the commit"
+				" %u\n", s, i, fps, stalls, moved, dark, differ, under, pend, other,
+				gHost.writes_dropped - dropped0);
+		frame0 = frame;
+		t0 = t;
+	}
+	bool ok = stalls + moved + dark + differ + under + pend + other == 0
+		&& gHost.writes_dropped == dropped0;
+	report("%s: %s after %d of %d s%s: frame rate outside 60 +- 2/s %u, HUBP0 not 0x%llx %u,"
+		" OTG0/DIG1 BE/HPD1 off %u, snapshot differs %u, underflow %u, flip pending %u, cursor on /"
+		" SMU not 1 %u, writes refused %u\n", s, ok ? "PASS" : "FAIL", i - 1, seconds,
+		atomic_get(&sAdoptStop) ? " (stopped: unload)" : "", stalls, (unsigned long long)mc, moved,
+		dark, differ, under, pend, other, gHost.writes_dropped - dropped0);
+	return 0;
+}
+
+static status_t
+cmd_adopt(int seconds)
+{
+	static int32 ran;
+	if (atomic_test_and_set(&ran, 1, 0) != 0)	/* the machine's sticky result would start a second sampler */
+		return B_BUSY;
+	report("--- adopt %d (P2a.2b): the graphics bring-up steps, then the sampler thread\n", seconds);
+	status_t st = rdcn_bringup(&sAdoptBu);
+	if (st != B_OK)
+		return st;
+	sAdoptSeconds = seconds;
+	sAdoptThread = spawn_kernel_thread(adopt_sampler, DRIVER_NAME " adopt sampler",
+		B_NORMAL_PRIORITY, NULL);
+	st = sAdoptThread < 0 ? sAdoptThread : resume_thread(sAdoptThread);
+	if (st != B_OK)
+		report("adopt: sampler thread not started (%s); the commit stands\n", strerror(st));
 	return st;
 }
 
 EXPORT void
 uninit_driver(void)
 {
+	if (sAdoptThread >= 0) {	/* the sampler's code is in this add-on */
+		status_t r;
+		atomic_set(&sAdoptStop, 1);
+		wait_for_thread(sAdoptThread, &r);
+	}
 	/* do not leave the PSP pointing at our ring (as P1b) */
 	if (gHost.mmio != NULL) {
 		gHost.gate = GATE_DMUB;
@@ -1726,7 +1844,7 @@ rdcn_control(void* cookie, uint32 op, void* arg, size_t len)
 				? B_BAD_ADDRESS : B_OK;
 		case VESA_GET_PRIVATE_DATA:
 		{
-			status_t st = rdcn_bringup();
+			status_t st = rdcn_bringup(&sBu);
 			return st != B_OK ? st : user_memcpy(arg, &sSharedArea, sizeof(area_id));
 		}
 		case VESA_CLONE_FRAME_BUFFER:
@@ -1798,18 +1916,20 @@ rdcn_write(void* cookie, off_t pos, const void* buf, size_t* len)
 		return B_OK;
 	}
 	int plan = strcmp(cmd, "plan") == 0 ? RUN_PLAN : strcmp(cmd, "plan-full") == 0 ? RUN_PLAN_FULL
+		: strcmp(cmd, "plan-adopt") == 0 ? RUN_PLAN_ADOPT : strncmp(cmd, "adopt ", 6) == 0 ? RUN_ADOPT
 		: strcmp(cmd, "storm") == 0 ? RUN_STORM : strncmp(cmd, "commit ", 7) == 0 ? RUN_COMMIT
 		: strncmp(cmd, "plane ", 6) == 0 ? RUN_PLANE : strncmp(cmd, "flips ", 6) == 0 ? RUN_FLIPS
 		: strncmp(cmd, "soak ", 5) == 0 ? RUN_SOAK : 0;
 	int seconds = 60;
-	if (plan >= RUN_COMMIT) {	/* "commit|plane <1..600>", "flips <5..600>", "soak <70..600>" */
+	int most = plan == RUN_ADOPT ? 3600 : 600;
+	if (plan >= RUN_COMMIT) {	/* "commit|plane <1..600>", "flips <5..600>", "soak <70..600>", "adopt <1..3600>" */
 		const char* p = strchr(cmd, ' ') + 1;
-		for (seconds = 0; *p >= '0' && *p <= '9' && seconds <= 600; p++)
+		for (seconds = 0; *p >= '0' && *p <= '9' && seconds <= most; p++)
 			seconds = seconds * 10 + *p - '0';
 		if (*p != '\0')
 			seconds = 0;
 	}
-	if (seconds < (plan == RUN_FLIPS ? 5 : plan == RUN_SOAK ? 70 : 1) || seconds > 600) {
+	if (seconds < (plan == RUN_FLIPS ? 5 : plan == RUN_SOAK ? 70 : 1) || seconds > most) {
 		*len = 0;
 		return B_BAD_VALUE;
 	}
@@ -1823,6 +1943,12 @@ rdcn_write(void* cookie, off_t pos, const void* buf, size_t* len)
 		report("%s: refused: load-time checks failed\n", cmd);
 		*len = 0;
 		return B_NOT_ALLOWED;
+	}
+	if (plan == RUN_ADOPT) {	/* the bring-up's checks step claims */
+		status_t st = cmd_adopt(seconds);
+		if (st != B_OK)
+			*len = 0;
+		return st;
 	}
 	if (!claim()) {
 		report("%s: refused: a command or the graphics bring-up already ran this boot (reboot)\n",

@@ -326,8 +326,8 @@ Convention: **A** = agent may run (build, offline checks, read-only load); **U**
 | **P1c.1a** DMUB takeover | load add-on with host + vendored `dmub_srv` only (no DC) | parity gate (7); scanout unchanged | U | M (DMCUB reset, as P1b). **DONE 2026-11-20 (V, haiku780):** 56 writes identical to P1b register-for-register and value-for-value, `dal_fw` 1, `mailbox_rdy` 1, NULL ok, QUERY_FEATURE_CAPS psr 2 replay 1, scanout gate PASS |
 | **P1c.1b** `dc_create` | on the worker, write gate allowing only `MP1_SMN_C2PMSG_67/83/91`, the 10 audio/HPD init registers of 8.1, and carve-out memory; `dc_create(&init)`; no `dc_hardware_init` | `dc != NULL`, `dce_version == DCN_VERSION_3_14`, `res_pool->pipe_count`, `stream_enc_count`, `link_count` printed; `dm_write_reg_func` blocked count == 0 except the 3 MP1 regs and the 10 of 8.1; SMU version read; link table printed (connector signal, DDC id, HPD id); scanout gate PASS; stack high-water mark reported | U (A can run it with the gate closed and see failures) | M. **First run 2026-11-20 (V, haiku780):** `dc_create` returned a `dc` in 24 ms, `dce_version` 23 (`DCN_VERSION_3_14`), `hw_internal_rev` 0xd, `res_pool` pipes 4, stream_enc 6, audio 5, clk_src 5, dpia 4; `smu_ver` 0x4c5400, dprefclk 600000 kHz, dentist_vco 2400000 kHz; stack high water 4504/131072 B; scanout gate PASS. The gate (3 regs only) refused 13 writes, all of 8.1, hence the 3+10 allowlist |
 | **P1c.1c** FPU/stack self-test | 5.3 items 2-3, no GPU writes | DML hash equal under storm; high-water mark recorded; no `atom_exec_count`; FPU site counter list | A (read-only load) | L |
-| **P1c.2a** `dc_hardware_init` dry run | `seamless_boot_edp_requested = true` (keeps the GOP pipe), `allow_seamless_boot_optimization = true`; **all writes dropped and logged** (`func`, address, value); reads real | trace saved to `docs/trace/p1c2a.txt`; user and agent review the list: nothing touching HUBP0/OTG0/DIG-BE of the lit path other than what 8.2 expects; REG_WAIT timeouts expected and counted | U | L (no writes) |
-| **P1c.2b** `dc_hardware_init` real | same flags, write gate open with a **deny list** built from 2a (HUBP0 surface address/flip, OTG0 control/timing) as an assertion; WAL of (offset, old, new) for every write | scanout gate PASS before/after (the P1a gate), picture unchanged for 60 s; `dc_dmub_srv_query_caps_cmd` result logged (`dcn31_hwseq.c:277`); trace saved | U | **H** |
+| **P1c.2a** `dc_hardware_init` dry run | `seamless_boot_edp_requested = true` (keeps the GOP pipe), `allow_seamless_boot_optimization = true`; **all writes dropped and logged** (`func`, address, value); reads real | trace saved to `docs/trace/p1c2a.txt`; user and agent review the list: nothing touching HUBP0/OTG0/DIG-BE of the lit path other than what 8.2 expects; REG_WAIT timeouts expected and counted | U | L (no writes). **DONE 2026-11-20 (V, haiku780, 70c2346, `hwinit-dry`):** 130 writes, 127 refused (GATE_DRY passes only create's 10 audio/HPD regs; DMCUB and SMU mailbox closed), 0 REG_WAIT timeouts; no writes to HUBP0, OTG0 timing, DIG1 enable, HPD1, DCCG pixel clock; 11 DMUB commands blocked; per-block table in 8.2a |
+| **P1c.2b** `dc_hardware_init` real | same flags, write gate open with a **deny list** built from 2a (HUBP0 surface address/flip, OTG0 control/timing) as an assertion; WAL of (offset, old, new) for every write | scanout gate PASS before/after (the P1a gate), picture unchanged for 60 s; `dc_dmub_srv_query_caps_cmd` result logged (`dcn31_hwseq.c:277`); trace saved | U | **H**. **DONE 2026-11-20 (V, haiku780, 9c5640e, `hwinit`):** 125 writes, 0 refused, 0 deny-list hits (13 lit-path ranges), 0 REG_WAIT timeouts, hw_init 80 ms (2a: 5.6 s of DMUB timeouts); caps psr 2 replay 1; 60 s sampling and scanout gate PASS before, after, after 60 s and after reboot. Register evidence only, nobody watched the screen; see 8.2a |
 | **P1c.3** detect + EDID | `skip_detection_link_training = true`, `dc_link_detect(link, DETECT_REASON_BOOT)` per link, `read_edid`, native mode list | link type/caps/lane count printed; EDID bytes equal what the accelerant/`listdev` shows; preferred mode 1920x1080@60; **no link training happened** (trace has no DPCD `DP_LANE_COUNT_SET`/`TRAINING_PATTERN_SET` writes); scanout unchanged | U | M-H |
 
 ### 8.1 What "dc_create is read-mostly" means (V/I)
@@ -356,6 +356,29 @@ It does not run init sequencing; links are created but **not detected** (detecti
 
 **Closed (V, P1c.1b first run 2026-11-20): the monitor is on HDMI, link 1** (enum 4, ddc 1, hpd irq 2; HPD1 sense 1, DIG1 TMDS). Link table: link 0 HDMI (enum 3, ddc 0, hpd irq 1), link 1 HDMI, links 2-3 DP, links 4-7 DPIA, link 8 virtual. `link_blank_all_dp_displays` and the destructive verify are DP-only, so an HDMI link skips both (FRL only on `IS_HDMI_FRL_CAPABLE`, `link_detection.c:979-`); the P1c.3 DP link-training concern does not apply to this monitor (I, confirm in the 2a trace).
 
+### 8.2a Results: `dc_hardware_init` 2a (dry) and 2b (real) (V, haiku780, 2026-11-20)
+
+BIOS_SCRATCH_6 ACC_MODE is not set after the GOP boot, so `bios_golden_init` and `disable_vga` run (V). Writes per block (2a; 2b is the same sequence minus 5 DMCUB WPTRs, 130 -> 125):
+
+| Block | Writes | Content |
+|---|---|---|
+| ABM | 48 | |
+| DIG/DIO | 24 | VPG mem power, `DIO_MEM_PWR_CTRL`, `DIGn_TMDS_CTL_BITS` unchanged, DP_AUX0/1/2/4 control, DPHY_RX |
+| DMCUB | 11 | inbox1 WPTR (2b: 6) |
+| SMU | 9 | 3 msgs: 0x0e/0x0f WM table addr, 0x11 `TransferTableDram2Smu` |
+| PG | 8 | `DOMAIN*_PG_CONFIG` 0 -> 1 |
+| other | 8 | VGA 6 (no change), MMHUBBUB mem pwr, `COMPBUF_RESERVED_SPACE` |
+| DCCG | 7 | no change |
+| AZ | 7 | |
+| MPC | 6 | mem pwr |
+| ODM, HUBBUB | 1 + 1 | `ODM_MEM_PWR_CTRL3`; HUBBUB |
+
+2a blocked 11 DMUB commands: 5x VBIOS `ENABLE_DISP_POWER_GATING` from `dcn10_bios_golden_init` (pipe 0 INIT, pipes 0-3 DISABLE), 4x ABM `SET_PWM_FRAC`, `QUERY_FEATURE_CAPS`, IDLE_OPT `SET_DC_POWER_STATE` D0.
+
+2b: `bios_golden_init` replaced by a logging no-op (the VBIOS power-gating commands are not sent; dropping them at the inbox does not work because DMCUB reads up to WPTR). ABM, caps and D0 commands executed. SMU received DC's watermark table (real PMFW state change until reboot). Trace pre-read is skipped for Azalia `ENDPOINT_DATA` ports (read-sensitive).
+
+Open for P1c.3: HPD1 is in the 2b deny list but detection may need HPD1 writes; whether `bios_golden_init` must ever run (option: keep it skipped for the GOP handoff).
+
 ### 8.3 Rollback
 
 Reboot. Nothing is written to disk by the add-on; the GOP framebuffer returns (V P1a/P1b: a reboot restores the VBIOS DMUB and scanout). In-session: `dcnctl restore` rewrites HUBP0 `ADDRESS_HIGH/ADDRESS`/`FLIP_CONTROL` from the WAL (P1a mechanism). Keep P1 plan 9's recovery ladder (restore address, DMUB reset and reload, `dc_hardware_init` again, reboot). No Mode1/PCI reset (wipes SBIOS state).
@@ -368,7 +391,7 @@ Reboot. Nothing is written to disk by the add-on; the GOP framebuffer returns (V
 
 | Risk | Level | Mitigation |
 |---|---|---|
-| `dcn31_init_hw` (or the link encoder `hw_init`) blanks the live external display | H | 2a dry run first; deny-list assertion; user watches; reboot. If it blanks, fall back to Option C: skip `dc_hardware_init`, run only `dc_create` + native flip (P1a) and defer DC init to P1d's full modeset |
+| `dcn31_init_hw` (or the link encoder `hw_init`) blanks the live external display | H | 2a dry run first; deny-list assertion; user watches; reboot. If it blanks, fall back to Option C: skip `dc_hardware_init`, run only `dc_create` + native flip (P1a) and defer DC init to P1d's full modeset. **2b result (V register evidence, I for the picture): did not blank with `bios_golden_init` skipped**; HUBP0, OTG0, frame counter (~60/s), DIG1 BE_EN, HPD1 unchanged for 60 s; nobody watched the screen. Residual: whether `bios_golden_init` must ever run (kept skipped for the GOP handoff) |
 | Stack depth under DML + 2.4 KiB iframe | M-H | 5.3: measure first, 128 KiB area stack, canaries, static gate |
 | SMU mailbox (`C2PMSG_67/83/91`) unresponsive or busy: 2 s per message | M | worker thread, timeout log, `smu_present=false` path (`dcn314_clk_mgr.c:847` area), only these 3 plus the 10 of 8.1 allowed in 1b |
 | `dmub_srv_hw_init` after our own P1b init, or vendored vs hand write sets differ | M | parity gate 7 before DC exists |

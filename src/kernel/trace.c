@@ -35,6 +35,20 @@ static const uint32 kSmuAllowed[] = {
 	0x10,	/* TransferTableSmu2Dram */
 };
 
+/* Non-SMU writes dc_create makes (DCN seg2 0x34C0, dcn_3_1_4_offset.h), byte offsets */
+static const uint32 kCreateAllowed[] = {
+	0x0e118,	/* AZF0ENDPOINT0_AZALIA_F0_CODEC_ENDPOINT_INDEX (dce_aud_endpoint_valid, dce_audio.c) */
+	0x0e130,	/* AZF0ENDPOINT1_AZALIA_F0_CODEC_ENDPOINT_INDEX (dce_aud_endpoint_valid, dce_audio.c) */
+	0x0e148,	/* AZF0ENDPOINT2_AZALIA_F0_CODEC_ENDPOINT_INDEX (dce_aud_endpoint_valid, dce_audio.c) */
+	0x0e160,	/* AZF0ENDPOINT3_AZALIA_F0_CODEC_ENDPOINT_INDEX (dce_aud_endpoint_valid, dce_audio.c) */
+	0x0e178,	/* AZF0ENDPOINT4_AZALIA_F0_CODEC_ENDPOINT_INDEX (dce_aud_endpoint_valid, dce_audio.c) */
+	0x176d0,	/* DC_GPIO_HPD_MASK (HPD GPIO open during link construction) */
+	0x14f60,	/* HPD0_DC_HPD_TOGGLE_FILT_CNTL (program_hpd_filter, link_factory.c) */
+	0x14f80,	/* HPD1_DC_HPD_TOGGLE_FILT_CNTL (program_hpd_filter, link_factory.c) */
+	0x14fa0,	/* HPD2_DC_HPD_TOGGLE_FILT_CNTL (program_hpd_filter, link_factory.c) */
+	0x14fe0,	/* HPD4_DC_HPD_TOGGLE_FILT_CNTL (program_hpd_filter, link_factory.c) */
+};
+
 #define TRACE_ENTRIES	32768	/* 768 KiB, allocated at the first gated stage */
 struct trace_entry {
 	uint32 seq, dword, value;
@@ -88,6 +102,9 @@ allowed(struct host* h, uint32 dword, uint32 v)
 		case GATE_SMU:
 			if (dword == C2PMSG_67)
 				return smu_allowed(v);
+			for (size_t i = 0; i < sizeof(kCreateAllowed) / sizeof(kCreateAllowed[0]); i++)
+				if (dword == kCreateAllowed[i] / 4)
+					return true;
 			return dword == C2PMSG_83 || dword == C2PMSG_91;
 		case GATE_OPEN:
 			return true;

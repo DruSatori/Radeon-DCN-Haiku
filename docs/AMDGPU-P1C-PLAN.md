@@ -88,7 +88,7 @@ Mapping to the accelerant (P2): `GET_MODE_LIST`/`GET_EDID_INFO` = `read_edid`; `
 | PSP ring, LOAD_TOC, SETUP_TMR, LOAD_IP_FW DMUB (p1b:1003-1175) | **native host** | Linux does this in `psp_hw_init`, not in DM (P1 plan 3) | stays a separate file `psp.c`; the "firmware loading phase" |
 | `dmub_srv` (create, region calc, `hw_init`, inbox/outbox ring, cmd queue) | **DC side** (vendored `dmub/src`) | `dc_dmub_srv_create(dc, dmub_srv)` wraps a `struct dmub_srv*` that DM must supply (`dc/dc_dmub_srv.c:58`, called at `amdgpu_dm/amdgpu_dm_dmub.c:316`); DC dereferences it in `dcn31_init_hw` (`dcn31_hwseq.c:277`) | P1b's hand-written regions/hw_init/submit (p1b:700-760, 1237-1400) become `radeon_dcnctl dmub-null`, a no-DC smoke tool, and the parity reference (section 7) |
 | HUBP surface flip | **DC** via `dc_update_planes_and_stream` (flip_addr update) | DC caches `pipe_ctx`/plane address; a native write behind its back is reverted by the next update (I) | P1a code kept as `backend/native` `set_surface` and as the `dcnctl flip` tool; P1d parity test: DC's flip writes equal P1a's (HIGH then LOW, `p1a` section 6.2) |
-| SMU mailbox (`MP1_SMN_C2PMSG_67/83/91`) | **DC** (`dc/clk_mgr/dcn314/dcn314_smu.c:135-141`) | clk_mgr owns it | host write gate allowlists exactly these 3 registers in P1c.1b |
+| SMU mailbox (`MP1_SMN_C2PMSG_67/83/91`) | **DC** (`dc/clk_mgr/dcn314/dcn314_smu.c:135-141`) | clk_mgr owns it | host write gate allowlists these 3 registers plus the 10 `dc_create` init writes (8.1) in P1c.1b |
 | VBIOS image | native host reads, DC parses | `bp_init_data.bios` takes the pointer (`dc/core/dc.c:1112`) | none needed |
 
 ### 1.4 How a native backend replaces DC
@@ -323,8 +323,8 @@ Convention: **A** = agent may run (build, offline checks, read-only load); **U**
 | Step | What | Exit criterion | Who | Risk |
 |---|---|---|---|---|
 | **P1c.0** offline | vendor `upstream/` + regs, overlay, single-ASIC transform, shim, dm-lite stubs, host refactor of P1b; cross-build `radeon_dcn`; parity-build P1b with R1 | (a) builds with `-Werror` for our code; (b) undefined symbols of `libdc.a` == `tools/expected-undefs.txt` (101) before dm-lite and **0** after, all remaining undefined are `_KERNEL_` exports; (c) `-mgeneral-regs-only` build of the 174 files succeeds; (d) licence gate 0 offenders (allowlist: 2 Keith Packard files); (e) stack gate (frames, static depth); (f) register-offset audit (4.2); (g) P1b cross-build reproduces the box build's ELF shape | A | L |
-| **P1c.1a** DMUB takeover | load add-on with host + vendored `dmub_srv` only (no DC) | parity gate (7); scanout unchanged | U | M (DMCUB reset, as P1b) |
-| **P1c.1b** `dc_create` | on the worker, write gate allowing only `MP1_SMN_C2PMSG_67/83/91` and carve-out memory; `dc_create(&init)`; no `dc_hardware_init` | `dc != NULL`, `dce_version == DCN_VERSION_3_14`, `res_pool->pipe_count`, `stream_enc_count`, `link_count` printed; `dm_write_reg_func` blocked count == 0 except the 3 MP1 regs; SMU version read; link table printed (connector signal, DDC id, HPD id); scanout gate PASS; stack high-water mark reported | U (A can run it with the gate closed and see failures) | M |
+| **P1c.1a** DMUB takeover | load add-on with host + vendored `dmub_srv` only (no DC) | parity gate (7); scanout unchanged | U | M (DMCUB reset, as P1b). **DONE 2026-11-20 (V, haiku780):** 56 writes identical to P1b register-for-register and value-for-value, `dal_fw` 1, `mailbox_rdy` 1, NULL ok, QUERY_FEATURE_CAPS psr 2 replay 1, scanout gate PASS |
+| **P1c.1b** `dc_create` | on the worker, write gate allowing only `MP1_SMN_C2PMSG_67/83/91`, the 10 audio/HPD init registers of 8.1, and carve-out memory; `dc_create(&init)`; no `dc_hardware_init` | `dc != NULL`, `dce_version == DCN_VERSION_3_14`, `res_pool->pipe_count`, `stream_enc_count`, `link_count` printed; `dm_write_reg_func` blocked count == 0 except the 3 MP1 regs and the 10 of 8.1; SMU version read; link table printed (connector signal, DDC id, HPD id); scanout gate PASS; stack high-water mark reported | U (A can run it with the gate closed and see failures) | M. **First run 2026-11-20 (V, haiku780):** `dc_create` returned a `dc` in 24 ms, `dce_version` 23 (`DCN_VERSION_3_14`), `hw_internal_rev` 0xd, `res_pool` pipes 4, stream_enc 6, audio 5, clk_src 5, dpia 4; `smu_ver` 0x4c5400, dprefclk 600000 kHz, dentist_vco 2400000 kHz; stack high water 4504/131072 B; scanout gate PASS. The gate (3 regs only) refused 13 writes, all of 8.1, hence the 3+10 allowlist |
 | **P1c.1c** FPU/stack self-test | 5.3 items 2-3, no GPU writes | DML hash equal under storm; high-water mark recorded; no `atom_exec_count`; FPU site counter list | A (read-only load) | L |
 | **P1c.2a** `dc_hardware_init` dry run | `seamless_boot_edp_requested = true` (keeps the GOP pipe), `allow_seamless_boot_optimization = true`; **all writes dropped and logged** (`func`, address, value); reads real | trace saved to `docs/trace/p1c2a.txt`; user and agent review the list: nothing touching HUBP0/OTG0/DIG-BE of the lit path other than what 8.2 expects; REG_WAIT timeouts expected and counted | U | L (no writes) |
 | **P1c.2b** `dc_hardware_init` real | same flags, write gate open with a **deny list** built from 2a (HUBP0 surface address/flip, OTG0 control/timing) as an assertion; WAL of (offset, old, new) for every write | scanout gate PASS before/after (the P1a gate), picture unchanged for 60 s; `dc_dmub_srv_query_caps_cmd` result logged (`dcn31_hwseq.c:277`); trace saved | U | **H** |
@@ -332,7 +332,15 @@ Convention: **A** = agent may run (build, offline checks, read-only load); **U**
 
 ### 8.1 What "dc_create is read-mostly" means (V/I)
 
-`dc_create` builds the resource pool and clk_mgr from register reads, one SMU transaction (version, tables via the carve-out; `dcn314_clk_mgr.c:819,831`), and parses the VBIOS. It does not run init sequencing; links are created but **not detected** (detection happens later, `amdgpu_dm.c:2599`). So `link_blank_all_dp_displays`, which skips links with `local_sink == NULL` (`dc/link/link_dpms.c:85-88`), is a no-op during `dc_hardware_init` as long as detection has not run, which keeps the DP sink from being powered down by init (V reading, I for runtime).
+`dc_create` builds the resource pool and clk_mgr from register reads, one SMU transaction (version, tables via the carve-out; `dcn314_clk_mgr.c:819,831`), and parses the VBIOS. It is **not write-free** (V, P1c.1b first run, 13 writes refused by the gate): besides the 3 MP1 SMU mailbox registers it writes 10 registers, none in HUBP/OTG/DIG (user decision 2026-11-20: allowlisted in P1c.1b):
+
+| Registers (BAR5 byte offset) | Value | Writer |
+|---|---|---|
+| `AZF0ENDPOINT0..4_AZALIA_F0_CODEC_ENDPOINT_INDEX` (0x0e118, 0x0e130, 0x0e148, 0x0e160, 0x0e178) | 0x56 | `dce_aud_endpoint_valid` (audio pool construction) |
+| `DC_GPIO_HPD_MASK` (0x176d0), 4 writes | 0x44440440 | HPD GPIO open in link construction |
+| `HPD0/1/2/4_DC_HPD_TOGGLE_FILT_CNTL` (0x14f60, 0x14f80 = 0x00a00032; 0x14fa0, 0x14fe0 = 0x00000008) | as listed | `program_hpd_filter` (`link_factory.c:874`) |
+
+It does not run init sequencing; links are created but **not detected** (detection happens later, `amdgpu_dm.c:2599`). So `link_blank_all_dp_displays`, which skips links with `local_sink == NULL` (`dc/link/link_dpms.c:85-88`), is a no-op during `dc_hardware_init` as long as detection has not run, which keeps the DP sink from being powered down by init (V reading, I for runtime).
 
 ### 8.2 Seamless boot on dcn31x, exactly (V)
 
@@ -346,7 +354,7 @@ Convention: **A** = agent may run (build, offline checks, read-only load); **U**
 | Detection | `verify_link_capability_destructive` **trains the link** for DP unless `debug.skip_detection_link_training` or embedded signal (`dc/link/link_detection.c:946-966, 1006-1012`; flag `dc/dc.h:1156`) | set the flag in P1c.3 |
 | eDP-only path | `dce110_hwseq.c:2101` `can_apply_edp_fast_boot` | not used on DCN |
 
-**Open item (U):** the monitor's connector type. `link_blank_all_dp_displays` and the destructive verify are DP-only; an HDMI link skips both (FRL only on `IS_HDMI_FRL_CAPABLE`, `link_detection.c:979-`). The P1c.1b link table plus the DIG BE registers answer it.
+**Closed (V, P1c.1b first run 2026-11-20): the monitor is on HDMI, link 1** (enum 4, ddc 1, hpd irq 2; HPD1 sense 1, DIG1 TMDS). Link table: link 0 HDMI (enum 3, ddc 0, hpd irq 1), link 1 HDMI, links 2-3 DP, links 4-7 DPIA, link 8 virtual. `link_blank_all_dp_displays` and the destructive verify are DP-only, so an HDMI link skips both (FRL only on `IS_HDMI_FRL_CAPABLE`, `link_detection.c:979-`); the P1c.3 DP link-training concern does not apply to this monitor (I, confirm in the 2a trace).
 
 ### 8.3 Rollback
 
@@ -354,7 +362,7 @@ Reboot. Nothing is written to disk by the add-on; the GOP framebuffer returns (V
 
 ### 8.4 Write gate and trace (host, `src/kernel/trace.c`, about 120 lines)
 
-`wr32(h, dword, val, func)` checks the **stage allowlist** (`P1c.1b`: 3 MP1 regs; `2a`: none; `2b`: all except the deny list, which asserts), verifies the device-alive and all-ones rule (P1 plan 9), logs `(seq, func, dword, value)` to a 1 MiB in-memory ring readable through `/dev/misc/radeon_dcn` and to `dprintf` when the stage asks, and writes the old value to the WAL. Dropped writes in 2a return as if done and are counted. This is also the "DC as oracle" recorder (1.5).
+`wr32(h, dword, val, func)` checks the **stage allowlist** (`P1c.1b`: 3 MP1 regs + 10 audio/HPD regs of 8.1; `2a`: none; `2b`: all except the deny list, which asserts), verifies the device-alive and all-ones rule (P1 plan 9), logs `(seq, func, dword, value)` to a 1 MiB in-memory ring readable through `/dev/misc/radeon_dcn` and to `dprintf` when the stage asks, and writes the old value to the WAL. Dropped writes in 2a return as if done and are counted. This is also the "DC as oracle" recorder (1.5).
 
 ## 9. Risks, sizes, open decisions
 
@@ -362,7 +370,7 @@ Reboot. Nothing is written to disk by the add-on; the GOP framebuffer returns (V
 |---|---|---|
 | `dcn31_init_hw` (or the link encoder `hw_init`) blanks the live external display | H | 2a dry run first; deny-list assertion; user watches; reboot. If it blanks, fall back to Option C: skip `dc_hardware_init`, run only `dc_create` + native flip (P1a) and defer DC init to P1d's full modeset |
 | Stack depth under DML + 2.4 KiB iframe | M-H | 5.3: measure first, 128 KiB area stack, canaries, static gate |
-| SMU mailbox (`C2PMSG_67/83/91`) unresponsive or busy: 2 s per message | M | worker thread, timeout log, `smu_present=false` path (`dcn314_clk_mgr.c:847` area), only these registers allowed in 1b |
+| SMU mailbox (`C2PMSG_67/83/91`) unresponsive or busy: 2 s per message | M | worker thread, timeout log, `smu_present=false` path (`dcn314_clk_mgr.c:847` area), only these 3 plus the 10 of 8.1 allowed in 1b |
 | `dmub_srv_hw_init` after our own P1b init, or vendored vs hand write sets differ | M | parity gate 7 before DC exists |
 | `WARN_ON`/`ASSERT`/stubs hide a real fault | M | every one logs and counts; P1c exit requires an empty "unexpected" list |
 | Heap: 3.06 MB `struct dc`, 405 KB `dc_state` copies | L-M | area-backed allocations above 64 KiB; allocation counter |
@@ -371,7 +379,7 @@ Reboot. Nothing is written to disk by the add-on; the GOP framebuffer returns (V
 | Licence: Keith Packard notice, `dmub_abm_cacp` | L | 2.2 |
 | Linux rebase churn | L | scripted transform, 8 sites, manifest diff report |
 
-**Decisions needed from the user:** (1) fetch-at-configure for the 37 register headers (recommended) or commit them (5 MB in git); (2) permission to `apt install` the cross compiler in WSL (R1); (3) the monitor's connector type (read from 1b); (4) OK for P1c.2b to run with the unconditional `seamless_boot_edp_requested` even though the sink is not eDP (the alternative is to skip `dc_hardware_init` until P1d).
+**Decisions needed from the user:** (1) fetch-at-configure for the 37 register headers (recommended) or commit them (5 MB in git); (2) permission to `apt install` the cross compiler in WSL (R1); (3) ~~the monitor's connector type~~ answered by 1b: HDMI link 1; (4) OK for P1c.2b to run with the unconditional `seamless_boot_edp_requested` even though the sink is not eDP (the alternative is to skip `dc_hardware_init` until P1d).
 
 ## 10. Native path notes (the P1c work as a spec for a native backend)
 

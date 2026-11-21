@@ -3,7 +3,7 @@
 Marks: **V** = verified (source line, command output, or hardware result). **I** = inference.
 Paths: `ours` = this repo (`p1c-dc` @ 3752ad4). `Haiku` = the Renku/Haiku tree in WSL `~/renku/Source` (app_server files read at `origin/main` e9cb87f8c3 of 2026-11-21; driver and accelerant files read in the working branch `hyperv/acpi-gicc-gicr`). The paths are the same as in github.com/haiku/haiku (I: that site was not fetched). `box` = `ssh haiku780` (Haiku hrev60107+618, built 2026-11-13; read-only use only).
 Inputs: `AMDGPU-P1-PLAN.md` (9, 11), `AMDGPU-P1D-PLAN.md` (7.1-7.3, 6.3, 8e), `include/dcn_backend.h`, `src/kernel/{host,trace,scanout}.c`, `backend/dc/dc_backend.c`, `meson.build`, `tools/`.
-Status (2026-11-21): **P2a.0-P2a.4 done on the box (results in 5a-5d); P2a.5 next.** Start state before P2a: P1d done on hardware (seamless adopt of the GOP-lit 1920x1080@60 HDMI pipe, plane on our buffer, vsync flips, 10 min soak, no blink). No ioctl layer, no accelerant, no node under `/dev/graphics`.
+Status (2026-11-21): **P2a.0-P2a.5 done on the box (results in 5a-5e); P2a.6 next.** Start state before P2a: P1d done on hardware (seamless adopt of the GOP-lit 1920x1080@60 HDMI pipe, plane on our buffer, vsync flips, 10 min soak, no blink). No ioctl layer, no accelerant, no node under `/dev/graphics`.
 
 ## 0. Summary and recommendations
 
@@ -220,8 +220,8 @@ Disk: the box boot volume is 1.0 GiB, 353.7 MiB free (V `df`). The add-on, accel
 | **P2a.2b** real `adopt` command (variant S) (**DONE**, 5b) | new text command `adopt <s>`: `detect` bring-up, then `set_mode(ADOPT, plane on the GOP surface, NO_CRC)` under `GATE_COMMIT`, then background sampler for `<s>` s; **the normal desktop (framebuffer driver, app_server running) stays live** | user: no blink, desktop unchanged and live (drag windows, open a video) for 30 min; hard-deny 0; underflow 0; frame rate 60 +- 2; SMU resp 1; then the **load test** (all CPUs busy plus a memory-bandwidth hog; UMA carve-out is system DRAM, I) with underflow counters; scanout gate PASS | U | **M-H** (first plane commit under a live app_server; same-address plane) | reboot | ~80 |
 | **P2a.3** fault injection through the real path (**DONE**, 5c) | ioctl trigger live; settings `fail_at = dmub, create, hwinit, detect, commit` one boot each; **the accelerant is `framebuffer.accelerant` selected by signature** | each boot: bring-up returns the error, app_server falls back to `framebuffer` (the log shows both signature lines), desktop up, picture intact, trace shows no write after the failing step (`commit`: refused after the abort) ; also `disabled true` boot: no node; fail-safe video boot: our node never opened | U (light) | M | remove setting, reboot | ~0 |
 | **P2a.4** first real start, `framebuffer.accelerant` (**DONE**, 5d) | no failure injection; signature `framebuffer.accelerant`; bring-up at `VESA_GET_PRIVATE_DATA`; app_server draws into our cloned area (variant S) | desktop up; syslog `desktop is composited` + `paced by a timer` (as today); `OTG0`/`HUBP0`/DIG snapshot equal to load, sampler PASS; **user checks**: no blink at app_server start, a gradient strip and the colour patches look as before (FMT dither, colour range), WebPositive/video playback; `killall app_server` twice: restarts, no second bring-up (state UP); 3 reboots; one fail-safe video boot | U | **M** | remove link, reboot; fail-safe boot | ~0 |
-| **P2a.5** `radeon_dcn.accelerant` + retrace (**NEXT**) | build the accelerant (3.1, 3.2) and the poller (3.5); signature `radeon_dcn.accelerant`; install loose, create the accelerants dir | desktop up; syslog `compositor paced by the vertical retrace`; mode list 1 entry, `GET_EDID_INFO` returns the sink EDID (Screen panel shows it); retrace period 16.67 ms +- 0.3 over 10 min (a log in the poller); poller CPU < 1%; a missing/corrupt accelerant falls back (test once with the file removed, then with a copy that returns B_ERROR in init) | A (build), U (run) | M | switch signature back or delete the file, reboot | ~400 (350 accelerant + 60 poller, + Meson/sysroot 30) |
-| **P2a.6** soak, packaging, exit | 1 h normal use incl. video and window dragging, 30 min under CPU/memory load, 3 cold boots from the **package** install; `radeon_dcn` and firmware `.hpkg` built | **P2a exit:** underflow 0, sampler PASS, no KDL, no visible artefact, app_server restart and fail-safe boot both work, package installs and boots without the loose files | U | M | remove package, reboot | ~60 (recipe) |
+| **P2a.5** `radeon_dcn.accelerant` + retrace (**DONE**, 5e) | build the accelerant (3.1, 3.2) and the poller (3.5); signature `radeon_dcn.accelerant`; install loose, create the accelerants dir | desktop up; syslog `compositor paced by the vertical retrace`; mode list 1 entry, `GET_EDID_INFO` returns the sink EDID (Screen panel shows it); retrace period 16.67 ms +- 0.3 over 10 min (a log in the poller); poller CPU < 1%; a missing/corrupt accelerant falls back (test once with the file removed, then with a copy that returns B_ERROR in init) | A (build), U (run) | M | switch signature back or delete the file, reboot | ~400 (350 accelerant + 60 poller, + Meson/sysroot 30) |
+| **P2a.6** soak, packaging, exit (**NEXT**) | 1 h normal use incl. video and window dragging, 30 min under CPU/memory load, 3 cold boots from the **package** install; `radeon_dcn` and firmware `.hpkg` built | **P2a exit:** underflow 0, sampler PASS, no KDL, no visible artefact, app_server restart and fail-safe boot both work, package installs and boots without the loose files | U | M | remove package, reboot | ~60 (recipe) |
 | **P2a.7** (optional) own buffer, variant A | `scanout_buffer`/`scanout_fill` at 32 MiB, GOP copy (with `movntdqa` read), `frame_buffer_update`, `revert` ioctl, `set_surface` once | no blink, copy under 1 s or a black frame accepted; KDL visible; fail-safe boot still shows a picture; revert works | U | H | revert, reboot | ~150 |
 
 Risk labels: L no write or only proven writes; M proven writes in a new setting; H first time on this path.
@@ -400,6 +400,109 @@ The settings file holds one comment line (no `stop_after`, no `fail_at`); the no
 ### Box state after P2a.4
 
 Bring-up enabled (settings file: a comment line only). Backups on the box: `~/radeon_dcn.settings.orig` and `~/radeon_dcn.settings.p2a3`. Recovery as in section 4.3, now with the toggle note above.
+
+## 5e. Results: P2a.5 (V, `ssh haiku780`, `p1c-dc` @ 3a9f1eb, 2026-11-21)
+
+Logs (agent scratchpad): `p2a5_boot1.txt` (first start, 15:47), `p2a5_poller10.txt` (10 min poller log, captured 15:58), `p2a5_fb_missing.txt` (15:59), `p2a5_fb_corrupt.txt` (16:00:00), `p2a5_fb_initfail.txt` (16:00:43). Committed excerpt: `docs/trace/p2a5-accelerant.txt`. The user watched the boots (U). Not in any saved file, so session observations: the file hashes, the on-box selftest lines, the final restore boot (16:01), and everything marked U.
+
+### What was built
+
+Commit 3a9f1eb (`git show --stat`: 6 files, 536 insertions, 12 deletions):
+
+| File | Change | Content |
+|---|---|---|
+| `src/accelerant/accelerant.c` | +244 | `radeon_dcn.accelerant`, C, one file, MIT notices of the framebuffer accelerant kept; the hook set of 3.2 (one mode, device info, sink EDID, retrace semaphore, strict pixel-clock limits) |
+| `src/kernel/host.c` | +244 / -7 | signature switch, shared-info fill (live timing, name, VRAM size, EDID check), `RDCN_GET_RETRACE_SEM`, the poller thread with its statistics and log, the period selftest, poller stop at unload. The poller block alone is lines 1818-2011 (about 194 lines) |
+| `include/rdcn_ioctl.h` | +20 | `RDCN_ACCELERANT_NAME`, `RDCN_GET_RETRACE_SEM` |
+| `meson.build`, `tools/link_addon.py`, `tools/sync_haiku_sysroot.sh` | +20/-1, +6/-2, +2/-2 | user-space target linked against the box's `libroot.so` (`--user` keeps its DT_NEEDED); `libroot.so` added to the sysroot scp |
+
+**Size: about 540 lines against the plan's ~400** (350 accelerant + 60 poller + 30 build): the accelerant came in 106 lines under (244 against 350), the kernel side about 3 times over (the plan's 60 for the poller did not count the statistics, the log, the selftest, the semaphore lifetime and the shared-info fill).
+
+Setting `framebuffer_accelerant true` switches the signature back to `framebuffer.accelerant` (the P2a.4 stage-1 behaviour): a recovery lever that needs no rebuild.
+
+### Deviations from the plan (3.1, 3.2, 3.5)
+
+| Plan | Built | Why (I: from the code, not tested against the alternative) |
+|---|---|---|
+| 3.5: `set_sem_owner(sem, caller team)` on every `RDCN_GET_RETRACE_SEM` | the semaphore is created, and its owner set, **only when none is alive**; a later caller (a clone) gets the same id, owner unchanged | a team's semaphores die with it: the first app_server owns it, a restarted app_server (new team) finds it dead and gets a fresh one, a client clone cannot move it to a team that may exit first |
+| 3.5: semaphore created at the end of bring-up | created at the first `RDCN_GET_RETRACE_SEM` (needs state UP, else `B_NO_INIT`) | it needs the caller's team (above) |
+| 3.5: sleep to about 14 ms, then poll every 250 us | sleep 85 % of the nominal frame (14.17 ms), then poll every 250 us; 10 ms polls when the counter has not moved for 100 ms | the same idea, scaled to the nominal period (16666666 ns from the live timing) |
+| 3.2: `INIT_ACCELERANT` clones the frame buffer | only the primary does (`VESA_CLONE_FRAME_BUFFER`); a clone has `frame_buffer` NULL | open item 1 |
+| 3.1: `license_gate.sh` must see the grant | `tools/license_gate.sh` is tracked and unchanged by the commit; `check_build.sh` runs it over `src` and `include`, so `accelerant.c` and `rdcn_ioctl.h` are covered | implementer-reported (build session): `license_gate: 733 file(s) checked, 2 allowlisted, 0 offender(s)`; not re-run for this note |
+| exit: "a copy that returns B_ERROR in init" | replaced by `fail_at checks` with our accelerant installed (fallback 3 below) | the failing init is reached through the real code path of our accelerant; the plan's wording needed a purpose-built bad binary |
+
+### P2a.5 first start (DONE)
+
+The settings file holds one comment line; the node line reads `signature radeon_dcn.accelerant ... settings: fail_at -, stop_after commit`. Installed 15:4x: driver md5 a36500b3..., accelerant md5 6aaf3314..., accelerant at `/boot/system/non-packaged/add-ons/accelerants/radeon_dcn.accelerant`, mode 555 (session).
+
+| Item | Result |
+|---|---|
+| app_server path | `radeon_dcn: acc: radeon_dcn.accelerant`, **no `framebuffer: acc:` line after it**; `retrace: semaphore 916 for team 140`; poller started, nominal 16666666 ns; **`app_server: compositor paced by the vertical retrace`**. The lines before the first `acc:` line in the saved syslog excerpt (the older `paced by a timer` pair, two more node lines) are earlier boots (I: the file does not label them) |
+| Bring-up | `UP (No error) after 699092 us`, **0.70 s** as in P2a.4 (0.69-0.70 s); **665 writes done, 0 refused**, hard-deny 0 in both parts, lit path clean, `scanout gate after: PASS`, stack high water 5864 of 131072 B |
+| Shared info | 1920x1080, 142380 kHz; `EDID boot EDID = the sink's (product, serial)`: the loader's decoded EDID is published only because its product and serial equal the sink's raw EDID (there is no kernel decoder, so this is the whole check) |
+| User | **no blink at app_server start, windows drag smoothly, Screen preferences shows "Kiwi" 1920x1080 and "Radeon 780M"** (U). Whether the panel showed the full device-info string `Radeon 780M (DCN 3.1.4)` is not recorded |
+| On-box selftest | bring-up state machine **19 cases PASS**; retrace period statistics **PASS** (synthetic edges, mean 16667333 ns) (session) |
+
+### Retrace poller, 10 min
+
+Ten 60 s windows after the first start, the desktop in normal use (whether anything heavy ran during them is not recorded):
+
+| Item | Result |
+|---|---|
+| Frames | **36009**, every window 3600-3601, 60.000-60.001 fps; **missed 0** in every window and in total |
+| Period | total mean **16666532 ns** against nominal 16666666 ns (-134 ns); window means 16666164-16666622 ns; limit +-300000 ns; every window `ok`, `windows 10, bad 0: PASS` |
+| Underflow | **OTG 0, HUBP 0** in all ten windows. The flags are sticky and the poller does not clear them (I: the bring-up does), so the last window covers the whole run |
+| CPU of the poller thread | **0.8198-0.8442 %** per window (limit 1 %): a slight rise over the first 7 windows, flat at 0.84 % after. The poller's own thread only, not app_server's wakeups |
+| Wakeups (the semaphore had a waiter) | 595, 657, then 388-402 per window: app_server waits on the retrace only when it has work, about 11 % of the frames |
+| Per-edge min..max | 15227-18203 us in windows 1, 3 and 10, 16016-17293 us in window 2, 16.5-16.9 ms in the others. It includes poll quantisation, sleep overshoot and scheduling, so **a single edge can be seen up to about 1.5 ms off**; the means are exact over the window. Information only, the exit does not use it |
+
+### Fallback boots (DONE)
+
+All three reached the desktop with no problems (U). Each was one boot, then the good state was restored.
+
+| Boot | Evidence | Result |
+|---|---|---|
+| 1. Accelerant file removed | `ls` confirms the file is absent; syslog: `radeon_dcn: acc: radeon_dcn.accelerant`, then `framebuffer: acc: framebuffer.accelerant`, `desktop is composited`, `paced by a timer` | app_server asked our node, could not load the add-on, moved on to `framebuffer`. No bring-up line saved (I: none ran, the bring-up starts in the accelerant's init, which never ran) |
+| 2. Corrupt copy (`head -c 2000` of the good file) | `ls` shows the file; **no log lines**: the syslog of that boot was lost to rotation, so the logs do not show which accelerant app_server ran | desktop, app_server, Tracker and Deskbar up (U). **The fallback itself is not evidenced**, only the outcome. No bring-up line saved |
+| 3. `fail_at checks`, our accelerant installed | `bring-up: FAILED, sticky until reboot (General system error) after 2856 us; writes done 0 refused 0`; syslog: `acc: radeon_dcn.accelerant`, then `framebuffer: acc: framebuffer.accelerant`, `paced by a timer` | our init failed on the first `VESA_GET_PRIVATE_DATA`, app_server fell back, **0 writes**, the GOP picture untouched |
+
+Restored: good accelerant copy back (md5 6aaf3314...), settings back to the comment line. The boot at 16:01: `UP after 692160 us`, `paced by the vertical retrace` (session). Backups on the box: `~/radeon_dcn.accelerant.good`, `~/radeon_dcn.settings.p2a4`.
+
+### Evidence limits
+
+- Fallback 2 has no log at all (rotation); fallbacks 1 and 3 rest on the order of two `acc:` lines. Boots 1 and 2 test app_server's loader, not our code; boot 3 tests our init failure path.
+- The poller log and the 0.82-0.84 % figure come from one boot, once, with the desktop in normal use and no load run. R3 (real-desktop load) is still owed 30 min in P2a.6.
+- The selftest lines, the hashes and the 16:01 restore boot are not in saved files (session).
+- Build gates for 3a9f1eb are implementer-reported (build session), not re-run for this note: `license_gate: 733 file(s) checked, 2 allowlisted, 0 offender(s)` (covers `src/` and `include/`) and `check_build: ALL PASS` (the new kernel undefineds `get_sem_count`, `release_sem_etc`, `set_sem_owner`, `_get_thread_info` are all `_KERNEL_` exports). The accelerant's undefined symbols against `libroot.so` were checked by hand (`__ioctl`, `clone_area`, `close`, `delete_area`, `open`, `strlcat`, `strlcpy`).
+- The accelerant has no SONAME and no init symbol and loaded fine (the boot worked); not looked at further.
+- `killall app_server` with the new accelerant was **not** run. It exercises the changed semaphore-owner path (a restarted app_server gets a fresh semaphore; the poller reads the id on every edge).
+
+### P2a.5 against the section 5 exit
+
+| Criterion | Result |
+|---|---|
+| Desktop up; syslog `compositor paced by the vertical retrace` | **met** (first start; the 16:01 restore boot too, session) |
+| Mode list 1 entry; `GET_EDID_INFO` returns the sink EDID (Screen panel shows it) | **met**: the EDID check passed (product and serial equal the sink's), the Screen panel showed the monitor name and 1920x1080 (U). The one-entry list is by the code (`rdcn_mode_count` returns 1), not enumerated on the box |
+| Retrace period 16.67 ms +- 0.3 over 10 min (poller log) | **met**: mean 16666532 ns, 10 of 10 windows, 0 missed frames, underflow 0 |
+| Poller CPU < 1 % | **met, with little margin**: 0.82-0.84 % (open item 2) |
+| Missing / corrupt accelerant falls back (file removed; a copy that returns B_ERROR in init) | **met with two changes**: removed file met (log); the corrupt copy reached the desktop (U) but no log shows the fallback; the B_ERROR copy is replaced by `fail_at checks` (log, 0 writes) |
+| Carried from P2a.4: the time-series sampler term | **partly met**: frame rate and underflow are now a 10 min series (poller log). The HUBP0 address is not in the poller log, so the address term stays with the P2a.6 exit (the sampler is a text command, exclusive with the graphics path, section 7 item 4) |
+
+**P2a.5 exit met.** Terms still carried to P2a.6: the gradient strip and video playback (5d), the 30 min load run and the 1 h soak, `killall app_server` with the new accelerant, the package install. **P2a.6 is next.** R1 holds: the first ioctl is held 0.70 s, as before.
+
+### Open items after P2a.5 (none blocks P2a.6)
+
+1. **Clone has no frame buffer.** A clone (for example a `BWindowScreen` client) never maps the frame buffer, so `frame_buffer` is NULL for it. app_server uses the primary; no client was run. Decide in P2b or on first need.
+2. **Poller CPU 0.82-0.84 % of the 1 % limit.** Coarser polling after the 85 % sleep would lower it, at the cost of a later edge timestamp (up to the poll step); the per-edge spread is already up to 1.5 ms in some windows. P1e (the vblank IRQ) removes the thread; until then keep it unless the P2a.6 load run pushes it past 1 %.
+3. **`GET_PIXEL_CLOCK_LIMITS` is strict**: `B_BAD_VALUE` for any total other than the live one (as designed, 3.2). The Screen panel showed no complaint (U); revisit when P2b lists more modes.
+4. **EDID is the loader's decoded boot EDID**, published only if product and serial match the sink's raw EDID. Nothing else is compared (no kernel EDID decoder).
+5. **No `check_build.sh` gate for the accelerant's undefined symbols against `libroot.so`** (checked by hand only, see evidence limits): add one.
+6. **Fallback 2 (corrupt file) has no log.** Repeat once and read the syslog before the next reboot if the evidence is wanted.
+7. **Per-edge spread** (up to about 1.5 ms off in some windows): cause not investigated (I: scheduling or the 250 us step).
+
+### Box state after P2a.5
+
+`radeon_dcn.accelerant` (good copy) installed, settings a comment line only, bring-up enabled; the desktop is paced by the vertical retrace. Recovery as in section 4.3; to return to stage 1 without removing the file, set `framebuffer_accelerant true` in the settings file and reboot. Backups on the box: `~/radeon_dcn.accelerant.good`, `~/radeon_dcn.settings.p2a4`, and those of 5d.
 
 ## 6. Risks and open questions
 

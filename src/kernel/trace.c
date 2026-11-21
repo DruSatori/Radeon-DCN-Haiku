@@ -50,10 +50,60 @@ static const uint32 kCreateAllowed[] = {
 	0x14fe0,	/* HPD4_DC_HPD_TOGGLE_FILT_CNTL (program_hpd_filter, link_factory.c) */
 };
 
+/*
+ * P1c.2b deny list: the lit path (GOP pipe 0 -> OTG0 -> DIG1 -> PHY B, HDMI
+ * link 1, HPD1). A write here under GATE_OPEN is refused and reported: it is
+ * an assertion (P1c.2a saw none). Byte offsets, inclusive, from
+ * dcn_3_1_4_offset.h (seg1 0xc0, seg2 0x34c0).
+ */
+static const struct { uint32 first, last; const char* what; } kDeny[] = {
+	{ 0x00500, 0x0050c, "DCCG OTG0_PIXEL_RATE_CNTL, DP_DTO0_PHASE/MODULO, OTG0_PHYPLL_PIXEL_RATE_CNTL" },
+	{ 0x0d44c, 0x0d44c, "DCCG PHYBSYMCLK_CLOCK_CNTL" },
+	{ 0x0ea94, 0x0eaf0, "HUBP0 (DCSURF config .. DCHUBP_CNTL .. MEASURE_WIN)" },
+	{ 0x0eb1c, 0x0eca0, "HUBPREQ0 (surface pitch/address, FLIP_CONTROL, EARLIEST_INUSE)" },
+	{ 0x13e28, 0x13e44, "ODM0 (OPTC0 input/data source)" },
+	{ 0x13fa8, 0x14184, "OTG0 (H/V total/blank/sync, OTG_CONTROL, OTG_MASTER_EN, update lock)" },
+	{ 0x14f14, 0x14f14, "DIO_LINKB_CNTL" },
+	{ 0x14f70, 0x14f80, "HPD1_DC_HPD_*" },
+	{ 0x1592c, 0x1592c, "DIG1_DIG_FE_CNTL" },
+	{ 0x159c4, 0x159c8, "DIG1_DIG_BE_CNTL, DIG1_DIG_BE_EN_CNTL" },
+	{ 0x15a98, 0x15a98, "DIG1_FORCE_DIG_DISABLE" },
+	{ 0x174bc, 0x174c0, "UNIPHYB_LINK_CNTL, UNIPHYB_CHANNEL_XBAR_CNTL" },
+	{ 0x17b00, 0x17be4, "DCIO_UNIPHY1 (PHY B transmitter macro)" },
+};
+static uint32 sDenyHits;
+
+static const char*
+denied(uint32 dword)
+{
+	for (size_t i = 0; i < sizeof(kDeny) / sizeof(kDeny[0]); i++)
+		if (dword >= kDeny[i].first / 4 && dword <= kDeny[i].last / 4)
+			return kDeny[i].what;
+	return NULL;
+}
+
+uint32
+trace_deny_hits(void)
+{
+	return sDenyHits;
+}
+
+/*
+ * Indexed data ports whose read is a codec access (AZF0ENDPOINTn and
+ * AZF0INPUTENDPOINTn _ENDPOINT_DATA, n = 0..7): no pre-read for the trace.
+ */
+static bool
+read_sensitive(uint32 dword)
+{
+	uint32 b = dword * 4;
+	return (b >= 0x0e11c && b <= 0x0e1c4 && (b - 0x0e11c) % 0x18 == 0)
+		|| (b >= 0x0e3ec && b <= 0x0e45c && (b - 0x0e3ec) % 0x10 == 0);
+}
+
 #define TRACE_ENTRIES	65536	/* 1.5 MiB, allocated at the first gated stage */
 struct trace_entry {
 	uint32 seq, dword, value, old;	/* old: the register read just before the write */
-	uint8 refused, gate;
+	uint8 refused, gate, noread;
 	const char* who;
 };
 static struct trace_entry* sTrace;
@@ -116,7 +166,14 @@ allowed(struct host* h, uint32 dword, uint32 v)
 					return true;
 			return false;
 		case GATE_OPEN:
-			return true;
+		{
+			const char* what = denied(dword);
+			if (what == NULL)
+				return true;
+			sDenyHits++;
+			report("DENY LIST HIT: [0x%05x] <- 0x%08x (%s); refused\n", dword * 4, v, what);
+			return false;
+		}
 		default:
 			return false;
 	}
@@ -131,7 +188,8 @@ host_wr32(void* hp, uint32 dword, uint32 v, const char* who)
 	bool ok = allowed(h, dword, v);
 	if (sTrace == NULL && h->gate != GATE_CLOSED)
 		sTrace = calloc(TRACE_ENTRIES, sizeof(*sTrace));
-	uint32 old = h->mmio[dword];
+	bool noread = read_sensitive(dword);
+	uint32 old = noread ? 0 : h->mmio[dword];
 	cpu_status cs = disable_interrupts();
 	acquire_spinlock(&sTraceLock);
 	if (sTrace != NULL) {
@@ -142,6 +200,7 @@ host_wr32(void* hp, uint32 dword, uint32 v, const char* who)
 		e->old = old;
 		e->refused = !ok;
 		e->gate = h->gate;
+		e->noread = noread;
 		e->who = who;
 	}
 	sSeq++;
@@ -149,11 +208,11 @@ host_wr32(void* hp, uint32 dword, uint32 v, const char* who)
 	restore_interrupts(cs);
 	if (dword == C2PMSG_83)
 		sSmuParam = v;
-	if (dword == C2PMSG_67 && (h->gate == GATE_SMU || h->gate == GATE_DRY))
+	if (dword == C2PMSG_67 && h->gate != GATE_DMUB)
 		report("smu: message 0x%02x param 0x%08x from %s: %s\n", v, sSmuParam,
 			who != NULL ? who : "?", ok ? "sent" : "REFUSED (not on the allowlist / dry)");
 	if (!ok) {
-		if (h->writes_dropped++ < 32)
+		if (h->writes_dropped++ < 32 && h->gate != GATE_OPEN)	/* GATE_OPEN reports its own */
 			report("reg: gate %d refused %s: [0x%05x] <- 0x%08x\n", h->gate,
 				who != NULL ? who : "?", dword * 4, v);
 		return;
@@ -232,7 +291,7 @@ trace_report(uint32 since, bool list)
 /*
  * /dev/misc/radeon_dcn_trace: every kept write, one fixed-width line each
  * (so pos maps to an entry): seq, gate, W(ritten)/R(efused), byte offset,
- * new value, old value (read just before), caller.
+ * new value, old value (read just before; "-" for a read-sensitive port), caller.
  */
 #define TRACE_LINE	96
 size_t
@@ -245,8 +304,11 @@ trace_read(off_t pos, void* buf, size_t len)
 	for (uint64 i = first + pos / TRACE_LINE; i < end && done < len; i++) {
 		struct trace_entry e = sTrace[i % TRACE_ENTRIES];
 		char line[TRACE_LINE + 1];
-		int n = snprintf(line, sizeof(line), "%7u g%u %c 0x%05x new 0x%08x old 0x%08x %s",
-			e.seq, e.gate, e.refused ? 'R' : 'W', e.dword * 4, e.value, e.old,
+		char old[11] = "-";
+		if (!e.noread)
+			snprintf(old, sizeof(old), "0x%08x", e.old);
+		int n = snprintf(line, sizeof(line), "%7u g%u %c 0x%05x new 0x%08x old %-10s %s",
+			e.seq, e.gate, e.refused ? 'R' : 'W', e.dword * 4, e.value, old,
 			e.who != NULL ? e.who : "?");
 		if (n < 0 || n > TRACE_LINE - 1)
 			n = TRACE_LINE - 1;

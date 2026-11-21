@@ -97,6 +97,7 @@ enum {
 	DCN_CREATE_STOP_AFTER_FW = 1,	/* display firmware up (DMUB), no display core */
 	DCN_CREATE_STOP_AFTER_CORE = 2,	/* display core created, no hardware init */
 	DCN_CREATE_DRY_HWINIT = 3,	/* firmware, core, then hardware init (P1c.2a: host drops its writes) */
+	DCN_CREATE_HWINIT = 4,		/* as 3, writes real, VBIOS golden init skipped (P1c.2b) */
 };
 
 /* phases of a create, announced to the host before each (host sets its write gate) */

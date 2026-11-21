@@ -19,6 +19,9 @@
  *             then dc_hardware_init with GATE_DRY: every write dropped
  *             except create's 10 audio/HPD registers; DMUB commands are
  *             logged and never reach the DMCUB (DMCUB registers are closed)
+ *   hwinit    P1c.2b: as hwinit-dry with dc_hardware_init's writes real
+ *             (GATE_OPEN minus the deny list, trace.c), VBIOS golden init
+ *             skipped, then 60 s of lit-path sampling
  * After each: the write trace (refused writes per register) and the state.
  * /dev/misc/radeon_dcn_trace reads back every kept write (trace_read).
  *
@@ -328,7 +331,7 @@ init_driver(void)
 	};
 	sReady = gate && vbios && fw && gHost.carve != NULL;
 	report("P1c.1 ready: scanout gate %s, VBIOS %s, firmware %s; commands selftest,"
-		" dmub, create, hwinit-dry: %s\n", gate ? "PASS" : "FAIL", vbios ? "ok" : "missing",
+		" dmub, create, hwinit-dry, hwinit: %s\n", gate ? "PASS" : "FAIL", vbios ? "ok" : "missing",
 		fw ? "ok" : "missing", sReady ? "allowed" : "REFUSED");
 	return B_OK;
 }
@@ -413,7 +416,7 @@ cmd_create(void)
 	return st;
 }
 
-/* backend stage -> write gate for hwinit-dry; summarizes the stage that ended */
+/* backend stage -> write gate for hwinit(-dry); summarizes the stage that ended */
 static void
 host_stage(void* h, uint32 stage)
 {
@@ -422,18 +425,65 @@ host_stage(void* h, uint32 stage)
 		trace_report(sStageSeq, false);
 	sStageSeq = trace_seq();
 	gHost.gate = stage < sizeof(kGate) / sizeof(kGate[0]) ? kGate[stage] : GATE_CLOSED;
+	if (stage == DCN_STAGE_HWINIT && gHost.ops.create_stop == DCN_CREATE_HWINIT)
+		gHost.gate = GATE_OPEN;
 	report("--- stage %u from write seq %u: gate %d\n", stage, sStageSeq, gHost.gate);
 }
 
-/* P1c.2a: dmub, create, then dc_hardware_init with every write dropped */
-static status_t
-cmd_hwinit_dry(void)
+/*
+ * P1c.2b stand-in for "picture unchanged for 60 s": once a second, the lit
+ * path's HUBP0 address and EARLIEST_INUSE, OTG0 enable/status and frame
+ * counter (must advance), DIG1 BE enable and HPD1 sense (offsets: p1a_gate.h,
+ * probe.c; OTG0_OTG_STATUS 0x14024, _FRAME_COUNT 0x14030 bits 23:0).
+ */
+static bool
+sample_lit_path(const char* s, int seconds)
 {
+	uint64 addr0 = 0, inuse0 = 0;
+	uint32 frame0 = 0, stalls = 0, moved = 0, dark = 0;
+	for (int i = 0; i <= seconds; i++) {
+		if (i > 0)
+			snooze(1000000);
+		uint64 addr = (uint64)(rd(HUBP0_ADDRESS_HIGH) & 0xffff) << 32 | rd(HUBP0_ADDRESS);
+		uint64 inuse = (uint64)(rd(HUBP0_EARLIEST_INUSE_HIGH) & 0xffff) << 32
+			| rd(HUBP0_EARLIEST_INUSE);
+		uint32 otg = rd(0x14004), status = rd(0x14024), frame = rd(0x14030) & 0xffffff;
+		uint32 be = rd(0x159c8), hpd = rd(0x14f70);
+		if (i == 0) {
+			addr0 = addr;
+			inuse0 = inuse;
+		} else {
+			stalls += frame == frame0;
+			moved += addr != addr0 || inuse != inuse0;
+		}
+		dark += !(otg & 1) || !(be & 1) || !((hpd >> 1) & 1);
+		report("%s: t+%2d s HUBP0 addr 0x%llx inuse 0x%llx OTG0 ctl 0x%08x status 0x%08x"
+			" frame %u DIG1 BE_EN 0x%08x HPD1 0x%08x sense %u\n", s, i,
+			(unsigned long long)addr, (unsigned long long)inuse, otg, status, frame, be,
+			hpd, (hpd >> 1) & 1);
+		frame0 = frame;
+	}
+	bool ok = stalls == 0 && moved == 0 && dark == 0;
+	report("%s: %d s sampling %s: frame counter stalled %u, HUBP0 address changed %u,"
+		" OTG0/DIG1 BE/HPD1 off %u\n", s, seconds, ok ? "PASS" : "FAIL", stalls, moved, dark);
+	return ok;
+}
+
+/*
+ * P1c.2a (dry): dmub, create, then dc_hardware_init with every write dropped.
+ * P1c.2b: the same with dc_hardware_init's writes real (GATE_OPEN: all but
+ * the deny list, trace.c) and bios_golden_init skipped (dc_backend.c), then
+ * 60 s of lit-path sampling.
+ */
+static status_t
+cmd_hwinit(bool dry)
+{
+	const char* s = dry ? "hwinit-dry" : "hwinit";
 	struct p1a_gate g;
 	memset(&g, 0, sizeof(g));
-	report("--- hwinit-dry (P1c.2a)\n");
+	report("--- %s (P1c.2%s)\n", s, dry ? "a" : "b");
 	if (!p1a_check_gate(rd, report, sBar0Size, sHaikuOff, &g) || !psp_checks(&g)) {
-		report("hwinit-dry: refused: checks failed now (nothing written)\n");
+		report("%s: refused: checks failed now (nothing written)\n", s);
 		return B_NOT_ALLOWED;
 	}
 	status_t st = worker_start();
@@ -444,20 +494,25 @@ cmd_hwinit_dry(void)
 	st = psp_load_dmcub();
 	bigtime_t t0 = system_time();
 	if (st == B_OK) {
-		gHost.ops.create_stop = DCN_CREATE_DRY_HWINIT;
+		gHost.ops.create_stop = dry ? DCN_CREATE_DRY_HWINIT : DCN_CREATE_HWINIT;
 		gHost.ops.stage = host_stage;
 		st = kBackends[0]->create(&gHost.ops, &gHost, &sBackend);
 	}
-	bool hw = gHost.gate == GATE_DRY;
+	bool hw = gHost.gate == (dry ? GATE_DRY : GATE_OPEN);
 	gHost.gate = GATE_CLOSED;
-	report("hwinit-dry: %s after %lld us; REG_WAIT timeouts %u\n",
+	report("%s: %s after %lld us; REG_WAIT timeouts %u; deny list hits %u\n", s,
 		!hw ? "did not reach dc_hardware_init" : st == B_OK ? "dc_hardware_init returned"
 			: "dc_hardware_init FAILED", (long long)(system_time() - t0),
-		hdcn_regwait_timeouts());
+		hdcn_regwait_timeouts(), trace_deny_hits());
 	trace_report(sStageSeq, false);
-	report_state("hwinit-dry");
-	report("hwinit-dry: dc_hardware_init writes from seq %u to %u in /dev/" TRACE_DEVICE "\n",
+	report_state(s);
+	report("%s: dc_hardware_init writes from seq %u to %u in /dev/" TRACE_DEVICE "\n", s,
 		sStageSeq, trace_seq());
+	if (!dry && hw) {
+		sample_lit_path(s, 60);
+		report("%s: scanout gate after 60 s: %s\n", s,
+			p1a_check_gate(rd, report, sBar0Size, sHaikuOff, &g) ? "PASS" : "FAIL");
+	}
 	return st;
 }
 
@@ -546,7 +601,7 @@ rdcn_write(void* cookie, off_t pos, const void* buf, size_t* len)
 		return B_OK;
 	}
 	if (strcmp(cmd, "dmub") != 0 && strcmp(cmd, "create") != 0
-		&& strcmp(cmd, "hwinit-dry") != 0) {
+		&& strcmp(cmd, "hwinit-dry") != 0 && strcmp(cmd, "hwinit") != 0) {
 		*len = 0;
 		return B_BAD_VALUE;
 	}
@@ -561,7 +616,7 @@ rdcn_write(void* cookie, off_t pos, const void* buf, size_t* len)
 		return B_BUSY;
 	}
 	status_t st = strcmp(cmd, "dmub") == 0 ? cmd_dmub()
-		: strcmp(cmd, "create") == 0 ? cmd_create() : cmd_hwinit_dry();
+		: strcmp(cmd, "create") == 0 ? cmd_create() : cmd_hwinit(strcmp(cmd, "hwinit-dry") == 0);
 	if (st != B_OK)
 		*len = 0;
 	return st;

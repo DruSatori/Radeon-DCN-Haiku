@@ -63,6 +63,8 @@ uint32 trace_seq(void);
 void trace_report(uint32 since, bool list);
 /* the trace device: fixed-width lines of every kept write (user buffer) */
 size_t trace_read(off_t pos, void* buf, size_t len);
+/* GATE_OPEN writes refused by the deny list (P1c.2b) */
+uint32 trace_deny_hits(void);
 
 /* shim_impl.c: DC "REG_WAIT timeout" warnings seen */
 uint32 hdcn_regwait_timeouts(void);

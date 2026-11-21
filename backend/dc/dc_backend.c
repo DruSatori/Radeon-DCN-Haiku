@@ -22,6 +22,7 @@
 #include "core_types.h"
 #include "clk_mgr_internal.h"
 #include "dc_bios_types.h"
+#include "hw_sequencer_private.h"
 
 struct dcn_backend {
 	struct dm_lite dm;
@@ -58,17 +59,46 @@ static void do_dmub(void *arg)
 		b->dmub_status = dmub_host_smoke(&b->dm, &b->dmub);
 }
 
-/* P1c.2a: as amdgpu_dm_init after dm_dmub_hw_init (amdgpu_dm.c): attach dmub_srv, hw init */
+static const dcn_host_ops *sOps;	/* for skip_golden_init's log */
+
+/*
+ * P1c.2b: dcn10_bios_golden_init (dcn314_init.c:143) sends VBIOS
+ * ENABLE_DISP_POWER_GATING through DMUB: pipe 0 ASIC_PIPE_INIT, then
+ * ASIC_PIPE_DISABLE for every pipe, including the lit pipe 0 (P1c.2a: the
+ * 5 type-128 commands). Replaced here rather than dropped at the inbox: the
+ * DMCUB reads inbox1 up to the wptr, so a dropped WPTR write would be
+ * published by the next command anyway. Its only other work is a
+ * self-refresh workaround that applies only when the command table ran.
+ */
+static void skip_golden_init(struct dc *dc)
+{
+	sOps->log("hwinit: bios_golden_init SKIPPED: VBIOS ENABLE_DISP_POWER_GATING not sent"
+		" (pipe 0 INIT, pipes 0-%u DISABLE: %u commands)\n",
+		dc->res_pool->pipe_count - 1, dc->res_pool->pipe_count + 1);
+}
+
+/* P1c.2a/2b: as amdgpu_dm_init after dm_dmub_hw_init (amdgpu_dm.c): attach dmub_srv, hw init */
 static void do_hwinit(void *arg)
 {
 	struct dcn_backend *b = arg;
+	const struct dmub_feature_caps *c = &b->dmub.srv.feature_caps;
 
 	b->dc->ctx->dmub_srv = dc_dmub_srv_create(b->dc, &b->dmub.srv);
 	if (b->dc->ctx->dmub_srv == NULL) {
 		b->dmub_status = -ENOMEM;
 		return;
 	}
+	if (b->stop == DCN_CREATE_HWINIT) {
+		b->dc->hwseq->funcs.bios_golden_init = skip_golden_init;
+		/* cleared so the log shows what dcn31_init_hw's own query returned */
+		memset(&b->dmub.srv.feature_caps, 0, sizeof(b->dmub.srv.feature_caps));
+	}
 	dc_hardware_init(b->dc);
+	b->dm.ops->log("hwinit: dc_dmub_srv_query_caps_cmd -> feature_caps psr %u mclk_switch %u"
+		" subvp_psr %u gecc %u replay %u abm_aux %u lsdma %u; dc caps psr %u mclk_sw %u\n",
+		c->psr, c->fw_assisted_mclk_switch_ver, c->subvp_psr_support, c->gecc_enable,
+		c->replay_supported, c->abm_aux_backlight_support, c->lsdma_support_in_dmu,
+		b->dc->caps.dmub_caps.psr, b->dc->caps.dmub_caps.mclk_sw);
 }
 
 static void stage(const dcn_host_ops *ops, void *host, uint32 s)
@@ -91,8 +121,9 @@ static status_t dcb_create(const dcn_host_ops *ops, void *host, struct dcn_backe
 	*out = NULL;
 	if (ops->create_stop != DCN_CREATE_STOP_AFTER_FW
 		&& ops->create_stop != DCN_CREATE_STOP_AFTER_CORE
-		&& ops->create_stop != DCN_CREATE_DRY_HWINIT)
-		return B_UNSUPPORTED;	/* full bring-up is P1c.2b */
+		&& ops->create_stop != DCN_CREATE_DRY_HWINIT
+		&& ops->create_stop != DCN_CREATE_HWINIT)
+		return B_UNSUPPORTED;	/* full bring-up is P1d */
 	b = kzalloc_obj(*b);
 	if (b == NULL)
 		return B_NO_MEMORY;
@@ -101,8 +132,9 @@ static status_t dcb_create(const dcn_host_ops *ops, void *host, struct dcn_backe
 		return B_BAD_VALUE;
 	}
 	b->stop = ops->create_stop;
+	sOps = ops;
 
-	if (b->stop == DCN_CREATE_STOP_AFTER_FW || b->stop == DCN_CREATE_DRY_HWINIT) {
+	if (b->stop != DCN_CREATE_STOP_AFTER_CORE) {
 		stage(ops, host, DCN_STAGE_FW);
 		st = ops->run_big_stack(host, do_dmub, b);
 		if (st == B_OK && b->dmub_status != 0)
@@ -151,7 +183,7 @@ static status_t dcb_create(const dcn_host_ops *ops, void *host, struct dcn_backe
 	/* as amdgpu_dm_init after dc_create (amdgpu_dm.c:687-693) */
 	b->dc->debug.ignore_cable_id = true;
 	*out = b;
-	if (b->stop != DCN_CREATE_DRY_HWINIT)
+	if (b->stop != DCN_CREATE_DRY_HWINIT && b->stop != DCN_CREATE_HWINIT)
 		return B_OK;
 	stage(ops, host, DCN_STAGE_HWINIT);
 	st = ops->run_big_stack(host, do_hwinit, b);

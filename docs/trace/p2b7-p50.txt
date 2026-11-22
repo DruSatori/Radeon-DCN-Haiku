@@ -1,0 +1,295 @@
+# P2b.7 on haiku780 (2026-11-22): head 0 (the Samsung monitor on link 0, lit by the GOP), 1920x1080@50 (VIC 31, 148.5 MHz,
+# total 2640x1125, a timing change: the first lit PHY/PLL reprogram) with the automatic return to native. Key lines only; see
+# docs/AMDGPU-P2B-PLAN.md section 8j. Drivers: boots 1 and 2 radeon_dcn 0.1.0-10 (9c34e89), boots 3 and 4 0.1.0-11 (991a662).
+# Source: agent scratchpad p2b7_b1_*, p2b7_b2_*, p2b7_b3_*, p2b7_real_report.txt, p2b7_real_trace.txt, p2b7_real_syslog.txt.
+# Not in any saved file (session output): the kernel selftest of boot 3, boot 5 (the warm reboot, last block), the user's words.
+# Dry plans: every register write is dropped and recorded (trace kind R), so a dry count is the write set, not the real count;
+# the real run adds three writes (the underflow clear after the plane add: 0x13e28 <- 0x1000 and the 0x0eacc pulse, set then
+# cleared), at seq 1203-1205 (1080p50) and 1647-1649 (the return), the tail lines of the block below.
+
+=== boot 1 (0.1.0-10): plan-modeset 0 native, GATE_PLAN, fresh boot (the new p2b6-head0-plan.txt fixture) ===
+plan-modeset: head 0 modeset -> No error after 2264522 us; writes seq 762..1092 in /dev/misc/radeon_dcn_trace
+plan-modeset as GATE_MODESET (head 0, link 0, 148500 kHz; other head 0 kHz): 330 writes, 192 registers: open 190, same 1, trigger 0, lit budget 0, shared 114, SMU 21, DMUB 4, REFUSED 0; DMUB commands allowed 4, refused 0
+trace: 330 register writes attempted, 0 written, 330 refused
+refused: 192 registers; hard-deny: 0 would change, 1 same-value; same-value-only violations 0; trigger registers written 4
+plan-modeset: head 0 native -> No error; DC's state is now ahead of the hardware: real modesets refused until reboot
+plan-modeset: p1d: hook enable_stream_timing called 0
+plan-modeset: p1d: hook enable_tmds_link_output called 0
+plan-modeset: p1d: hook enable_stream called 0
+plan-modeset: p1d: hook unblank_stream called 0
+
+=== boot 2 (0.1.0-10), plan-modeset 0 1920x1080@50, surface slot A; 0.1.0-10 has no off forms for a live head ===
+bring-up: UP (No error) after 758607 us; worker stack high water 6184; writes done 762 refused 0; DMUB commands refused 
+modeset: head 0 slot VRAM 0x800000 1920x1080 pitch 7680: pattern v1 id 0x78043832, read-back mismatches 0, 1724453 us
+dmub cmd @0x2c0: type 73 sub_type 0 payload 0: 0002533c 000247a3 00030d40 000029b1
+dmub cmd @0x300: type 128 sub_type 1 payload 60: 00020000 00000000 f60c0001 00000000
+dmub gate (as GATE_MODESET): cmd type 128 sub_type 1 00020000 00000000 f60c0001 -> REFUSED (inbox closed for the rest of the stage)
+dmub cmd @0x340: type 128 sub_type 2 payload 16: 00000000 010f0014 000000ff 00000000
+dmub gate (as GATE_MODESET): cmd type 128 sub_type 2 00000000 010f0014 000000ff -> REFUSED (inbox closed for the rest of the stage)
+dmub cmd @0x380: type 128 sub_type 2 payload 16: 0016a8c8 00021e14 00000000 00000000
+dmub gate (as GATE_MODESET): cmd type 128 sub_type 2 0016a8c8 00021e14 00000000 -> REFUSED (inbox closed for the rest of the stage)
+dmub cmd @0x3c0: type 128 sub_type 0 payload 12: 04020f00 00003a02 00000000 00000000
+dmub gate (as GATE_MODESET): cmd type 128 sub_type 0 04020f00 00003a02 00000000 -> REFUSED (inbox closed for the rest of the stage)
+dmub cmd @0x400: type 128 sub_type 1 payload 60: 04020100 00003a02 f6000001 00000000
+dmub gate (as GATE_MODESET): cmd type 128 sub_type 1 04020100 00003a02 f6000001 -> REFUSED (inbox closed for the rest of the stage)
+dmub cmd @0x440: type 73 sub_type 0 payload 0: 0002533c 000186a0 00000000 00000000
+dmub gate (as GATE_MODESET): cmd type 73 sub_type 0 0002533c 000186a0 00000000 -> REFUSED (inbox closed for the rest of the stage)
+dmub cmd @0x480: type 73 sub_type 0 payload 0: 0002533c 000247a3 00030d40 000029b1
+dmub gate (as GATE_MODESET): cmd type 73 sub_type 0 0002533c 000247a3 00030d40 -> REFUSED (inbox closed for the rest of the stage)
+plan-modeset: head 0 modeset -> No error after 4795052 us; writes seq 762..1155 in /dev/misc/radeon_dcn_trace
+plan-modeset as GATE_MODESET (head 0, link 0, 148500 kHz; other head 0 kHz): 393 writes, 218 registers: open 291, same 0, trigger 1, lit budget 0, shared 72, SMU 21, DMUB 8, REFUSED 0; DMUB commands allowed 1, refused 7
+trace: 393 register writes attempted, 0 written, 393 refused
+refused: 218 registers; hard-deny: 2 would change, 9 same-value; same-value-only violations 3; trigger registers written 5
+plan-modeset: head 0 1920x1080@50 -> No error; DC's state is now ahead of the hardware: real modesets refused until reboot
+plan-modeset: p1d: hook enable_stream_timing called 1
+plan-modeset: p1d: hook enable_tmds_link_output called 1
+plan-modeset: p1d: hook enable_stream called 1
+plan-modeset: p1d: hook unblank_stream called 1
+
+=== boot 2 (0.1.0-10), stacked plan-modeset 0 native (the return); native wrongly scoped frontend (19 registers, 8 DMUB refused) ===
+dmub gate (as GATE_MODESET): cmd type 128 sub_type 1 00020000 00000000 f60c0001 -> REFUSED (inbox closed for the rest of the stage)
+dmub gate (as GATE_MODESET): cmd type 128 sub_type 2 00000000 010f0014 000000ff -> REFUSED (inbox closed for the rest of the stage)
+dmub gate (as GATE_MODESET): cmd type 128 sub_type 2 0016a8c8 00021e14 00000000 -> REFUSED (inbox closed for the rest of the stage)
+dmub gate (as GATE_MODESET): cmd type 128 sub_type 0 04020f00 00003a02 00000000 -> REFUSED (inbox closed for the rest of the stage)
+dmub gate (as GATE_MODESET): cmd type 128 sub_type 1 04020100 00003a02 f6000001 -> REFUSED (inbox closed for the rest of the stage)
+dmub gate (as GATE_MODESET): cmd type 73 sub_type 0 0002533c 000186a0 00000000 -> REFUSED (inbox closed for the rest of the stage)
+dmub gate (as GATE_MODESET): cmd type 73 sub_type 0 0002533c 000247a3 00030d40 -> REFUSED (inbox closed for the rest of the stage)
+dmub gate (as GATE_MODESET): cmd type 73 sub_type 0 0002533c 000247a3 00030d40 -> REFUSED (inbox closed for the rest of the stage)
+plan-modeset: head 0 modeset -> No error after 4949180 us; writes seq 1155..1592 in /dev/misc/radeon_dcn_trace
+plan-modeset: seq 1194 [0x14004] -> 0x00010300 REFUSED
+plan-modeset: seq 1204 [0x1551c] -> 0x00000110 REFUSED
+plan-modeset: seq 1208 [0x15544] -> 0x0000001c REFUSED
+plan-modeset: seq 1209 [0x15544] -> 0x0000001d REFUSED
+plan-modeset: seq 1210 [0x155c4] -> 0x00020000 REFUSED
+plan-modeset: seq 1212 [0x154b4] -> 0x00000010 REFUSED
+plan-modeset: seq 1237 [0x13fc4] -> 0x00000464 REFUSED
+plan-modeset: seq 1238 [0x13fc0] -> 0x00000464 REFUSED
+plan-modeset: seq 1243 [0x14004] -> 0x00010301 REFUSED
+plan-modeset: seq 1263 [0x14004] -> 0x00010201 REFUSED
+plan-modeset: seq 1265 [0x13fc4] -> 0x00000000 REFUSED
+plan-modeset: seq 1266 [0x13fc0] -> 0x00000000 REFUSED
+plan-modeset: seq 1274 [0x155c4] -> 0x00020100 REFUSED
+plan-modeset: seq 1275 [0x14004] -> 0x00010301 REFUSED
+plan-modeset: seq 1281 [0x154b4] -> 0x00000001 REFUSED
+plan-modeset: seq 1285 [0x15544] -> 0x0000001f REFUSED
+plan-modeset: seq 1286 [0x15544] -> 0x0000001d REFUSED
+plan-modeset: seq 1293 [0x15544] -> 0x0000001f REFUSED
+plan-modeset: seq 1294 [0x15544] -> 0x0000001d REFUSED
+plan-modeset as GATE_MODESET (head 0, link 0, 148500 kHz; other head 0 kHz): 437 writes, 220 registers: open 238, same 39, trigger 1, lit budget 0, shared 110, SMU 21, DMUB 9, REFUSED 19; DMUB commands allowed 1, refused 8
+trace: 437 register writes attempted, 0 written, 437 refused
+refused: 220 registers; hard-deny: 1 would change, 10 same-value; same-value-only violations 3; trigger registers written 5
+plan-modeset: head 0 native -> No error; DC's state is now ahead of the hardware: real modesets refused until reboot
+plan-modeset: p1d: hook enable_stream_timing called 2
+plan-modeset: p1d: hook enable_tmds_link_output called 2
+plan-modeset: p1d: hook enable_stream called 2
+plan-modeset: p1d: hook unblank_stream called 2
+
+=== boot 3 (0.1.0-11), plan-modeset 0 1920x1080@50, scope reprogram, GOP surface ===
+--- plan-modeset head 0 modeset from write seq 762: gate 6 (every write dropped and recorded), scope reprogram
+dmub cmd @0x2c0: type 73 sub_type 0 payload 0: 0002533c 000247a3 00030d40 000029b1
+dmub gate (as GATE_MODESET): cmd type 73 sub_type 0 0002533c 000247a3 00030d40 -> allowed
+dmub cmd @0x300: type 128 sub_type 1 payload 60: 00020000 00000000 f60c0001 00000000
+dmub gate (as GATE_MODESET): cmd type 128 sub_type 1 00020000 00000000 f60c0001 -> allowed
+dmub cmd @0x340: type 128 sub_type 2 payload 16: 00000000 010f0014 000000ff 00000000
+dmub gate (as GATE_MODESET): cmd type 128 sub_type 2 00000000 010f0014 000000ff -> allowed
+dmub cmd @0x380: type 128 sub_type 2 payload 16: 0016a8c8 00021e14 00000000 00000000
+dmub gate (as GATE_MODESET): cmd type 128 sub_type 2 0016a8c8 00021e14 00000000 -> allowed
+dmub cmd @0x3c0: type 128 sub_type 0 payload 12: 04020f00 00003a02 00000000 00000000
+dmub gate (as GATE_MODESET): cmd type 128 sub_type 0 04020f00 00003a02 00000000 -> allowed
+dmub cmd @0x400: type 128 sub_type 1 payload 60: 04020100 00003a02 f6000001 00000000
+dmub gate (as GATE_MODESET): cmd type 128 sub_type 1 04020100 00003a02 f6000001 -> allowed
+dmub cmd @0x440: type 73 sub_type 0 payload 0: 0002533c 000186a0 00000000 00000000
+dmub gate (as GATE_MODESET): cmd type 73 sub_type 0 0002533c 000186a0 00000000 -> allowed
+dmub cmd @0x480: type 73 sub_type 0 payload 0: 0002533c 000247a3 00030d40 000029b1
+dmub gate (as GATE_MODESET): cmd type 73 sub_type 0 0002533c 000247a3 00030d40 -> allowed
+dmub cmd @0x4c0: type 73 sub_type 0 payload 0: 0002533c 000247a3 00030d40 000029b1
+dmub gate (as GATE_MODESET): cmd type 73 sub_type 0 0002533c 000247a3 00030d40 -> allowed
+plan-modeset: head 0 modeset -> No error after 4991660 us; writes seq 762..1203 in /dev/misc/radeon_dcn_trace
+plan-modeset as GATE_MODESET (head 0, link 0, 148500 kHz; other head 0 kHz): 441 writes, 220 registers: open 296, same 0, trigger 1, lit budget 0, shared 114, SMU 21, DMUB 9, REFUSED 0; DMUB commands allowed 9, refused 0
+trace: 441 register writes attempted, 0 written, 441 refused
+refused: 220 registers; hard-deny: 2 would change, 9 same-value; same-value-only violations 3; trigger registers written 5
+plan-modeset: head 0 1920x1080@50 -> No error; DC's state is now ahead of the hardware: real modesets refused until reboot
+plan-modeset: p1d: hook enable_stream_timing called 1
+plan-modeset: p1d: hook enable_tmds_link_output called 1
+plan-modeset: p1d: hook enable_stream called 1
+plan-modeset: p1d: hook unblank_stream called 1
+
+=== boot 3 (0.1.0-11), stacked plan-modeset 0 native (the return), scope reprogram ===
+--- plan-modeset head 0 modeset from write seq 1203: gate 6 (every write dropped and recorded), scope reprogram
+dmub cmd @0x500: type 73 sub_type 0 payload 0: 0002533c 000247a3 00030d40 000029b1
+dmub gate (as GATE_MODESET): cmd type 73 sub_type 0 0002533c 000247a3 00030d40 -> allowed
+dmub cmd @0x540: type 128 sub_type 1 payload 60: 00020000 00000000 f60c0001 00000000
+dmub gate (as GATE_MODESET): cmd type 128 sub_type 1 00020000 00000000 f60c0001 -> allowed
+dmub cmd @0x580: type 128 sub_type 2 payload 16: 00000000 010f0014 000000ff 00000000
+dmub gate (as GATE_MODESET): cmd type 128 sub_type 2 00000000 010f0014 000000ff -> allowed
+dmub cmd @0x5c0: type 128 sub_type 2 payload 16: 0016a8c8 00021e14 00000000 00000000
+dmub gate (as GATE_MODESET): cmd type 128 sub_type 2 0016a8c8 00021e14 00000000 -> allowed
+dmub cmd @0x600: type 128 sub_type 0 payload 12: 04020f00 00003a02 00000000 00000000
+dmub gate (as GATE_MODESET): cmd type 128 sub_type 0 04020f00 00003a02 00000000 -> allowed
+dmub cmd @0x640: type 128 sub_type 1 payload 60: 04020100 00003a02 f6000001 00000000
+dmub gate (as GATE_MODESET): cmd type 128 sub_type 1 04020100 00003a02 f6000001 -> allowed
+dmub cmd @0x680: type 73 sub_type 0 payload 0: 0002533c 000186a0 00000000 00000000
+dmub gate (as GATE_MODESET): cmd type 73 sub_type 0 0002533c 000186a0 00000000 -> allowed
+dmub cmd @0x6c0: type 73 sub_type 0 payload 0: 0002533c 000247a3 00030d40 000029b1
+dmub gate (as GATE_MODESET): cmd type 73 sub_type 0 0002533c 000247a3 00030d40 -> allowed
+dmub cmd @0x700: type 73 sub_type 0 payload 0: 0002533c 000247a3 00030d40 000029b1
+dmub gate (as GATE_MODESET): cmd type 73 sub_type 0 0002533c 000247a3 00030d40 -> allowed
+plan-modeset: head 0 modeset -> No error after 4956290 us; writes seq 1203..1644 in /dev/misc/radeon_dcn_trace
+plan-modeset as GATE_MODESET (head 0, link 0, 148500 kHz; other head 0 kHz): 441 writes, 220 registers: open 296, same 0, trigger 1, lit budget 0, shared 114, SMU 21, DMUB 9, REFUSED 0; DMUB commands allowed 9, refused 0
+trace: 441 register writes attempted, 0 written, 441 refused
+refused: 220 registers; hard-deny: 1 would change, 10 same-value; same-value-only violations 3; trigger registers written 5
+plan-modeset: head 0 native -> No error; DC's state is now ahead of the hardware: real modesets refused until reboot
+plan-modeset: p1d: hook enable_stream_timing called 2
+plan-modeset: p1d: hook enable_tmds_link_output called 2
+plan-modeset: p1d: hook enable_stream called 2
+plan-modeset: p1d: hook unblank_stream called 2
+
+=== boot 4 (0.1.0-11), 18:11:56: modeset 0 1920x1080@50 30 (real, one command: modeset, verify, hold, return, hold) ===
+report: cleared
+validate: link 0 1920x1080 148500 kHz signal DVI: DC OK (with plane); DML hash 0xde497925 (run 1, first 0xde497925, mismatches 0) dispclk 152380 dppclk 149411 dcfclk 200000 kHz
+--- modeset head 0 modeset from write seq 762: gate 8 (any refusal aborts), scope reprogram
+modeset: head 0 underflow before commit: optc 0 hubp 0 (raw 0x13e28=0x00000000, 0xeacc=0x000f0408)
+set_mode: link 0 stream signal DVI 1920x1080 148500 kHz, seamless flag 0 (not set: full path)
+retrace poller: nominal period 16666666 -> 20000000 ns
+set_mode: head 0: clk_mgr zstate 5 -> ALLOW (soft state only: no AllowZstatesEntry 0x700 from the no-plane commit)
+dmub cmd @0x2c0: type 73 sub_type 0 payload 0: 0002533c 000247a3 00030d40 000029b1
+dmub gate: cmd type 73 sub_type 0 0002533c 000247a3 00030d40 -> allowed
+dmub cmd @0x300: type 128 sub_type 1 payload 60: 00020000 00000000 f60c0001 00000000
+retrace poller: edge after a 13883 us gap, frame 61934 -> 0 (+16715282): OTG0 off, stalled or restarted; statistics re-seeded, not counted as missed
+dmub gate: cmd type 128 sub_type 1 00020000 00000000 f60c0001 -> allowed
+dmub cmd @0x340: type 128 sub_type 2 payload 16: 00000000 010f0014 000000ff 00000000
+dmub gate: cmd type 128 sub_type 2 00000000 010f0014 000000ff -> allowed
+hook: enable_stream_timing called (otg/pipe 0, call 1)
+dmub cmd @0x380: type 128 sub_type 2 payload 16: 0016a8c8 00021e14 00000000 00000000
+dmub gate: cmd type 128 sub_type 2 0016a8c8 00021e14 00000000 -> allowed
+dmub cmd @0x3c0: type 128 sub_type 0 payload 12: 04020f00 00003a02 00000000 00000000
+dmub gate: cmd type 128 sub_type 0 04020f00 00003a02 00000000 -> allowed
+hook: enable_tmds_link_output called (otg/pipe -1, call 1)
+dmub cmd @0x400: type 128 sub_type 1 payload 60: 04020100 00003a02 f6000001 00000000
+dmub gate: cmd type 128 sub_type 1 04020100 00003a02 f6000001 -> allowed
+hook: enable_stream called (otg/pipe 0, call 1)
+hook: unblank_stream called (otg/pipe 0, call 1)
+hook: resync_fifo_dccg_dio called (otg/pipe 0, call 2)
+smu: message 0x07 param 0x00000000 from dcn314_smu_send_msg_with_param: sent
+smu: message 0x08 param 0x00000000 from dcn314_smu_send_msg_with_param: sent
+smu: message 0x06 param 0x00000064 from dcn314_smu_send_msg_with_param: sent
+dmub cmd @0x440: type 73 sub_type 0 payload 0: 0002533c 000186a0 00000000 00000000
+dmub gate: cmd type 73 sub_type 0 0002533c 000186a0 00000000 -> allowed
+set_mode: dc_commit_streams -> DC OK after 85974 us; seamless flag after commit 0; bios is_accelerated_mode 1
+set_mode: after commit: pipe 0 stream other otg 0 stream_enc 0 hubp 0 plane no seamless 0
+--- plane add from write seq 976
+smu: message 0x15 param 0x00000000 from dcn314_smu_send_msg_with_param: sent
+smu: message 0x07 param 0x000000c8 from dcn314_smu_send_msg_with_param: sent
+smu: message 0x08 param 0x0000000b from dcn314_smu_send_msg_with_param: sent
+smu: message 0x06 param 0x00000096 from dcn314_smu_send_msg_with_param: sent
+dmub cmd @0x480: type 73 sub_type 0 payload 0: 0002533c 000247a3 00030d40 000029b1
+dmub gate: cmd type 73 sub_type 0 0002533c 000247a3 00030d40 -> allowed
+set_mode: plane add (MC 0x8000000000 pitch 1920 px) -> 1 after 16485 us; seamless flag now 0, optimized_required 1
+set_mode: after plane: pipe 0 stream ours otg 0 stream_enc 0 hubp 0 plane yes seamless 0
+dmub cmd @0x4c0: type 73 sub_type 0 payload 0: 0002533c 000247a3 00030d40 000029b1
+dmub gate: cmd type 73 sub_type 0 0002533c 000247a3 00030d40 -> allowed
+set_mode: dc_post_update_surfaces_to_stream done; optimized_required 0
+modeset: head 0 underflow after plane + 2 frames: optc 0 hubp 0 (raw 0x13e28=0x00000000, 0xeacc=0x000f0402); DC clear -> No error
+modeset: head 0 modeset -> No error after 156891 us; writes seq 762..1206 in /dev/misc/radeon_dcn_trace
+trace: 444 register writes attempted, 444 written, 0 refused
+modeset: head 0 reprogram assertions: hook deltas enable_stream_timing 1 enable_tmds_link_output 1 enable_stream 1 unblank_stream 1 enable_accelerated_mode 0 (unknown 0), DMUB VBIOS (128) commands 5 (want 5), OTG1 ctl 0x00000300, DIG1 BE_EN 0x00000100: PASS
+modeset: lit head after the head-0 modeset: snapshot differs 2, OTG0 16715290 frames in 156891 us (want 9 +- 1), poller missed 0, underflow 0x0 (before 0x0), gate clean: not checked (the target: a new timing)
+verify: head 0: OTG0 1920x1080 total 2640x1125 as requested, 4 frames in 4.5 periods ok, HUBP0 0x8000000000 inuse 0x8000000000 (want 0x8000000000), DIG BE_EN 0x00000101, HPD sense 1, underflow 0x0, gate clean, lit snapshot differs 0, underflow after plane + 2 frames optc 0 hubp 0 (raw 0x13e28=0x00000000, 0xeacc=0x000f0402), 100 ms after DC clear optc 0 hubp 0 (raw 0x13e28=0x00000000, 0xeacc=0x000f0402): PASS
+modeset: head 0 snapshot [0x13fa8] 0x00000a4f, load-time 0x00000897
+modeset: head 0 snapshot [0x14004] 0x00010201, load-time 0x00010301
+modeset: head 0 snapshot [0x1552c] 0x01000100, load-time 0x01000000
+modeset: head 0 snapshot re-taken: 3 of 13 registers differ from load time; samplers at 50 +- 2 frames/s
+modeset: head 0 1920x1080@50 -> No error
+modeset 0 hold: OTG0 rate 50.001 Hz: ok (100 frames in 1999965 us, nominal 50.000 +- 0.100 Hz)
+modeset 0 hold: t+ 0 s HUBP0 addr 0x8000000000 inuse 0x8000000000 OTG0 ctl 0x00010201 status 0x00020002 frame 117 lit DIG BE_EN 0x00000101 HPD 0x00000012 sense 1
+modeset 0 hold: t+28 s HUBP0 addr 0x8000000000 inuse 0x8000000000 OTG0 ctl 0x00010201 status 0x00020002 frame 1517 lit DIG BE_EN 0x00000101 HPD 0x00000012 sense 1
+modeset 0 hold: 28 s sampling PASS: frame rate outside 50 +- 2/s 0, HUBP0 address not the expected surface 0, OTG0/DIG BE/HPD off 0, OTG0 timing/DIG/HPD differ from the snapshot 0
+modeset 0 hold: 30 s: rate ok, sampler PASS, underflow optc 0 hubp 0 (raw 0x13e28=0x00000000, 0xeacc=0x000f0400), poller missed 0: PASS
+validate: link 0 1920x1080 148500 kHz signal DVI: DC OK (with plane); DML hash 0x68882343 (run 2, first 0xde497925, mismatches 1) dispclk 152380 dppclk 149411 dcfclk 200000 kHz
+--- modeset head 0 modeset from write seq 1206: gate 8 (any refusal aborts), scope reprogram
+modeset: head 0 underflow before commit: optc 0 hubp 0 (raw 0x13e28=0x00000000, 0xeacc=0x000f0408)
+set_mode: link 0 stream signal DVI 1920x1080 148500 kHz, seamless flag 0 (not set: full path)
+retrace poller: nominal period 20000000 -> 16666666 ns
+set_mode: head 0: clk_mgr zstate 5 -> ALLOW (soft state only: no AllowZstatesEntry 0x700 from the no-plane commit)
+dmub cmd @0x500: type 73 sub_type 0 payload 0: 0002533c 000247a3 00030d40 000029b1
+dmub gate: cmd type 73 sub_type 0 0002533c 000247a3 00030d40 -> allowed
+dmub cmd @0x540: type 128 sub_type 1 payload 60: 00020000 00000000 f60c0001 00000000
+retrace poller: edge after a 19855 us gap, frame 1519 -> 0 (+16775697): OTG0 off, stalled or restarted; statistics re-seeded, not counted as missed
+dmub gate: cmd type 128 sub_type 1 00020000 00000000 f60c0001 -> allowed
+dmub cmd @0x580: type 128 sub_type 2 payload 16: 00000000 010f0014 000000ff 00000000
+dmub gate: cmd type 128 sub_type 2 00000000 010f0014 000000ff -> allowed
+hook: enable_stream_timing called (otg/pipe 0, call 2)
+dmub cmd @0x5c0: type 128 sub_type 2 payload 16: 0016a8c8 00021e14 00000000 00000000
+dmub gate: cmd type 128 sub_type 2 0016a8c8 00021e14 00000000 -> allowed
+dmub cmd @0x600: type 128 sub_type 0 payload 12: 04020f00 00003a02 00000000 00000000
+dmub gate: cmd type 128 sub_type 0 04020f00 00003a02 00000000 -> allowed
+hook: enable_tmds_link_output called (otg/pipe -1, call 2)
+dmub cmd @0x640: type 128 sub_type 1 payload 60: 04020100 00003a02 f6000001 00000000
+dmub gate: cmd type 128 sub_type 1 04020100 00003a02 f6000001 -> allowed
+hook: enable_stream called (otg/pipe 0, call 2)
+hook: unblank_stream called (otg/pipe 0, call 2)
+hook: resync_fifo_dccg_dio called (otg/pipe 0, call 3)
+smu: message 0x07 param 0x00000000 from dcn314_smu_send_msg_with_param: sent
+smu: message 0x08 param 0x00000000 from dcn314_smu_send_msg_with_param: sent
+smu: message 0x06 param 0x00000064 from dcn314_smu_send_msg_with_param: sent
+dmub cmd @0x680: type 73 sub_type 0 payload 0: 0002533c 000186a0 00000000 00000000
+dmub gate: cmd type 73 sub_type 0 0002533c 000186a0 00000000 -> allowed
+set_mode: dc_commit_streams -> DC OK after 89451 us; seamless flag after commit 0; bios is_accelerated_mode 1
+set_mode: after commit: pipe 0 stream other otg 0 stream_enc 0 hubp 0 plane no seamless 0
+--- plane add from write seq 1420
+smu: message 0x15 param 0x00000000 from dcn314_smu_send_msg_with_param: sent
+smu: message 0x07 param 0x000000c8 from dcn314_smu_send_msg_with_param: sent
+smu: message 0x08 param 0x0000000b from dcn314_smu_send_msg_with_param: sent
+smu: message 0x06 param 0x00000096 from dcn314_smu_send_msg_with_param: sent
+dmub cmd @0x6c0: type 73 sub_type 0 payload 0: 0002533c 000247a3 00030d40 000029b1
+dmub gate: cmd type 73 sub_type 0 0002533c 000247a3 00030d40 -> allowed
+set_mode: plane add (MC 0x8000000000 pitch 1920 px) -> 1 after 42955 us; seamless flag now 0, optimized_required 1
+set_mode: after plane: pipe 0 stream ours otg 0 stream_enc 0 hubp 0 plane yes seamless 0
+dmub cmd @0x700: type 73 sub_type 0 payload 0: 0002533c 000247a3 00030d40 000029b1
+dmub gate: cmd type 73 sub_type 0 0002533c 000247a3 00030d40 -> allowed
+set_mode: dc_post_update_surfaces_to_stream done; optimized_required 0
+modeset: head 0 underflow after plane + 2 frames: optc 0 hubp 0 (raw 0x13e28=0x00000000, 0xeacc=0x000f0402); DC clear -> No error
+modeset: head 0 modeset -> No error after 180261 us; writes seq 1206..1650 in /dev/misc/radeon_dcn_trace
+trace: 444 register writes attempted, 444 written, 0 refused
+modeset: head 0 reprogram assertions: hook deltas enable_stream_timing 1 enable_tmds_link_output 1 enable_stream 1 unblank_stream 1 enable_accelerated_mode 0 (unknown 0), DMUB VBIOS (128) commands 5 (want 5), OTG1 ctl 0x00000300, DIG1 BE_EN 0x00000100: PASS
+modeset: lit head after the head-0 modeset: snapshot differs 1, OTG0 16775707 frames in 180261 us (want 9 +- 1), poller missed 0, underflow 0x0 (before 0x0), gate clean: not checked (the target: a new timing)
+verify: head 0: OTG0 1920x1080 total 2200x1125 as requested, 4 frames in 4.5 periods ok, HUBP0 0x8000000000 inuse 0x8000000000 (want 0x8000000000), DIG BE_EN 0x00000101, HPD sense 1, underflow 0x0, gate clean, lit snapshot differs 0, underflow after plane + 2 frames optc 0 hubp 0 (raw 0x13e28=0x00000000, 0xeacc=0x000f0402), 100 ms after DC clear optc 0 hubp 0 (raw 0x13e28=0x00000000, 0xeacc=0x000f0402): PASS
+modeset: head 0 snapshot [0x14004] 0x00010201, load-time 0x00010301
+modeset: head 0 snapshot [0x1552c] 0x01000100, load-time 0x01000000
+modeset: head 0 snapshot re-taken: 2 of 13 registers differ from load time; samplers at 60 +- 2 frames/s
+modeset 0: return to native -> No error
+modeset 0 return hold: OTG0 rate 60.005 Hz: ok (120 frames in 1999820 us, nominal 60.000 +- 0.100 Hz)
+modeset 0 return hold: t+ 0 s HUBP0 addr 0x8000000000 inuse 0x8000000000 OTG0 ctl 0x00010201 status 0x00020002 frame 140 lit DIG BE_EN 0x00000101 HPD 0x00000012 sense 1
+modeset 0 return hold: t+ 3 s HUBP0 addr 0x8000000000 inuse 0x8000000000 OTG0 ctl 0x00010201 status 0x00010002 frame 320 lit DIG BE_EN 0x00000101 HPD 0x00000012 sense 1
+modeset 0 return hold: 3 s sampling PASS: frame rate outside 60 +- 2/s 0, HUBP0 address not the expected surface 0, OTG0/DIG BE/HPD off 0, OTG0 timing/DIG/HPD differ from the snapshot 0
+modeset 0 return hold: 5 s: rate ok, sampler PASS, underflow optc 0 hubp 0 (raw 0x13e28=0x00000000, 0xeacc=0x000f0400), poller missed 0: PASS
+modeset 0 1920x1080@50 30: modeset PASS, hold PASS, return PASS, return hold PASS: stage PASS
+modeset: p1d: stream link 0 signal DVI seamless 0, plane yes MC 0x8000000000, optimized_required 0
+modeset: p1d: hook enable_accelerated_mode called 1
+modeset: p1d: hook init_pipes called 1
+modeset: p1d: hook enable_stream_timing called 2
+modeset: p1d: hook enable_tmds_link_output called 2
+modeset: p1d: hook enable_stream called 2
+modeset: p1d: hook unblank_stream called 2
+modeset: p1d: hook resync_fifo_dccg_dio called 3
+modeset: worker stack high water 6392 of 131072 bytes; register writes done 1650 refused 0 out-of-BAR 0
+modeset: scanout gate after: PASS
+
+--- trace tails (p2b7_real_trace.txt): the three underflow-clear writes closing each modeset ---
+   1203 g8 W 0x13e28 new 0x00001000 old 0x00000000 generic_reg_update_ex
+   1204 g8 W 0x0eacc new 0x800f0402 old 0x000f0402 generic_reg_update_ex
+   1205 g8 W 0x0eacc new 0x000f0402 old 0x800f0402 generic_reg_update_ex
+   1647 g8 W 0x13e28 new 0x00001000 old 0x00000000 generic_reg_update_ex
+   1648 g8 W 0x0eacc new 0x800f0402 old 0x000f0402 generic_reg_update_ex
+   1649 g8 W 0x0eacc new 0x000f0402 old 0x800f0402 generic_reg_update_ex
+
+--- poller lines (p2b7_real_syslog.txt): the last 60 s window before the stage and the two counter restarts ---
+KERN: radeon_dcn: retrace poller: t+600 s: 3601 frames, 60.000 fps, period mean 16666455 ns, per edge 16447..16784 us, missed 0, wakeups 319; underflow OTG 0 HUBP 0 (sticky); CPU 0.3754 %: ok
+KERN: radeon_dcn: retrace poller: total 36009 frames, period mean 16666482 ns, missed 0; windows 10, bad 0: PASS
+KERN: radeon_dcn: retrace poller: nominal period 16666666 -> 20000000 ns
+KERN: radeon_dcn: retrace poller: edge after a 13883 us gap, frame 61934 -> 0 (+16715282): OTG0 off, stalled or restarted; statistics re-seeded, not counted as missed
+KERN: radeon_dcn: retrace poller: nominal period 20000000 -> 16666666 ns
+KERN: radeon_dcn: retrace poller: edge after a 19855 us gap, frame 1519 -> 0 (+16775697): OTG0 off, stalled or restarted; statistics re-seeded, not counted as missed
+
+=== boot 5, 18:13:58 (session output, not a saved file): warm reboot after the stage ===
+bring-up UP after 762 432 us, DIG0 enabled by the GOP, DIG1 off, set_mode MATCH, refused 0

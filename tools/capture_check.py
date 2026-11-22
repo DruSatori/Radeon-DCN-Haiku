@@ -3,7 +3,7 @@
 """Capture decoder (plan P2b.2): grab frames from the Kiwi HDMI capture on the
 dev PC, classify each as "no signal" or "pattern", decode the test pattern.
 
-  capture_check.py --expect 1280x720@60 [-n 5] [--size 1280x720] [--fps 30]
+  capture_check.py --expect 1280x720@60 [-n 5] [--size 1280x720] [--fps 30] [--skip 1]
   capture_check.py --expect nosignal
   capture_check.py --expect 1920x1080@60 --input grab.avi   # decode a file
 
@@ -62,7 +62,7 @@ def read_frames(args):
         src = ["-f", "dshow", "-vcodec", "mjpeg", "-video_size", args.size,
                "-framerate", str(args.fps), "-i", "video=" + (args.device or find_device())]
     cmd = ["ffmpeg", "-hide_banner", "-loglevel", "error"] + src + [
-        "-frames:v", str(args.n), "-f", "image2pipe", "-vcodec", "ppm", "-"]
+        "-frames:v", str(args.n + args.skip), "-f", "image2pipe", "-vcodec", "ppm", "-"]
     p = subprocess.run(cmd, capture_output=True)
     if p.returncode != 0 or not p.stdout:
         fail(2, "ffmpeg failed: " + p.stderr.decode(errors="replace").strip())
@@ -147,14 +147,22 @@ def main():
     ap.add_argument("--fps", type=int, default=30)
     ap.add_argument("--device", help="DirectShow name; default: the 'Cytrence Kiwi (...)' entry")
     ap.add_argument("--input", help="decode this image/video file instead of grabbing")
+    ap.add_argument("--skip", type=int, help="leading frames to discard; the first live MJPEG "
+                    "frame is a stale warm-up frame (default 1 live, 0 with --input)")
     args = ap.parse_args()
+    if args.skip is None:
+        args.skip = 0 if args.input else 1
     if args.expect != "nosignal" and not re.fullmatch(r"\d+x\d+@\d+", args.expect):
         fail(2, "--expect must be WxH@Hz or nosignal")
     if not args.input and vendor_app_running():
         fail(3, "CytrenceKiwi is running and holds the capture device; close it and retry")
 
-    ok, positions = True, []
-    for i, (w, h, rgb) in enumerate(read_frames(args)):
+    frames = read_frames(args)
+    ok, positions = len(frames) > args.skip, []
+    for i, (w, h, rgb) in enumerate(frames):
+        if i < args.skip:
+            print("frame %d %dx%d: discarded (warm-up)" % (i, w, h))
+            continue
         f = Frame(w, h, rgb)
         if no_signal(f):
             print("frame %d %dx%d: no signal" % (i, w, h))

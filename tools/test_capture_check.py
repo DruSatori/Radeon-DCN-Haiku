@@ -62,7 +62,9 @@ class CaptureCheck(unittest.TestCase):
         """Frames as PPM -> scaled to 1280x720 -> MJPEG .avi, like the Kiwi delivers."""
         for i, s in enumerate(steps):
             with open(os.path.join(self.d, "f%d.ppm" % i), "wb") as f:
-                f.write(pattern(w, h, hz, s))
+                # None: a corrupt grey frame like the Kiwi's stale first grab
+                f.write(pattern(w, h, hz, s) if s is not None
+                        else b"P6 %d %d 255\n" % (w, h) + b"\x80" * (w * h * 3))
         out = os.path.join(self.d, "%dx%d.avi" % (w, h))
         ffmpeg("-framerate", "30", "-i", os.path.join(self.d, "f%d.ppm"),
                "-vf", "scale=1280:720", "-c:v", "mjpeg", "-q:v", str(q), out)
@@ -76,6 +78,12 @@ class CaptureCheck(unittest.TestCase):
     def test_640x480_upscaled_heavy_mjpeg(self):
         avi = self.mjpeg(640, 480, 60, [3, 9], q=25)
         self.assertEqual(check("--expect", "640x480@60", "-n", "2", "--input", avi), 0)
+
+    def test_skip_discards_corrupt_first_frame(self):
+        avi = self.mjpeg(1280, 720, 60, [None, 0, 40, 80], q=10)
+        self.assertEqual(check("--expect", "1280x720@60", "-n", "3", "--skip", "1",
+                               "--input", avi), 0)
+        self.assertEqual(check("--expect", "1280x720@60", "-n", "4", "--input", avi), 1)
 
     def test_static_pattern_fails_motion(self):
         avi = self.mjpeg(1280, 720, 60, [5, 5], q=10)

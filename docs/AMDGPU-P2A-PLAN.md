@@ -3,7 +3,7 @@
 Marks: **V** = verified (source line, command output, or hardware result). **I** = inference.
 Paths: `ours` = this repo (`p1c-dc` @ 3752ad4). `Haiku` = the Renku/Haiku tree in WSL `~/renku/Source` (app_server files read at `origin/main` e9cb87f8c3 of 2026-11-21; driver and accelerant files read in the working branch `hyperv/acpi-gicc-gicr`). The paths are the same as in github.com/haiku/haiku (I: that site was not fetched). `box` = `ssh haiku780` (Haiku hrev60107+618, built 2026-11-13; read-only use only).
 Inputs: `AMDGPU-P1-PLAN.md` (9, 11), `AMDGPU-P1D-PLAN.md` (7.1-7.3, 6.3, 8e), `include/dcn_backend.h`, `src/kernel/{host,trace,scanout}.c`, `backend/dc/dc_backend.c`, `meson.build`, `tools/`.
-Status (2026-11-21): **P2a.0-P2a.5 done on the box (results in 5a-5e); P2a.6 next.** Start state before P2a: P1d done on hardware (seamless adopt of the GOP-lit 1920x1080@60 HDMI pipe, plane on our buffer, vsync flips, 10 min soak, no blink). No ioctl layer, no accelerant, no node under `/dev/graphics`.
+Status (2026-11-21): **P2a.0-P2a.6 done on the box (results in 5a-5f, exit summary in 5f, with caveats); P2a.7 is optional.** Start state before P2a: P1d done on hardware (seamless adopt of the GOP-lit 1920x1080@60 HDMI pipe, plane on our buffer, vsync flips, 10 min soak, no blink). No ioctl layer, no accelerant, no node under `/dev/graphics`.
 
 ## 0. Summary and recommendations
 
@@ -221,7 +221,7 @@ Disk: the box boot volume is 1.0 GiB, 353.7 MiB free (V `df`). The add-on, accel
 | **P2a.3** fault injection through the real path (**DONE**, 5c) | ioctl trigger live; settings `fail_at = dmub, create, hwinit, detect, commit` one boot each; **the accelerant is `framebuffer.accelerant` selected by signature** | each boot: bring-up returns the error, app_server falls back to `framebuffer` (the log shows both signature lines), desktop up, picture intact, trace shows no write after the failing step (`commit`: refused after the abort) ; also `disabled true` boot: no node; fail-safe video boot: our node never opened | U (light) | M | remove setting, reboot | ~0 |
 | **P2a.4** first real start, `framebuffer.accelerant` (**DONE**, 5d) | no failure injection; signature `framebuffer.accelerant`; bring-up at `VESA_GET_PRIVATE_DATA`; app_server draws into our cloned area (variant S) | desktop up; syslog `desktop is composited` + `paced by a timer` (as today); `OTG0`/`HUBP0`/DIG snapshot equal to load, sampler PASS; **user checks**: no blink at app_server start, a gradient strip and the colour patches look as before (FMT dither, colour range), WebPositive/video playback; `killall app_server` twice: restarts, no second bring-up (state UP); 3 reboots; one fail-safe video boot | U | **M** | remove link, reboot; fail-safe boot | ~0 |
 | **P2a.5** `radeon_dcn.accelerant` + retrace (**DONE**, 5e) | build the accelerant (3.1, 3.2) and the poller (3.5); signature `radeon_dcn.accelerant`; install loose, create the accelerants dir | desktop up; syslog `compositor paced by the vertical retrace`; mode list 1 entry, `GET_EDID_INFO` returns the sink EDID (Screen panel shows it); retrace period 16.67 ms +- 0.3 over 10 min (a log in the poller); poller CPU < 1%; a missing/corrupt accelerant falls back (test once with the file removed, then with a copy that returns B_ERROR in init) | A (build), U (run) | M | switch signature back or delete the file, reboot | ~400 (350 accelerant + 60 poller, + Meson/sysroot 30) |
-| **P2a.6** soak, packaging, exit (**NEXT**) | 1 h normal use incl. video and window dragging, 30 min under CPU/memory load, 3 cold boots from the **package** install; `radeon_dcn` and firmware `.hpkg` built | **P2a exit:** underflow 0, sampler PASS, no KDL, no visible artefact, app_server restart and fail-safe boot both work, package installs and boots without the loose files | U | M | remove package, reboot | ~60 (recipe) |
+| **P2a.6** soak, packaging, exit (**DONE**, 5f) | 1 h normal use incl. video and window dragging, 30 min under CPU/memory load, 3 cold boots from the **package** install; `radeon_dcn` and firmware `.hpkg` built | **P2a exit:** underflow 0, sampler PASS, no KDL, no visible artefact, app_server restart and fail-safe boot both work, package installs and boots without the loose files | U | M | remove package, reboot | ~60 (recipe) |
 | **P2a.7** (optional) own buffer, variant A | `scanout_buffer`/`scanout_fill` at 32 MiB, GOP copy (with `movntdqa` read), `frame_buffer_update`, `revert` ioctl, `set_surface` once | no blink, copy under 1 s or a black frame accepted; KDL visible; fail-safe boot still shows a picture; revert works | U | H | revert, reboot | ~150 |
 
 Risk labels: L no write or only proven writes; M proven writes in a new setting; H first time on this path.
@@ -504,13 +504,144 @@ Restored: good accelerant copy back (md5 6aaf3314...), settings back to the comm
 
 `radeon_dcn.accelerant` (good copy) installed, settings a comment line only, bring-up enabled; the desktop is paced by the vertical retrace. Recovery as in section 4.3; to return to stage 1 without removing the file, set `framebuffer_accelerant true` in the settings file and reboot. Backups on the box: `~/radeon_dcn.accelerant.good`, `~/radeon_dcn.settings.p2a4`, and those of 5d.
 
+## 5f. Results: P2a.6 (V, `ssh haiku780`, `p1c-dc` @ d156e9a then 45f6aa5, 2026-11-21 16:28-20:56)
+
+Logs (agent scratchpad): `p2a6_pkgboot1.txt` (first package boot), `p2a6_cold{1,2,3}.txt` (16:43, 16:51, 16:58), `p2a6_kill.txt`, `p2a6_failsafe.txt` (17:21), `p2a6_soak1h.txt` and `p2a6_load.txt` (run 1, package 0.1.0-1, 17:22-18:53), `p2a6b_soak1h.txt` and `p2a6b_load.txt` (run 2, package 0.1.0-2, 19:24-20:55). Committed excerpt: `docs/trace/p2a6-soak.txt`. The user watched the installs, boots, kills and the fail-safe boot (U). Not in any saved file, so session observations: the 0.1.0-2 install and its boot, the package and driver hashes, the on-box selftest line, the load commands, and everything marked U.
+
+### What was built
+
+| Commit | Files | Content |
+|---|---|---|
+| d156e9a | `packaging/radeon_dcn.PackageInfo`, `packaging/radeon_dcn_firmware.PackageInfo`, `tools/make_hpkg.sh`, `tools/fetch_firmware.sh`, `src/kernel/psp.c` (127 insertions, 23 deletions in 5 files) | two packages: `radeon_dcn` (driver, `dev/graphics` link, accelerant, third-party notices) and `radeon_dcn_firmware` (linux-firmware tag 20261019, sha256-pinned, `LICENSE.amdgpu`), both made by `package create` **on the box** by `make_hpkg.sh` (the plan's decision 9; whether the user confirmed it is not recorded). `psp.c` looks for the firmware in `/boot/system/non-packaged/data/firmware/amdgpu/` first, then `/boot/system/data/firmware/amdgpu/`, and logs `fw: loaded <path>` |
+| 45f6aa5 | `src/kernel/host.c` (+50 / -6), `packaging/radeon_dcn.PackageInfo` (version 0.1.0-2) | poller fix (below) |
+
+Two small differences from 4.1: `radeon_dcn` **requires** `radeon_dcn_firmware` (the plan said `suggests`), and `psp_13_0_4_ta.bin` is fetched and checked but only the DMCUB and TOC files are read by the driver (I: from `psp.c`). Which files the firmware package holds was not listed on the box.
+
+### Package install and cold boots (DONE)
+
+| Item | Result |
+|---|---|
+| First boot with 0.1.0-1 | `fw: loaded /boot/system/data/firmware/amdgpu/dcn_3_1_4_dmcub.bin` and `.../psp_13_0_4_toc.bin` (the **packaged** path); `bring-up: UP (No error) after 700269 us`, 665 writes done, 0 refused, hard-deny 0 in both parts; `retrace: semaphore 916 for team 139`. The listing in the log: `/boot/system/add-ons/accelerants/radeon_dcn.accelerant` (mode 555, 6304 B) and the `dev/graphics/radeon_dcn` link into `../../bin/radeon_dcn`, both dated 16:28, the **non-packaged firmware directory empty** and the non-packaged driver `bin` holding only `amdgpu_p0`. The user watched: **no blink, the desktop normal** (U) |
+| Cold boots 1-3 (16:43, 16:51, 16:58) | the packaged firmware path each time; UP after **700395, 710064, 699199 us** (0.70-0.71 s, as P2a.4/5); 665 writes, 0 refused; stack high water 5864 / 5224 / 5864 B; the retrace semaphore created for the app_server team. **No blink on any boot** (U) |
+
+### app_server kills (DONE)
+
+`kill` of the app_server team twice (130 -> 433 -> 507; `killall` is absent on the box, as in 5d). Each restart opened our node again and was `paced by the vertical retrace`; the driver report shows **one bring-up** both times (`bringups=1`) and a **new retrace semaphore per team**: 2190 for team 433, then 2567 for team 507, each created by the first `RDCN_GET_RETRACE_SEM` of the new team. This is the path of the changed semaphore-owner rule (5e deviations) that 5e had not run. The poller was **not** restarted (one `retrace poller: started` line). The desktop came back normal each time (U).
+
+### Fail-safe video boot (DONE)
+
+With the toggle (17:21, package 0.1.0-1 installed): `framebuffer: acc: framebuffer.accelerant`, `compositor paced by a timer`, our node published, **0 bring-ups** (`bringups=0`); the desktop was up (U).
+
+### Soak and load, run 1 (package 0.1.0-1): FAIL on poller CPU
+
+1 h idle soak (17:22-18:22): **15 windows, all BAD**, only on CPU: **1.37-1.41 %** per window against the limit of 1 %. Everything else was perfect: **216000 frames, period mean 16666795 ns, missed 0, underflow OTG 0 / HUBP 0**, per edge 16.3-17.1 ms after the first minutes. 30 min load run (16 `yes` + 4 `dd`, from the commit message and session; the load itself is not in a saved log): CPU **0.43-0.57 %** (the three load windows themselves read `ok`), underflow 0, but **1 missed frame** in the last window and **per-edge gaps up to 32.6 ms** (32.6, 29.4, 32.3 ms in the three windows). Total 324000 frames, windows 18, **bad 15: FAIL**.
+
+| Finding | Cause |
+|---|---|
+| CPU 1.4 % at idle | After each edge the poller slept 85 % of the frame, then polled every 250 us: 14.17 ms, then 2.5 ms in 0.25 ms steps, **about 10 wakeups per frame** (V, from the code of 5e). I: each wakeup costs more on an idle box (the core clocks down and has to leave idle), so the same code costs more CPU time than under load: the load windows read 0.43-0.57 %. **Inferred, not measured** (no frequency or idle-state data) |
+| Gaps to 32.6 ms and a missed frame under load | **Priority starvation** (I, consistent with the code): the poller ran at `B_URGENT_DISPLAY_PRIORITY` (20); 16 `yes` + 4 `dd` delayed it by up to 16 ms. The display itself is unaffected (the poller only reads); what suffers is the retrace semaphore release, so the compositor wakes late. Underflow stayed 0 |
+
+Note: the **same poller code** read 0.82-0.84 % in the first 10 minutes of 5e and 1.37-1.41 % here (nothing in the poller changed between 3a9f1eb and d156e9a). The difference is **not explained**; the idle-clock reason above is one candidate, nothing was measured to tell the candidates apart.
+
+### The fix, 45f6aa5 (package 0.1.0-2)
+
+| Change | Content |
+|---|---|
+| Wake schedule | `next_wake(prevRead, nominal)` = `prevRead + period - 200 us`, where `prevRead` is the last read that still showed the old count: the next edge cannot come before that plus one period. The poller sleeps until then and polls every 250 us. About **2.5 reads per frame** instead of 10 (the code's shortcut comment: it assumes the real period is within 200 us of nominal) |
+| Priority | the thread is spawned at `B_REAL_TIME_DISPLAY_PRIORITY` (was `B_URGENT_DISPLAY_PRIORITY`). Risk (I): a real-time thread that looped without sleeping would freeze the box; the loop sleeps on every path (`snooze` or `snooze_until`; read in the diff) |
+| Selftest | new `selftest: retrace wake schedule` (600 frames, edges every 16667 us, wake latency 0-150 us): **PASS on the box**, missed 0, late 0, **249 reads per 100 frames** (session; not in a saved log). The reads per frame of the real poller were not counted |
+| Package | `radeon_dcn` 0.1.0-2; driver md5 e5008e8821816b3bad69972814461e24, hpkg md5 363699bdd04d23e59dae7492657c822f (commit message and session; not re-hashed for this note). Installed 19:23, **UP after 701378 us** (session) |
+
+### Soak and load, run 2 (package 0.1.0-2): PASS
+
+| Item | Result |
+|---|---|
+| 1 h soak (19:24-20:25) | **15 windows, every one `ok`**; CPU **0.369-0.382 %**; per edge **16439-16788 us**; period mean 16666637 ns (-29 ns against nominal); missed 0; underflow 0; 216013 frames. (Run 1: per edge 14168-32559 us over soak and load) |
+| 30 min load run (20:25-20:55) | CPU **0.28 %** (0.2848, 0.2804, 0.2815); per edge 16438-16804 us; **missed 0**; underflow 0 |
+| Total | **324016 frames, period mean 16666637 ns, missed 0, windows 18, bad 0: PASS** |
+
+The CPU is a factor of about 3.7 lower than run 1 (0.38 against 1.40 %) for about a quarter of the reads, which fits the cause above. The per-edge spread shrank from up to 1.5 ms (5e) to 0.35 ms; the cause of 5e's open item 7 was not investigated, but the new schedule removes the 85 % sleep and the 250 us steps that item named (I).
+
+The `wakeups` column (edges at which app_server was waiting on the semaphore) reads 4532 / 29121 / 36000 in run 1 and 3113 / 24056 / 36001 in run 2 for the windows ending at 20, 30 and 40 min (36000 = every frame). So app_server had work for every frame in some windows, against about 11 % in an idle desktop (5e). Run 1 stays at 36000 up to 60 min; run 2 reads 18166 at 50 min and 2738 at 60 min. The cause is not recorded (video, window dragging or something else). In the load windows: run 1 35318 / 35299 / 35426, run 2 11903 / 35999 / 35989.
+
+### Evidence limits
+
+- **Not recorded: whether the user played video or dragged windows during either soak.** The user was not asked to report during them. The `wakeups` column shows drawing every frame for part of the run, which is not proof of video.
+- **The gradient strip was not shown**: the FMT dither question (2.6 item 6, R10) is still open, with only the colour patches "pretty much spot on" (5d).
+- No subjective check during the soaks: the underflow flags (sticky, never cleared by the poller, so the last window covers each run) and the poller statistics are the only record. No flicker was reported on the boots and kills; for the soaks nothing was reported either way.
+- The load was `yes` x16 and `dd` x4 (commit message). The `dd` arguments of these runs are not recorded; 5b used `dd bs=64M`. Whether it was a real **memory-bandwidth hog** (the plan's wording, R3) was not checked, nor whether the user watched the screen during it. The UMA contention question (section 8) stays unmeasured.
+- "No KDL" is I: the poller logged continuously (one start per run, 324000 frames), which a KDL or reboot would have broken; no KDL screen was reported to the agent.
+- The HUBP0 address was not sampled. The sampler is a text command on the misc node and is exclusive with the graphics path (section 7 item 4); frame rate and underflow come from the poller.
+- The cold-boot logs hold the firmware lines, the UP line and the semaphore only; the `scanout gate after: PASS` line is in none of the saved 5f logs (the first package boot has the commit-part and plane-part lines with refused 0 and hard-deny 0). 665 writes, 0 refused hold on all four package boots.
+- "Cold" is the user's word; whether each boot was a power-off or a reboot is not recorded (the uptime in the logs only shows each file was read right after boot).
+- How the package was installed on the box (copy into `/boot/system/packages`, reboot) was not captured, and the first package boot log is a read taken after the boot. The packages were built from a tree committed two minutes later (package files dated 16:28, d156e9a at 16:30): not checked that the tree is identical.
+- Syslog rotates at boot, so the kill logs and boot reads use the driver report, not the syslog, for the bring-up counts.
+- Procedure: Haiku `ps` puts the team id three fields from the end (`$(NF-3)`) when the command has arguments; `killall` is absent, use `kill <team>`.
+
+### P2a.6 against the section 5 exit
+
+| Criterion | Result |
+|---|---|
+| 1 h soak | **met**: the 1 h soak ran (run 2: 15 windows, all `ok`, 216013 frames, missed 0, underflow 0) |
+| Video and window dragging during it | **not shown**: whether either happened is not recorded; the `wakeups` column shows drawing every frame for part of the run (I), which is not proof |
+| 30 min under CPU/memory load | **met with caveat**: run 2, 30 min, missed 0, underflow 0, CPU 0.28 %; run 1 missed 1 frame (poller starvation, fixed in 45f6aa5; no underflow); a memory hog is not shown |
+| Underflow 0 | **met**: OTG 0 and HUBP 0 in every window of both runs (sticky flags) |
+| Sampler PASS | **met with caveat**: poller windows 18 / bad 0 / PASS in run 2 (60.000 fps, mean -29 ns, missed 0); the HUBP0 address term was not sampled |
+| No KDL | **met** (I: continuous logs; no KDL screen reported) |
+| No visible artefact | **met with caveat**: no blink on 4 package boots, 2 kills and the fail-safe boot (U); the gradient strip was not shown, and nothing was reported about the soaks |
+| app_server restart works | **met**: 2 kills, 1 bring-up, a new semaphore per team, retrace pacing again (also the `killall` term carried from 5e) |
+| Fail-safe boot works | **met**: toggle boot, 0 bring-ups, framebuffer only, desktop up |
+| Package installs and boots without the loose files | **met with caveat**: firmware from `/boot/system/data/...`, accelerant and link in `/boot/system/add-ons/...`, the non-packaged firmware directory empty; the non-packaged accelerant directory and driver link are not in the listing |
+| 3 cold boots from the package | **met**: 3 boots, UP 0.70-0.71 s, no blink (U) |
+| `.hpkg` built | **met**: `radeon_dcn` 0.1.0-2 and `radeon_dcn_firmware` 20261019-1, built on the box; sizes not recorded |
+
+**P2a.6 exit met except video and window dragging during the soak, which are unrecorded (the other caveats are in the rows above), after one rework: run 1 failed on poller CPU and the poller was changed.** 5e's open item 2 (CPU close to 1 %) is closed: 0.37-0.38 % idle, 0.28 % under load.
+
+### P2a exit summary
+
+The plan has one exit statement for P2a (the P2a.6 row, section 5). Its terms and the terms carried forward from 5b-5e:
+
+| Exit term | Status | Evidence |
+|---|---|---|
+| app_server runs on the DC-owned pipe, no blink | **met** | 5d (4 starts), 5e, 5f: 4 package boots and 2 restarts, no blink (U); 665 writes, 0 refused, hard-deny 0 each time |
+| Own accelerant, retrace pacing | **met** | `radeon_dcn.accelerant`, `paced by the vertical retrace` (5e, 5f); run 2 poller 324016 frames, missed 0 |
+| Underflow 0 | **met** | 5b (1800 s idle, 900 s load), 5e (10 min), 5f (both runs; sticky flags, 0) |
+| Sampler PASS | **met with caveat** | 5b time series with the address; 5e/5f poller windows (frame rate, underflow). No time series with the HUBP0 address on the production path |
+| Poller CPU < 1 % | **met** | 0.37-0.38 % idle, 0.28 % under load (5f run 2); was 1.4 % in run 1 |
+| No KDL | **met** | none reported in 5a-5f; for the long runs (5b, 5f) I: from continuous logs |
+| No visible artefact | **met with caveat** | colour patches by eye (5d); gradient strip never shown; no video report |
+| app_server restart works | **met** | 5d (twice), 5f (twice, new semaphore each time) |
+| Fail-safe boot works | **met** | 5d (toggle), 5f (toggle, package install) |
+| Fallback when our accelerant or node fails | **met with caveat** | `fail_at` boots (5c), removed accelerant and `fail_at checks` (5e); the corrupt-copy boot has no log (5e) |
+| Package installs and boots without loose files | **met with caveat** | 5f: packaged firmware, accelerant and link, 4 boots; how it was installed is not captured |
+| Real-desktop load (R3) | **met with caveat** | 5b 900 s, 5f 30 min with 16 `yes` + 4 `dd`; a memory-bandwidth hog not shown |
+| 1 h normal use with video and dragging | **not shown** | the 1 h ran; its content is not recorded |
+
+**Verdict: P2a is done as a working base, with these caveats and no failed term.** The plan's own text asks for an hour of video and window dragging; that is not recorded, and the gradient strip and a memory-bandwidth load were not run. **P2a.7** (own buffer, variant A) is optional and was not started.
+
+### Open items after P2a.6
+
+Carried from 5c and 5e, none blocks P2b:
+
+1. **A clone has a NULL frame buffer** (5e item 1): only the primary maps it.
+2. **`GET_PIXEL_CLOCK_LIMITS` is strict** (5e item 3): `B_BAD_VALUE` for any total other than the live one.
+3. **No `check_build.sh` gate for the accelerant's undefined symbols against `libroot.so`** (5e item 5).
+4. **An aborted commit still runs DC for 2.33 s** (5c, "Aborted commit").
+5. **Real-time priority** (new): the poller thread at `B_REAL_TIME_DISPLAY_PRIORITY` would freeze the box if its loop ever stopped sleeping. It sleeps on every path today; no test guards that.
+
+Closed here: 5e item 2 (poller CPU). 5e items 4 and 6 are unchanged; item 7 (per-edge spread) is smaller, cause not investigated. New and unexplained: the same poller code read 0.84 % in 5e and 1.4 % in the first soak. The `next_wake` assumption (real period within 200 us of nominal) holds for the live mode; recheck it when P2b adds modes.
+
+### Box state after P2a.6
+
+`radeon_dcn` 0.1.0-2 and `radeon_dcn_firmware` 20261019-1 installed as packages; the non-packaged firmware directory is empty and the non-packaged driver `bin` holds only `amdgpu_p0` (I: the loose `radeon_dcn` files were removed before the first package boot, per the listing). Bring-up enabled; the desktop is paced by the vertical retrace. Recovery as in section 4.3: the loader's "disable user add-ons" does **not** skip `/boot/system`, so for a package install use the fail-safe toggle (tested here) or `disabled true` in the settings file.
+
 ## 6. Risks and open questions
 
 | Risk | Level | Mitigation |
 |---|---|---|
 | R1 bring-up blocks app_server's first ioctl (seconds if REG_WAITs misbehave); a hang means no desktop | M | lazy trigger so fail-safe boot skips it; no thread cancel is possible (DC owns the worker), so the stage log pinpoints the step; `disabled true`; measured times in P2a.2 |
 | R2 same-address plane add behaves differently from P1d's different-address one | M, **closed in 5b** | P2a.2a dry first, P2a.2b watched; variant A stays as the proven alternative |
-| R3 **real-desktop load**: the carve-out is system DRAM (I), so CPU/GPU/memcpy traffic competes with display fetch; P1d soaked only a static image and a bar. DML watermarks with `disable_stutter`/`disable_z10`/`MPC_SPLIT_AVOID` (V, `dc_backend.c:450-452`) were computed for one plane; an underflow shows as flicker | M, **partly closed in 5b** (900 s load, underflow 0; P2a.6 still owes 30 min) | load test in P2a.2b and P2a.6; underflow flags in the sampler and the poller log |
+| R3 **real-desktop load**: the carve-out is system DRAM (I), so CPU/GPU/memcpy traffic competes with display fetch; P1d soaked only a static image and a bar. DML watermarks with `disable_stutter`/`disable_z10`/`MPC_SPLIT_AVOID` (V, `dc_backend.c:450-452`) were computed for one plane; an underflow shows as flicker | M, **closed with caveat in 5b and 5f** (900 s and 30 min load, underflow 0; the load was 16 `yes` + 4 `dd`, a memory-bandwidth hog is not shown) | load test in P2a.2b and P2a.6; underflow flags in the sampler and the poller log |
 | R4 stack depth, FPU in the ioctl context | L | all DC work already runs on the worker with a 128 KiB stack (high water 5864, V); the ioctl thread only waits |
 | R5 a replaced binary reloads the driver over a live DC (`binary_updated`, V) | M | reload guard (2.1), install = copy + reboot |
 | R6 HDMI hot-plug / sink power cycle: no HPD handling before P1e; the TMDS output keeps running, so a replug of the same monitor should recover, a different monitor does not | L | document; P1e |
@@ -542,6 +673,6 @@ Not solved by P2a (by design): modes other than 1920x1080@60 (P2b, blanking full
 - Whether devfs publishes a `graphics/` name and a `misc/` name from one driver linked only in `dev/graphics`: **yes** (5a).
 - `vesa_info.h` C compatibility, the exact `vm_clone_area` prototype in this hrev (private, header read: `vm/vm.h`, not compiled), and `B_CLONEABLE_AREA` on a write-combined physical mapping cloned by a user team.
 - PSP + DMUB load and `dc_create` timings are not in the P1c/P1d docs (hwinit 80 ms, detect 30 ms per link, commit+plane 55 ms are); the full bring-up time is now measured: 0.71 s to UP (5b).
-- Same-address plane behaviour (R2): closed in 5b. Real-desktop underflow behaviour (R3): 900 s under load clean (5b); the 30 min load run is P2a.6.
+- Same-address plane behaviour (R2): closed in 5b. Real-desktop underflow behaviour (R3): 900 s under load clean (5b); the 30 min load run is clean too (5f, run 2).
 - The packagefs boot-state selection as a recovery for a system-package install was not checked in the loader source.
 - Whether UMA carve-out bandwidth contention matters (I) was not measured.

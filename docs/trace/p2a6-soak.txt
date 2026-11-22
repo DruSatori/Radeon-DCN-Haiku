@@ -1,0 +1,99 @@
+P2a.6 - package install, 3 cold boots, app_server kills, fail-safe boot, 1 h soak + 30 min load run (twice: poller 0.1.0-1, then 0.1.0-2)
+Source: p2a6_pkgboot1.txt, p2a6_cold{1,2,3}.txt, p2a6_kill.txt, p2a6_failsafe.txt, p2a6_soak1h.txt, p2a6_load.txt (run 1, package 0.1.0-1, commit d156e9a), p2a6b_soak1h.txt, p2a6b_load.txt (run 2, package 0.1.0-2, commit 45f6aa5) (the 780M box, branch p1c-dc, 2026-11-21 16:28-20:56). Key lines only. Not in any saved file, so session observations: the 0.1.0-2 install (19:23, UP after 701378 us), the package and driver hashes, the on-box selftest line, the load commands (16 yes + 4 dd), everything marked U in the plan.
+Poller window verdict: period 16666666 +- 300000 ns, CPU < 1 %, underflow 0. The CPU is the poller thread's own. Windows 1-10 are 60 s, windows 11-18 are 600 s. "missed" = frame-counter jumps between two reads. "wakeups" = edges at which the retrace semaphore had a waiter (not poller reads).
+
+=== package 0.1.0-1, first boot (16:28 package files)
+framebuffer
+radeon_dcn_650000
+-r-xr-xr-x 1 user root 6304 Nov 21 16:28 /boot/system/add-ons/accelerants/radeon_dcn.accelerant
+lr-xr-xr-x 1 user root   20 Nov 21 16:28 /boot/system/add-ons/kernel/drivers/dev/graphics/radeon_dcn -> ../../bin/radeon_dcn
+/boot/system/non-packaged/add-ons/kernel/drivers/bin:
+amdgpu_p0
+
+/boot/system/non-packaged/data/firmware/amdgpu:
+fw: loaded /boot/system/data/firmware/amdgpu/dcn_3_1_4_dmcub.bin
+fw: loaded /boot/system/data/firmware/amdgpu/psp_13_0_4_toc.bin
+bring-up commit part as GATE_COMMIT: refused: SMU 0, lit path/DMCUB 0, HARD-DENY 0; dropped after abort/DMUB refusal 0
+bring-up plane part as GATE_COMMIT: refused: SMU 0, lit path/DMCUB 0, HARD-DENY 0; dropped after abort/DMUB refusal 0
+bring-up: UP (No error) after 700269 us; worker stack high water 5864; writes done 665 refused 0
+retrace: semaphore 916 for team 139: No error
+
+=== cold boots (driver report + fw lines; the first line is uptime)
+--- cold 1
+ 16:43:14  up   0:00,  0 users,  load average: 0.00, 0.00, 0.00
+fw: loaded /boot/system/data/firmware/amdgpu/dcn_3_1_4_dmcub.bin
+fw: loaded /boot/system/data/firmware/amdgpu/psp_13_0_4_toc.bin
+bring-up: UP (No error) after 700395 us; worker stack high water 5864; writes done 665 refused 0
+retrace: semaphore 839 for team 129: No error
+--- cold 2
+ 16:51:22  up   0:00,  0 users,  load average: 0.00, 0.00, 0.00
+fw: loaded /boot/system/data/firmware/amdgpu/dcn_3_1_4_dmcub.bin
+fw: loaded /boot/system/data/firmware/amdgpu/psp_13_0_4_toc.bin
+bring-up: UP (No error) after 710064 us; worker stack high water 5224; writes done 665 refused 0
+retrace: semaphore 839 for team 130: No error
+--- cold 3
+ 16:58:41  up   0:00,  0 users,  load average: 0.00, 0.00, 0.00
+fw: loaded /boot/system/data/firmware/amdgpu/dcn_3_1_4_dmcub.bin
+fw: loaded /boot/system/data/firmware/amdgpu/psp_13_0_4_toc.bin
+bring-up: UP (No error) after 699199 us; worker stack high water 5864; writes done 665 refused 0
+retrace: semaphore 803 for team 130: No error
+
+=== app_server killed twice (old/new = app_server team ids; the trailing number is unlabelled in the saved file and not used)
+old=130 new=433
+bringups=1
+retrace: semaphore 2190 for team 433: No error
+KERN: app_server: compositor paced by the vertical retrace
+old=433 new=507
+bringups=1
+retrace: semaphore 2190 for team 433: No error
+retrace: semaphore 2567 for team 507: No error
+KERN: app_server: compositor paced by the vertical retrace
+
+=== fail-safe video boot (toggle)
+ 17:21:25  up   0:03,  0 users,  load average: 0.00, 0.00, 0.00
+framebuffer
+radeon_dcn_650000
+bringups=0
+: KERN: framebuffer: acc: framebuffer.accelerant
+: KERN: app_server: compositor paced by a timer
+
+=== run 1 (poller as in 3a9f1eb/d156e9a), idle soak 17:22-18:22: all 15 windows BAD, CPU 1.37-1.41 %
+t+60 s: 3600 frames, 60.002 fps, period mean 16665995 ns, per edge 14169..16942 us, missed 0, wakeups 576; underflow OTG 0 HUBP 0 (sticky); CPU 1.3740 %: BAD
+t+600 s: 3600 frames, 59.999 fps, period mean 16666794 ns, per edge 16386..16944 us, missed 0, wakeups 457; underflow OTG 0 HUBP 0 (sticky); CPU 1.3923 %: BAD
+t+1200 s: 36000 frames, 59.999 fps, period mean 16666812 ns, per edge 16377..17142 us, missed 0, wakeups 4532; underflow OTG 0 HUBP 0 (sticky); CPU 1.3960 %: BAD
+t+1800 s: 36000 frames, 59.999 fps, period mean 16666808 ns, per edge 16382..16954 us, missed 0, wakeups 29121; underflow OTG 0 HUBP 0 (sticky); CPU 1.4090 %: BAD
+t+2400 s: 36000 frames, 59.999 fps, period mean 16666806 ns, per edge 16320..17025 us, missed 0, wakeups 36000; underflow OTG 0 HUBP 0 (sticky); CPU 1.4041 %: BAD
+t+3600 s: 36000 frames, 59.999 fps, period mean 16666809 ns, per edge 16379..16953 us, missed 0, wakeups 36000; underflow OTG 0 HUBP 0 (sticky); CPU 1.4131 %: BAD
+total 216000 frames, period mean 16666795 ns, missed 0; windows 15, bad 15: FAIL
+
+=== run 1, 30 min load run (16 yes + 4 dd), captured 18:53:59
+t+3600 s: 36000 frames, 59.999 fps, period mean 16666809 ns, per edge 16379..16953 us, missed 0, wakeups 36000; underflow OTG 0 HUBP 0 (sticky); CPU 1.4131 %: BAD
+total 216000 frames, period mean 16666795 ns, missed 0; windows 15, bad 15: FAIL
+t+4200 s: 36000 frames, 59.999 fps, period mean 16666803 ns, per edge 14168..32559 us, missed 0, wakeups 35318; underflow OTG 0 HUBP 0 (sticky); CPU 0.4786 %: ok
+total 252000 frames, period mean 16666796 ns, missed 0; windows 16, bad 15: FAIL
+t+4800 s: 36000 frames, 59.999 fps, period mean 16666808 ns, per edge 14168..29402 us, missed 0, wakeups 35299; underflow OTG 0 HUBP 0 (sticky); CPU 0.4346 %: ok
+total 288000 frames, period mean 16666797 ns, missed 0; windows 17, bad 15: FAIL
+t+5400 s: 36000 frames, 59.999 fps, period mean 16666811 ns, per edge 14168..32320 us, missed 1, wakeups 35426; underflow OTG 0 HUBP 0 (sticky); CPU 0.5661 %: ok
+total 324000 frames, period mean 16666799 ns, missed 1; windows 18, bad 15: FAIL
+
+=== run 2 (45f6aa5, package 0.1.0-2), idle soak 19:24-20:25: every window ok, CPU 0.369-0.382 %
+t+60 s: 3600 frames, 60.000 fps, period mean 16666660 ns, per edge 16446..16781 us, missed 0, wakeups 321; underflow OTG 0 HUBP 0 (sticky); CPU 0.3688 %: ok
+t+600 s: 3601 frames, 59.999 fps, period mean 16666672 ns, per edge 16446..16787 us, missed 0, wakeups 308; underflow OTG 0 HUBP 0 (sticky); CPU 0.3822 %: ok
+t+1200 s: 36001 frames, 60.000 fps, period mean 16666637 ns, per edge 16441..16780 us, missed 0, wakeups 3113; underflow OTG 0 HUBP 0 (sticky); CPU 0.3732 %: ok
+t+1800 s: 36001 frames, 60.000 fps, period mean 16666641 ns, per edge 16440..16788 us, missed 0, wakeups 24056; underflow OTG 0 HUBP 0 (sticky); CPU 0.3796 %: ok
+t+2400 s: 36001 frames, 60.000 fps, period mean 16666637 ns, per edge 16443..16788 us, missed 0, wakeups 36001; underflow OTG 0 HUBP 0 (sticky); CPU 0.3813 %: ok
+t+3600 s: 36001 frames, 60.000 fps, period mean 16666636 ns, per edge 16441..16788 us, missed 0, wakeups 2738; underflow OTG 0 HUBP 0 (sticky); CPU 0.3712 %: ok
+total 216013 frames, period mean 16666637 ns, missed 0; windows 15, bad 0: PASS
+
+=== run 2, 30 min load run (16 yes + 4 dd), captured 20:55:49
+t+3600 s: 36001 frames, 60.000 fps, period mean 16666636 ns, per edge 16441..16788 us, missed 0, wakeups 2738; underflow OTG 0 HUBP 0 (sticky); CPU 0.3712 %: ok
+total 216013 frames, period mean 16666637 ns, missed 0; windows 15, bad 0: PASS
+t+4200 s: 36001 frames, 60.000 fps, period mean 16666635 ns, per edge 16445..16804 us, missed 0, wakeups 11903; underflow OTG 0 HUBP 0 (sticky); CPU 0.2848 %: ok
+total 252014 frames, period mean 16666637 ns, missed 0; windows 16, bad 0: PASS
+t+4800 s: 36001 frames, 60.000 fps, period mean 16666638 ns, per edge 16448..16776 us, missed 0, wakeups 35999; underflow OTG 0 HUBP 0 (sticky); CPU 0.2804 %: ok
+total 288015 frames, period mean 16666637 ns, missed 0; windows 17, bad 0: PASS
+t+5400 s: 36001 frames, 60.000 fps, period mean 16666640 ns, per edge 16438..16788 us, missed 0, wakeups 35989; underflow OTG 0 HUBP 0 (sticky); CPU 0.2815 %: ok
+total 324016 frames, period mean 16666637 ns, missed 0; windows 18, bad 0: PASS
+
+=== run 2 on-box selftest (session, not in a saved file)
+selftest: retrace wake schedule: missed 0, late 0, 249 reads per 100 frames: PASS

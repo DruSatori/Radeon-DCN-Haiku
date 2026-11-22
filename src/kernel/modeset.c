@@ -1,0 +1,331 @@
+/*
+ * Copyright 2026 Druware. Distributed under the terms of the MIT License.
+ *
+ * rdcn_modeset (docs/AMDGPU-P2B-PLAN.md 2.3): one machine for both heads.
+ *   1 UP, not DEGRADED (decision 15) or DEAD, head not stuck; real modesets
+ *     only when allowed and no dry plan ran this boot; one caller at a time
+ *   2 sanity and a surface (2.2)         3 validate (DC + DML, no write)
+ *   4 the head runs the mode already: done (unless FORCE)
+ *   5 fill the slot (VRAM only)          6 commit (new stream; m NULL: stream-off)
+ *   7 verify                             8 publish (head 0)
+ *   9 on a commit or verify failure, revert once: head 0 a full modeset to
+ *     native on the GOP surface, head 1 stream-off; if that fails too head 0
+ *     is DEAD (sticky) and head 1 stuck. Returns the original error.
+ * A dry run (RDCN_MS_DRY) stops after 6, logs a read-only verify of the
+ * unchanged hardware and marks the boot planned.
+ */
+#include "modeset.h"
+
+#include <string.h>
+
+static bool
+same_timing(const dcn_mode* a, const dcn_mode* b)
+{
+	return memcmp(a, b, sizeof(*a)) == 0;
+}
+
+static bool
+sane(const dcn_mode* m)
+{
+	return m->clock_khz >= 25000 && m->clock_khz <= 165000 && !(m->flags & DCN_MODE_INTERLACE)
+		&& m->hdisplay != 0 && m->hdisplay <= m->hsync_start && m->hsync_start < m->hsync_end
+		&& m->hsync_end <= m->htotal && m->vdisplay != 0 && m->vdisplay <= m->vsync_start
+		&& m->vsync_start < m->vsync_end && m->vsync_end <= m->vtotal && m->htotal <= 16384
+		&& m->vtotal <= 16384;
+}
+
+bool
+rdcn_slot_pick(const struct rdcn_ms* ms, int head, const dcn_mode* m, dcn_surface* s)
+{
+	memset(s, 0, sizeof(*s));
+	if (head == 0 && same_timing(m, &ms->native)) {
+		*s = ms->gop;
+		return true;
+	}
+	s->carve_offset = head == 1 ? RDCN_SLOT_HEAD1
+		: ms->head[0].surf.carve_offset == RDCN_SLOT_A ? RDCN_SLOT_B : RDCN_SLOT_A;
+	s->pitch_bytes = (m->hdisplay * 4 + 255) & ~255u;
+	s->width = m->hdisplay;
+	s->height = m->vdisplay;
+	s->format = DCN_FMT_XRGB8888;
+	return (uint64)s->pitch_bytes * s->height <= RDCN_SLOT_BYTES;
+}
+
+/* step 9: the original error stays the result */
+static void
+revert(struct rdcn_ms* ms, int head)
+{
+	const struct rdcn_ms_ops* o = ms->ops;
+	const dcn_mode* m = head == 0 ? &ms->native : NULL;
+	const dcn_surface* s = head == 0 ? &ms->gop : NULL;
+	bool ok = o->commit(ms->ctx, head, m, s, RDCN_STEP_REVERT) == B_OK
+		&& o->verify(ms->ctx, head, m, s, RDCN_STEP_REVERT) == B_OK;
+	struct rdcn_ms_head* h = &ms->head[head];
+	if (ok && head == 0) {
+		h->live = true;
+		h->mode = ms->native;
+		h->surf = ms->gop;
+		o->publish(ms->ctx, 0, &ms->native, &ms->gop);
+	} else if (ok)
+		h->live = false;
+	else if (head == 0)
+		ms->state = RDCN_MS_DEAD;
+	else
+		h->stuck = true;
+	o->log("modeset: head %d revert (%s) %s\n", head, head == 0 ? "native on the GOP surface"
+		: "stream-off", ok ? "done" : head == 0 ? "FAILED: DEAD, no more DC calls; reboot"
+		: "FAILED: head 1 stuck, no more head-1 calls");
+}
+
+static status_t
+run(struct rdcn_ms* ms, int head, const dcn_mode* m, uint32 flags)
+{
+	const struct rdcn_ms_ops* o = ms->ops;
+	struct rdcn_ms_head* h = &ms->head[head];
+	bool dry = (flags & RDCN_MS_DRY) != 0;
+	dcn_surface s;
+	status_t st;
+	if (ms->state == RDCN_MS_DOWN)
+		return B_NO_INIT;
+	if (ms->state != RDCN_MS_UP || h->stuck)
+		return B_NOT_ALLOWED;
+	/* a dry commit leaves DC's state and the DMUB write pointer ahead of the hardware */
+	if (!dry && (!ms->real || ms->planned))
+		return B_NOT_ALLOWED;
+	if (m == NULL) {
+		/* shortcut: the lit head has no off state until DPMS (P2b.11) */
+		if (head == 0)
+			return B_BAD_VALUE;
+		memset(&s, 0, sizeof(s));
+		if (!h->live && !dry)
+			return B_OK;
+	} else {
+		if (!sane(m) || !rdcn_slot_pick(ms, head, m, &s))
+			return B_BAD_VALUE;
+		if (o->validate(ms->ctx, head, m, &s) != B_OK)
+			return B_BAD_VALUE;	/* hardware untouched */
+		if (!dry && !(flags & RDCN_MS_FORCE) && h->live && same_timing(&h->mode, m))
+			return B_OK;
+		if (o->fill(ms->ctx, head, m, &s) != B_OK)
+			return B_IO_ERROR;
+	}
+	uint32 f = (dry ? RDCN_STEP_DRY : 0)
+		| (!dry && ms->fail[head] == RDCN_FAIL_COMMIT ? RDCN_STEP_FAIL : 0);
+	st = o->commit(ms->ctx, head, m, m != NULL ? &s : NULL, f);
+	if (dry) {
+		ms->planned = true;
+		status_t v = o->verify(ms->ctx, head, m, m != NULL ? &s : NULL, RDCN_STEP_DRY);
+		o->log("modeset: head %d dry commit %s; verify against the unchanged hardware %s\n",
+			head, st == B_OK ? "ok" : "FAILED", v == B_OK ? "passes" : "fails");
+		return st;
+	}
+	if (st == B_OK)
+		st = o->verify(ms->ctx, head, m, m != NULL ? &s : NULL,
+			ms->fail[head] == RDCN_FAIL_VERIFY ? RDCN_STEP_FAIL : 0);
+	if (st != B_OK) {
+		revert(ms, head);
+		return st;
+	}
+	h->live = m != NULL;
+	if (m != NULL) {
+		h->mode = *m;
+		h->surf = s;
+	}
+	if (head == 0)
+		o->publish(ms->ctx, 0, m, &s);
+	return B_OK;
+}
+
+status_t
+rdcn_modeset(struct rdcn_ms* ms, int head, const dcn_mode* m, uint32 flags)
+{
+	if (head < 0 || head >= RDCN_HEADS)
+		return B_BAD_INDEX;
+	if (__atomic_exchange_n(&ms->busy, 1, __ATOMIC_ACQUIRE) != 0)
+		return B_BUSY;
+	status_t st = run(ms, head, m, flags);
+	__atomic_store_n(&ms->busy, 0, __ATOMIC_RELEASE);
+	return st;
+}
+
+/*
+ * selftest: fake steps record one letter per call (V validate, F fill, C commit,
+ * c stream-off, D dry commit, Y verify, y verify off, E dry verify, R revert
+ * commit, r revert verify, P publish) and fail the calls whose index is in a
+ * mask (or that carry RDCN_STEP_FAIL).
+ */
+static struct {
+	struct rdcn_ms* ms;
+	char seq[32];
+	uint32 n, failMask;
+	bool reenter;
+	status_t inner;
+} sFake;
+
+static status_t
+fake(char c, uint32 f)
+{
+	uint32 i = sFake.n;
+	if (i < sizeof(sFake.seq) - 1)
+		sFake.seq[sFake.n++] = c;
+	return (sFake.failMask >> i & 1) || (f & RDCN_STEP_FAIL) ? B_ERROR : B_OK;
+}
+
+static status_t
+fake_validate(void* c, int head, const dcn_mode* m, const dcn_surface* s)
+{
+	if (sFake.reenter) {
+		sFake.reenter = false;
+		sFake.inner = rdcn_modeset(sFake.ms, head, m, 0);
+	}
+	return fake('V', 0);
+}
+
+static status_t
+fake_fill(void* c, int head, const dcn_mode* m, const dcn_surface* s)
+{
+	return fake('F', 0);
+}
+
+static status_t
+fake_commit(void* c, int head, const dcn_mode* m, const dcn_surface* s, uint32 f)
+{
+	return fake(f & RDCN_STEP_REVERT ? 'R' : f & RDCN_STEP_DRY ? 'D' : m != NULL ? 'C' : 'c', f);
+}
+
+static status_t
+fake_verify(void* c, int head, const dcn_mode* m, const dcn_surface* s, uint32 f)
+{
+	return fake(f & RDCN_STEP_REVERT ? 'r' : f & RDCN_STEP_DRY ? 'E' : m != NULL ? 'Y' : 'y', f);
+}
+
+static void
+fake_publish(void* c, int head, const dcn_mode* m, const dcn_surface* s)
+{
+	fake('P', 0);
+}
+
+static void
+quiet(const char* fmt, ...)
+{
+}
+
+static const struct rdcn_ms_ops kFake = { fake_validate, fake_fill, fake_commit, fake_verify,
+	fake_publish, quiet };
+static const dcn_mode kNative = { 148500, 1920, 2008, 2052, 2200, 1080, 1084, 1089, 1125, 3 };
+static const dcn_mode kX = { 74250, 1280, 1390, 1430, 1650, 720, 725, 730, 750, 3 };
+static const dcn_mode kY = { 65000, 1024, 1048, 1184, 1344, 768, 771, 777, 806, 0 };
+
+static void
+fake_reset(struct rdcn_ms* ms, bool real)
+{
+	memset(ms, 0, sizeof(*ms));
+	ms->ops = &kFake;
+	ms->state = RDCN_MS_UP;
+	ms->real = real;
+	ms->native = kNative;
+	ms->gop = (dcn_surface){ 0, 7680, 1920, 1080, DCN_FMT_ARGB8888 };
+	ms->head[0].live = true;
+	ms->head[0].mode = kNative;
+	ms->head[0].surf = ms->gop;
+}
+
+/* one call: its result, the steps it ran, and the state after it */
+static bool
+fake_case(struct rdcn_ms* ms, int head, const dcn_mode* m, uint32 flags, uint32 mask,
+	status_t want, const char* seq, int32 state)
+{
+	memset(sFake.seq, 0, sizeof(sFake.seq));
+	sFake.ms = ms;
+	sFake.n = 0;
+	sFake.failMask = mask;
+	status_t st = rdcn_modeset(ms, head, m, flags);
+	return st == want && strcmp(sFake.seq, seq) == 0 && ms->state == state && ms->busy == 0;
+}
+
+bool
+rdcn_ms_selftest(void (*log)(const char* fmt, ...))
+{
+	struct rdcn_ms ms;
+	uint32 n = 0, bad = 0;
+	dcn_surface s;
+	/* sane, but 4096 x 4 x 1100 bytes do not fit a 16 MiB slot */
+	dcn_mode big = { 74250, 4096, 4096, 4100, 4200, 1100, 1100, 1105, 1125, 0 };
+#define CASE(x)	(n++, bad += !(x))
+	/* gates: down, degraded, dead, real refused (this build), bad modes, a second caller */
+	fake_reset(&ms, false);
+	ms.state = RDCN_MS_DOWN;
+	CASE(fake_case(&ms, 0, &kX, 0, 0, B_NO_INIT, "", RDCN_MS_DOWN));
+	ms.state = RDCN_MS_DEGRADED;
+	CASE(fake_case(&ms, 0, &kX, RDCN_MS_DRY, 0, B_NOT_ALLOWED, "", RDCN_MS_DEGRADED));
+	ms.state = RDCN_MS_UP;
+	CASE(fake_case(&ms, 1, &kX, 0, 0, B_NOT_ALLOWED, "", RDCN_MS_UP));
+	CASE(fake_case(&ms, 2, &kX, 0, 0, B_BAD_INDEX, "", RDCN_MS_UP));
+	CASE(fake_case(&ms, 1, &big, RDCN_MS_DRY, 0, B_BAD_VALUE, "", RDCN_MS_UP));
+	dcn_mode slow = kX;
+	slow.clock_khz = 24000;
+	CASE(fake_case(&ms, 1, &slow, RDCN_MS_DRY, 0, B_BAD_VALUE, "", RDCN_MS_UP));
+	CASE(fake_case(&ms, 0, NULL, RDCN_MS_DRY, 0, B_BAD_VALUE, "", RDCN_MS_UP));
+	sFake.reenter = true;
+	CASE(fake_case(&ms, 1, &kX, RDCN_MS_DRY, 0, B_OK, "VFDE", RDCN_MS_UP) && ms.planned
+		&& sFake.inner == B_BUSY);
+	ms.real = true;	/* a dry plan ran: real refused for the rest of the boot */
+	CASE(fake_case(&ms, 1, &kX, 0, 0, B_NOT_ALLOWED, "", RDCN_MS_UP));
+	/* real path, head 0: success, failure injected at each step, double failures */
+	fake_reset(&ms, true);
+	CASE(fake_case(&ms, 0, &kX, 0, 0, B_OK, "VFCYP", RDCN_MS_UP)
+		&& ms.head[0].surf.carve_offset == RDCN_SLOT_A && same_timing(&ms.head[0].mode, &kX));
+	CASE(fake_case(&ms, 0, &kX, 0, 0, B_OK, "V", RDCN_MS_UP));	/* live already */
+	CASE(fake_case(&ms, 0, &kX, RDCN_MS_FORCE, 0, B_OK, "VFCYP", RDCN_MS_UP)
+		&& ms.head[0].surf.carve_offset == RDCN_SLOT_B);	/* ping-pong */
+	CASE(fake_case(&ms, 0, &kY, 0, 0, B_OK, "VFCYP", RDCN_MS_UP)
+		&& ms.head[0].surf.carve_offset == RDCN_SLOT_A);
+	CASE(fake_case(&ms, 0, &kNative, 0, 0, B_OK, "VFCYP", RDCN_MS_UP)
+		&& ms.head[0].surf.carve_offset == 0 && ms.head[0].surf.format == DCN_FMT_ARGB8888);
+	CASE(fake_case(&ms, 0, &kX, 0, 1u << 0, B_BAD_VALUE, "V", RDCN_MS_UP)
+		&& same_timing(&ms.head[0].mode, &kNative));
+	CASE(fake_case(&ms, 0, &kX, 0, 1u << 1, B_IO_ERROR, "VF", RDCN_MS_UP));
+	CASE(fake_case(&ms, 0, &kX, 0, 1u << 2, B_ERROR, "VFCRrP", RDCN_MS_UP)
+		&& same_timing(&ms.head[0].mode, &kNative) && ms.head[0].surf.carve_offset == 0);
+	CASE(fake_case(&ms, 0, &kX, 0, 1u << 3, B_ERROR, "VFCYRrP", RDCN_MS_UP));
+	ms.fail[0] = RDCN_FAIL_COMMIT;
+	CASE(fake_case(&ms, 0, &kX, 0, 0, B_ERROR, "VFCRrP", RDCN_MS_UP));
+	ms.fail[0] = RDCN_FAIL_VERIFY;
+	CASE(fake_case(&ms, 0, &kX, 0, 0, B_ERROR, "VFCYRrP", RDCN_MS_UP));
+	ms.fail[0] = RDCN_FAIL_NONE;
+	CASE(fake_case(&ms, 0, &kX, 0, 1u << 2 | 1u << 3, B_ERROR, "VFCR", RDCN_MS_DEAD));
+	CASE(fake_case(&ms, 0, &kNative, 0, 0, B_NOT_ALLOWED, "", RDCN_MS_DEAD));
+	CASE(fake_case(&ms, 1, &kX, 0, 0, B_NOT_ALLOWED, "", RDCN_MS_DEAD));
+	fake_reset(&ms, true);
+	CASE(fake_case(&ms, 0, &kX, 0, 1u << 3 | 1u << 5, B_ERROR, "VFCYRr", RDCN_MS_DEAD));
+	/* head 1: slot, stream-off, revert = stream-off, stuck; head 0 unaffected */
+	fake_reset(&ms, true);
+	CASE(fake_case(&ms, 1, NULL, 0, 0, B_OK, "", RDCN_MS_UP));	/* already off */
+	CASE(fake_case(&ms, 1, &kNative, 0, 0, B_OK, "VFCY", RDCN_MS_UP) && ms.head[1].live
+		&& ms.head[1].surf.carve_offset == RDCN_SLOT_HEAD1);
+	CASE(fake_case(&ms, 1, NULL, 0, 0, B_OK, "cy", RDCN_MS_UP) && !ms.head[1].live);
+	CASE(fake_case(&ms, 1, &kX, 0, 1u << 2, B_ERROR, "VFCRr", RDCN_MS_UP) && !ms.head[1].live
+		&& !ms.head[1].stuck);
+	ms.fail[1] = RDCN_FAIL_VERIFY;
+	CASE(fake_case(&ms, 1, &kX, 0, 0, B_ERROR, "VFCYRr", RDCN_MS_UP));
+	ms.fail[1] = RDCN_FAIL_NONE;
+	CASE(fake_case(&ms, 1, &kX, 0, 1u << 2 | 1u << 3, B_ERROR, "VFCR", RDCN_MS_UP)
+		&& ms.head[1].stuck);
+	CASE(fake_case(&ms, 1, NULL, 0, 0, B_NOT_ALLOWED, "", RDCN_MS_UP));
+	CASE(fake_case(&ms, 0, &kX, 0, 0, B_OK, "VFCYP", RDCN_MS_UP));
+	/* slot allocator */
+	fake_reset(&ms, true);
+	CASE(rdcn_slot_pick(&ms, 0, &kNative, &s) && s.carve_offset == 0 && s.pitch_bytes == 7680);
+	CASE(rdcn_slot_pick(&ms, 0, &kX, &s) && s.carve_offset == RDCN_SLOT_A && s.pitch_bytes == 5120
+		&& s.format == DCN_FMT_XRGB8888);
+	ms.head[0].surf.carve_offset = RDCN_SLOT_A;
+	CASE(rdcn_slot_pick(&ms, 0, &kX, &s) && s.carve_offset == RDCN_SLOT_B);
+	CASE(rdcn_slot_pick(&ms, 1, &kNative, &s) && s.carve_offset == RDCN_SLOT_HEAD1
+		&& s.carve_offset + (uint64)s.pitch_bytes * s.height <= RDCN_SLOT_RESERVE);
+	CASE(!rdcn_slot_pick(&ms, 0, &big, &s));
+#undef CASE
+	log("selftest: modeset machine (fake steps: gates, dry plan, success, a failure at every"
+		" step, revert, DEAD, head-1 stuck, B_BUSY, fail_at) and slots A/B/head 1: %u cases,"
+		" wrong %u: %s\n", n, bad, bad == 0 ? "PASS" : "FAIL");
+	return bad == 0;
+}

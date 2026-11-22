@@ -14,6 +14,8 @@
 #   5 upstream/ unmodified (MANIFEST), patches/ regenerates identically
 #   6 licence gate (with the allowlist)
 #   7 with REF_P1B: the cross-built radeon_dcn_p1b has the box build's shape
+#   8 every undefined symbol of radeon_dcn.accelerant is a libroot.so export;
+#     the host selftest (tests/host_selftest.c, native cc or $HOSTCC) passes
 set -u
 B=$1
 S=$2
@@ -70,6 +72,24 @@ check_elf "$B/radeon_dcn" radeon_dcn
 check_syms "$B/radeon_dcn" radeon_dcn
 x86_64-linux-gnu-size "$B/radeon_dcn" | tail -n 1 | awk '{ print "INFO size text", $1, "data", $2, "bss", $3 }'
 ls -l "$B/radeon_dcn" | awk '{ print "INFO file", $5, "bytes" }'
+
+echo "== radeon_dcn.accelerant"
+# P2a 5f item 3: an undefined symbol libroot.so does not export fails app_server's load_add_on
+x86_64-linux-gnu-nm -D --defined-only "$S/lib/libroot.so" | awk '{ sub(/@.*/, "", $3); print $3 }' \
+	| sort -u > "$T/rexp"
+x86_64-linux-gnu-nm -D --undefined-only "$B/radeon_dcn.accelerant" | awk '{ sub(/@.*/, "", $2); print $2 }' \
+	| sort -u > "$T/acc.undef"
+missing=$(comm -23 "$T/acc.undef" "$T/rexp")
+[ -z "$missing" ] && ok "undefined radeon_dcn.accelerant: $(wc -l < "$T/acc.undef") symbols, all libroot.so exports" \
+	|| bad "undefined radeon_dcn.accelerant not exported by libroot.so: $missing"
+
+echo "== host selftest (P2b.0: EDID lists, test pattern, modeset machine, slots)"
+${HOSTCC:-cc} -std=gnu11 -O2 -Wall -Wextra -Wno-unused-parameter -Wno-missing-field-initializers \
+	-Wno-sign-compare -Werror -Iinclude -Isrc/kernel tests/host_selftest.c src/kernel/modeset.c \
+	-o "$T/host_selftest" > "$T/hst" 2>&1 && "$T/host_selftest" docs/trace >> "$T/hst" 2>&1
+r=$?
+grep -E '^(FAIL|     want)|error' "$T/hst"
+[ $r -eq 0 ] && ok "$(tail -n 1 "$T/hst")" || bad "host selftest: $(tail -n 1 "$T/hst")"
 
 echo "== DC alone (before dm-lite)"
 roots=$(grep -v '^#' tools/dc_roots.txt | grep -v '^worker_start$' | sed 's/^/-Wl,-u,/' | tr '\n' ' ')

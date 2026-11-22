@@ -1,0 +1,127 @@
+/*
+ * Copyright 2007-2014, Axel Dörfler, axeld@pinc-software.de.
+ * Copyright 2026 Druware.
+ * Distributed under the terms of the MIT License.
+ *
+ * The shared mode tables (docs/AMDGPU-P2B-PLAN.md 2.1): the VESA/DMT entries
+ * of Haiku's kBaseModeList (create_display_modes.cpp) that are progressive and
+ * at most 165 MHz (640x350/640x400 left out), and the progressive CTA-861 VICs
+ * the plan's three sinks name. Plain C on dcn_mode: kernel, accelerant and
+ * host tests. Integer arithmetic only (the kernel builds without FPU).
+ */
+#ifndef RDCN_MODES_H
+#define RDCN_MODES_H
+
+#include "dcn_backend.h"
+
+#define RDCN_PP	(DCN_MODE_PHSYNC | DCN_MODE_PVSYNC)
+
+/* refresh in mHz */
+static inline uint32
+rdcn_mhz(const dcn_mode* m)
+{
+	return m->htotal == 0 || m->vtotal == 0 ? 0
+		: (uint32)((uint64)m->clock_khz * 1000000 / ((uint64)m->htotal * m->vtotal));
+}
+
+/* rounded Hz and line rate in kHz, as the range-descriptor test compares them (drm_mode_vrefresh) */
+static inline uint32
+rdcn_hz(const dcn_mode* m)
+{
+	return (rdcn_mhz(m) + 500) / 1000;
+}
+
+static inline uint32
+rdcn_line_khz(const dcn_mode* m)
+{
+	return m->htotal == 0 ? 0 : (m->clock_khz + m->htotal / 2) / m->htotal;
+}
+
+static inline const dcn_mode*
+rdcn_dmt(uint32* count)
+{
+	static const dcn_mode k[] = {
+		{ 25175, 640, 656, 752, 800, 480, 490, 492, 525, 0 },
+		{ 31500, 640, 664, 704, 832, 480, 489, 492, 520, 0 },
+		{ 31500, 640, 656, 720, 840, 480, 481, 484, 500, 0 },
+		{ 36000, 640, 696, 752, 832, 480, 481, 484, 509, 0 },
+		{ 29580, 800, 816, 896, 992, 480, 481, 484, 497, DCN_MODE_PVSYNC },
+		{ 38100, 800, 832, 960, 1088, 600, 602, 606, 620, 0 },
+		{ 40000, 800, 840, 968, 1056, 600, 601, 605, 628, RDCN_PP },
+		{ 49500, 800, 816, 896, 1056, 600, 601, 604, 625, RDCN_PP },
+		{ 50000, 800, 856, 976, 1040, 600, 637, 643, 666, RDCN_PP },
+		{ 56250, 800, 832, 896, 1048, 600, 601, 604, 631, RDCN_PP },
+		{ 65000, 1024, 1048, 1184, 1344, 768, 771, 777, 806, 0 },
+		{ 75000, 1024, 1048, 1184, 1328, 768, 771, 777, 806, 0 },
+		{ 78750, 1024, 1040, 1136, 1312, 768, 769, 772, 800, RDCN_PP },
+		{ 94500, 1024, 1072, 1168, 1376, 768, 769, 772, 808, RDCN_PP },
+		{ 81640, 1152, 1216, 1336, 1520, 864, 865, 868, 895, RDCN_PP },
+		{ 94200, 1152, 1184, 1280, 1472, 864, 865, 868, 914, RDCN_PP },
+		{ 108000, 1152, 1216, 1344, 1600, 864, 865, 868, 900, RDCN_PP },
+		{ 121500, 1152, 1216, 1344, 1568, 864, 865, 868, 911, RDCN_PP },
+		{ 74520, 1280, 1368, 1424, 1656, 720, 724, 730, 750, RDCN_PP },
+		{ 83460, 1280, 1344, 1480, 1680, 800, 801, 804, 828, DCN_MODE_PVSYNC },
+		{ 108000, 1280, 1328, 1440, 1688, 1024, 1025, 1028, 1066, RDCN_PP },
+		{ 135000, 1280, 1296, 1440, 1688, 1024, 1025, 1028, 1066, RDCN_PP },
+		{ 157500, 1280, 1344, 1504, 1728, 1024, 1025, 1028, 1072, RDCN_PP },
+		{ 85500, 1360, 1424, 1536, 1792, 768, 771, 778, 795, RDCN_PP },
+		{ 85765, 1366, 1494, 1624, 1798, 768, 770, 776, 795, RDCN_PP },
+		{ 122600, 1400, 1488, 1640, 1880, 1050, 1051, 1054, 1087, RDCN_PP },
+		{ 155800, 1400, 1464, 1784, 1912, 1050, 1052, 1064, 1090, RDCN_PP },
+		{ 106500, 1440, 1520, 1672, 1904, 900, 901, 904, 932, RDCN_PP },
+		{ 120420, 1600, 1632, 2088, 2120, 900, 918, 927, 946, RDCN_PP },
+		{ 162000, 1600, 1664, 1856, 2160, 1200, 1201, 1204, 1250, RDCN_PP },
+		{ 147100, 1680, 1784, 1968, 2256, 1050, 1051, 1054, 1087, RDCN_PP },
+		{ 148500, 1920, 2008, 2052, 2200, 1080, 1084, 1089, 1125, RDCN_PP },
+	};
+	*count = sizeof(k) / sizeof(k[0]);
+	return k;
+}
+
+/*
+ * CTA-861 progressive VICs (I: from the standard by memory; VIC 3, 4, 16, 18
+ * and 19 match the Samsung's own DTDs byte for byte). NULL: not in the table
+ * (interlaced VICs 5 and 20 are left out on purpose, filter (b)).
+ */
+static inline const dcn_mode*
+rdcn_vic(uint32 vic)
+{
+	static const struct { uint8 vic; dcn_mode m; } k[] = {
+		{ 1, { 25175, 640, 656, 752, 800, 480, 490, 492, 525, 0 } },
+		{ 2, { 27000, 720, 736, 798, 858, 480, 489, 495, 525, 0 } },
+		{ 3, { 27000, 720, 736, 798, 858, 480, 489, 495, 525, 0 } },
+		{ 4, { 74250, 1280, 1390, 1430, 1650, 720, 725, 730, 750, RDCN_PP } },
+		{ 16, { 148500, 1920, 2008, 2052, 2200, 1080, 1084, 1089, 1125, RDCN_PP } },
+		{ 17, { 27000, 720, 732, 796, 864, 576, 581, 586, 625, 0 } },
+		{ 18, { 27000, 720, 732, 796, 864, 576, 581, 586, 625, 0 } },
+		{ 19, { 74250, 1280, 1720, 1760, 1980, 720, 725, 730, 750, RDCN_PP } },
+		{ 31, { 148500, 1920, 2448, 2492, 2640, 1080, 1084, 1089, 1125, RDCN_PP } },
+		{ 32, { 74250, 1920, 2558, 2602, 2750, 1080, 1084, 1089, 1125, RDCN_PP } },
+		{ 33, { 74250, 1920, 2448, 2492, 2640, 1080, 1084, 1089, 1125, RDCN_PP } },
+		{ 34, { 74250, 1920, 2008, 2052, 2200, 1080, 1084, 1089, 1125, RDCN_PP } },
+		{ 60, { 59400, 1280, 3040, 3080, 3300, 720, 725, 730, 750, RDCN_PP } },
+		{ 61, { 74250, 1280, 3700, 3740, 3960, 720, 725, 730, 750, RDCN_PP } },
+		{ 62, { 74250, 1280, 3040, 3080, 3300, 720, 725, 730, 750, RDCN_PP } },
+	};
+	for (uint32 i = 0; i < sizeof(k) / sizeof(k[0]); i++)
+		if (k[i].vic == vic)
+			return &k[i].m;
+	return NULL;
+}
+
+/* Haiku's _AddBaseMode rule: the first table entry of that size within 1.2 % of hz */
+static inline const dcn_mode*
+rdcn_dmt_find(uint32 w, uint32 h, uint32 hz)
+{
+	uint32 n;
+	const dcn_mode* k = rdcn_dmt(&n);
+	for (uint32 i = 0; i < n; i++) {
+		uint32 mhz = rdcn_mhz(&k[i]);
+		uint32 d = mhz > hz * 1000 ? mhz - hz * 1000 : hz * 1000 - mhz;
+		if (k[i].hdisplay == w && k[i].vdisplay == h && d < hz * 12)
+			return &k[i];
+	}
+	return NULL;
+}
+
+#endif	/* RDCN_MODES_H */

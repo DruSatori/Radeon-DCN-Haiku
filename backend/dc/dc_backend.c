@@ -10,7 +10,10 @@
  *   P1d.0   adopt_boot (registers only, also on a PROBE backend at load),
  *           validate_mode, set_mode (ADOPT: seamless takeover, plan 2.3),
  *           set_surface (flip), flip_status, get_vblank, set_cursor(off)
- *   later   dpms, backlight, events, suspend/resume: B_UNSUPPORTED
+ *   P2b.0   two heads (P2B plan 2.4): head 0 the adopted link, head 1 any
+ *           other; a non-ADOPT set_mode commits a new stream beside the live
+ *           ones; set_dpms OFF is stream-off
+ *   later   dpms on, backlight, events, suspend/resume: B_UNSUPPORTED
  * At load only a PROBE backend exists (no DC); everything else runs from a
  * host command.
  */
@@ -33,10 +36,12 @@ struct dcn_backend {
 	struct dmub_host dmub;
 	uint32 stop;
 	int dmub_status;
-	/* P1d */
-	struct dc_stream_state *stream;
-	struct dc_plane_state *plane;
-	uint32 conn;
+	/* P1d; P2b.0: per head, crtc = head index */
+	struct head {
+		struct dc_stream_state *stream;
+		struct dc_plane_state *plane;
+		uint32 conn;
+	} head[2];
 	uint32 dml_runs, dml_hash, dml_mismatch;
 };
 
@@ -208,10 +213,12 @@ static void do_destroy(void *arg)
 {
 	struct dcn_backend *b = arg;
 
-	if (b->plane != NULL)
-		dc_plane_state_release(b->plane);
-	if (b->stream != NULL)
-		dc_stream_release(b->stream);
+	for (int h = 0; h < 2; h++) {
+		if (b->head[h].plane != NULL)
+			dc_plane_state_release(b->head[h].plane);
+		if (b->head[h].stream != NULL)
+			dc_stream_release(b->head[h].stream);
+	}
 	if (b->dc != NULL) {
 		dc_dmub_srv_destroy(&b->dc->ctx->dmub_srv);	/* as amdgpu_dm_fini */
 		dc_destroy(&b->dc);
@@ -539,7 +546,7 @@ static uint32 dml_hash(const struct dc *dc, const struct dc_state *ctx)
 
 struct mcall {
 	struct dcn_backend *b;
-	uint32 conn, flags;
+	uint32 conn, flags, crtc;
 	const dcn_mode *m;
 	const dcn_surface *s;
 	uint64 *addr, *count;
@@ -587,6 +594,15 @@ static void do_validate(void *arg)
 	if (r == DC_OK && c->s != NULL) {
 		p = build_plane(b, c->s);
 		ctx = dc_state_create_copy(dc->current_state);
+		/* a mode change replaces the link's stream; the other head's stays in the copy */
+		for (uint32 i = 0; ctx != NULL && i < ctx->stream_count; i++)
+			if (ctx->streams[i]->link == dc->links[c->conn]) {
+				struct dc_stream_state *old = ctx->streams[i];
+
+				dc_state_rem_all_planes_for_stream(dc, old, ctx);
+				dc_state_remove_stream(dc, ctx, old);
+				break;
+			}
 		if (p == NULL || ctx == NULL)
 			r = DC_ERROR_UNEXPECTED;
 		else if ((r = dc_state_add_stream(dc, ctx, st)) == DC_OK) {
@@ -798,21 +814,36 @@ static void log_pipes(struct dcn_backend *b, const char *when)
 		if (p->stream == NULL)
 			continue;
 		sOps->log("%s: pipe %u stream %s otg %d stream_enc %d hubp %d plane %s seamless %d\n",
-			when, i, p->stream == b->stream ? "ours" : "other", otg_of(p),
+			when, i, p->stream == b->head[0].stream || p->stream == b->head[1].stream
+				? "ours" : "other", otg_of(p),
 			p->stream_res.stream_enc != NULL ? (int)p->stream_res.stream_enc->id : -1,
 			p->plane_res.hubp != NULL ? (int)p->plane_res.hubp->inst : -1,
 			p->plane_state != NULL ? "yes" : "no", p->stream->apply_seamless_boot_optimization);
 	}
 }
 
-/* plan 2.3 steps 1-6, then OTG CRC on (5.3) */
+/* head 0: the adopted link (or the first commit's); head 1: any other */
+static int head_of(struct dcn_backend *b, uint32 conn)
+{
+	return b->head[0].stream == NULL || b->head[0].conn == conn ? 0 : 1;
+}
+
+/*
+ * plan 2.3 steps 1-6, then OTG CRC on (5.3). ADOPT once per boot (head 0).
+ * Otherwise (P2b plan 2.4) a new stream every time, because DC skips a commit
+ * of the stream list it already has; the other head's live stream is listed
+ * by its own pointer so DC keeps its pipe. The old stream and plane are
+ * released only after DC took the new one.
+ */
 static void do_set_mode(void *arg)
 {
 	struct mcall *c = arg;
 	struct dcn_backend *b = c->b;
 	struct dc *dc = b->dc;
 	struct dc_link *link = dc->links[c->conn];
-	struct dc_stream_state *st;
+	int h = head_of(b, c->conn);
+	struct head *hd = &b->head[h], *other = &b->head[!h];
+	struct dc_stream_state *st, *list[2];
 	struct dc_commit_streams_params cp = { 0 };
 	struct dc_surface_update su = { 0 };
 	enum dc_status r;
@@ -822,7 +853,8 @@ static void do_set_mode(void *arg)
 	c->st = B_NO_INIT;
 	if (link->local_sink == NULL)
 		return;
-	if (b->stream != NULL) {	/* shortcut: one commit per boot until mode changes are staged (P1d.6) */
+	if (((c->flags & DCN_SETMODE_ADOPT) && hd->stream != NULL)
+		|| (h == 1 && hd->stream != NULL && hd->conn != c->conn)) {
 		c->st = B_BUSY;
 		return;
 	}
@@ -846,8 +878,12 @@ static void do_set_mode(void *arg)
 		c->conn, signal_name(st->signal), c->m->hdisplay, c->m->vdisplay, c->m->clock_khz,
 		st->apply_seamless_boot_optimization,
 		c->flags & DCN_SETMODE_ADOPT ? "set by the backend" : "not set: full path");
-	cp.streams = &st;
-	cp.stream_count = 1;
+	if (h == 1 && other->stream != NULL)	/* the lit stream first, unchanged */
+		list[cp.stream_count++] = other->stream;
+	list[cp.stream_count++] = st;
+	if (h == 0 && other->stream != NULL)
+		list[cp.stream_count++] = other->stream;
+	cp.streams = list;
 	cp.power_source = DC_POWER_SOURCE_AC;
 	t0 = sOps->now_ns();
 	sAdopting = (c->flags & DCN_SETMODE_ADOPT) != 0;
@@ -863,28 +899,39 @@ static void do_set_mode(void *arg)
 		c->st = B_ERROR;
 		return;
 	}
-	b->stream = st;
-	b->conn = c->conn;
+	if (hd->plane != NULL)	/* left DC's state with the old stream */
+		dc_plane_state_release(hd->plane);
+	if (hd->stream != NULL)
+		dc_stream_release(hd->stream);
+	hd->plane = NULL;
+	hd->stream = st;
+	hd->conn = c->conn;
 	if ((c->flags & DCN_SETMODE_ADOPT) && !st->apply_seamless_boot_optimization) {
 		sOps->log("set_mode: ADOPT: seamless flag lost in dc_commit_streams; stop\n");
 		c->st = B_ERROR;
 		return;
 	}
+	/* R5: DC picks the pipe; head n must be on OTGn or the verify and gate scope are wrong */
+	if (!(c->flags & DCN_SETMODE_ADOPT) && st->out.otg_offset != h) {
+		sOps->log("set_mode: head %d stream on OTG%u, not OTG%d; stop\n", h, st->out.otg_offset, h);
+		c->st = B_ERROR;
+		return;
+	}
 	if (c->s != NULL) {
 		stage(sOps, b->dm.host, DCN_STAGE_PLANE);
-		b->plane = build_plane(b, c->s);
-		if (b->plane == NULL) {
+		hd->plane = build_plane(b, c->s);
+		if (hd->plane == NULL) {
 			c->st = B_NO_MEMORY;
 			return;
 		}
 		/* plane count 0 -> 1 makes this a full update (plan 2.3 step 5) */
-		su.surface = b->plane;
+		su.surface = hd->plane;
 		t0 = sOps->now_ns();
 		ok = dc_update_planes_and_stream(dc, &su, 1, st, NULL);
 		sOps->log("set_mode: plane add (MC 0x%llx pitch %d px) -> %d after %lld us; seamless flag"
 			" now %d, optimized_required %d\n",
-			(unsigned long long)b->plane->address.grph.addr.quad_part,
-			b->plane->plane_size.surface_pitch, ok, (long long)(sOps->now_ns() - t0) / 1000,
+			(unsigned long long)hd->plane->address.grph.addr.quad_part,
+			hd->plane->plane_size.surface_pitch, ok, (long long)(sOps->now_ns() - t0) / 1000,
 			st->apply_seamless_boot_optimization, dc->optimized_required);
 		log_pipes(b, "set_mode: after plane");
 		dc_post_update_surfaces_to_stream(dc);	/* plan 2.3 step 6: optimize_bandwidth */
@@ -921,13 +968,15 @@ static void do_flip(void *arg)
 	struct dc_surface_update su = { 0 };
 	bool ok;
 
+	struct head *hd = &b->head[c->crtc];
+
 	memset(&fa, 0, sizeof(fa));
-	fa.address = b->plane->address;
+	fa.address = hd->plane->address;
 	fa.address.grph.addr.quad_part = b->dm.ops->fb_mc_base + c->s->carve_offset;
 	fa.flip_immediate = (c->flags & DCN_FLIP_IMMEDIATE) != 0;
-	su.surface = b->plane;
+	su.surface = hd->plane;
 	su.flip_addr = &fa;
-	ok = dc_update_planes_and_stream(b->dc, &su, 1, b->stream, NULL);
+	ok = dc_update_planes_and_stream(b->dc, &su, 1, hd->stream, NULL);
 	if (!ok)	/* P1d.4 flips 60/s: no line per flip */
 		sOps->log("flip: to MC 0x%llx %s FAILED\n",
 			(unsigned long long)fa.address.grph.addr.quad_part,
@@ -938,13 +987,15 @@ static void do_flip(void *arg)
 static status_t dcb_set_surface(struct dcn_backend *b, uint32 crtc, const dcn_surface *s,
 	uint32 flags)
 {
-	struct mcall c = { .conn = b->conn, .s = s, .flags = flags };
+	struct dc_plane_state *p = crtc < 2 ? b->head[crtc].plane : NULL;
+	struct mcall c = { .conn = p != NULL ? b->head[crtc].conn : 0, .s = s, .flags = flags,
+		.crtc = crtc };
 
-	if (b->plane == NULL || crtc != 0)
+	if (p == NULL)
 		return B_NO_INIT;
-	if ((int)s->width != b->plane->plane_size.surface_size.width
-		|| (int)s->height != b->plane->plane_size.surface_size.height
-		|| (int)(s->pitch_bytes / 4) != b->plane->plane_size.surface_pitch)
+	if ((int)s->width != p->plane_size.surface_size.width
+		|| (int)s->height != p->plane_size.surface_size.height
+		|| (int)(s->pitch_bytes / 4) != p->plane_size.surface_pitch)
 		return B_BAD_VALUE;	/* a flip changes the address only */
 	return on_worker(b, do_flip, &c);
 }
@@ -952,7 +1003,8 @@ static status_t dcb_set_surface(struct dcn_backend *b, uint32 crtc, const dcn_su
 static void do_flip_status(void *arg)
 {
 	struct mcall *c = arg;
-	const struct dc_plane_status *ps = dc_plane_get_status(c->b->plane,
+	struct dc_plane_state *plane = c->b->head[c->crtc].plane;
+	const struct dc_plane_status *ps = dc_plane_get_status(plane,
 		(union dc_plane_status_update_flags){ .bits.address = 1 });
 
 	if (ps == NULL)
@@ -965,7 +1017,7 @@ static void do_flip_status(void *arg)
 	for (uint32 i = 0; i < c->b->dc->res_pool->pipe_count; i++) {
 		const struct pipe_ctx *p = &c->b->dc->current_state->res_ctx.pipe_ctx[i];
 
-		if (p->plane_state == c->b->plane && p->plane_res.hubp != NULL
+		if (p->plane_state == plane && p->plane_res.hubp != NULL
 			&& p->plane_res.hubp->power_gated)
 			c->st = B_NOT_ALLOWED;
 	}
@@ -973,10 +1025,11 @@ static void do_flip_status(void *arg)
 
 static status_t dcb_flip_status(struct dcn_backend *b, uint32 crtc, uint64 *addr, bool *pending)
 {
-	struct mcall c = { .conn = b->conn, .addr = addr, .pending = pending };
+	struct mcall c = { .addr = addr, .pending = pending, .crtc = crtc };
 
-	if (b->plane == NULL || crtc != 0)
+	if (crtc >= 2 || b->head[crtc].plane == NULL)
 		return B_NO_INIT;
+	c.conn = b->head[crtc].conn;
 	return on_worker(b, do_flip_status, &c);
 }
 
@@ -984,17 +1037,18 @@ static void do_vblank(void *arg)
 {
 	struct mcall *c = arg;
 
-	*c->count = dc_stream_get_vblank_counter(c->b->stream);
+	*c->count = dc_stream_get_vblank_counter(c->b->head[c->crtc].stream);
 	*c->addr = (uint64)c->b->dm.ops->now_ns();
 	c->st = B_OK;
 }
 
 static status_t dcb_get_vblank(struct dcn_backend *b, uint32 crtc, uint64 *count, uint64 *ts)
 {
-	struct mcall c = { .conn = b->conn, .count = count, .addr = ts };
+	struct mcall c = { .count = count, .addr = ts, .crtc = crtc };
 
-	if (b->stream == NULL || crtc != 0)
+	if (crtc >= 2 || b->head[crtc].stream == NULL)
 		return B_NO_INIT;
+	c.conn = b->head[crtc].conn;
 	return on_worker(b, do_vblank, &c);
 }
 
@@ -1066,12 +1120,16 @@ static status_t dcb_dump(struct dcn_backend *b, char *buf, size_t len)
 	if (b->dml_runs != 0)
 		P("p1d: DML validate runs %u, first hash 0x%08x, mismatches %u\n", b->dml_runs,
 			b->dml_hash, b->dml_mismatch);
-	if (b->stream != NULL)
-		P("p1d: stream link %u signal %s seamless %d, plane %s MC 0x%llx, optimized_required %d\n",
-			b->conn, signal_name(b->stream->signal), b->stream->apply_seamless_boot_optimization,
-			b->plane != NULL ? "yes" : "no",
-			b->plane != NULL ? (unsigned long long)b->plane->address.grph.addr.quad_part : 0ull,
-			dc->optimized_required);
+	for (int h = 0; h < 2; h++) {
+		const struct head *hd = &b->head[h];
+
+		if (hd->stream != NULL)
+			P("p1d: %sstream link %u signal %s seamless %d, plane %s MC 0x%llx, optimized_required"
+				" %d\n", h ? "head 1 " : "", hd->conn, signal_name(hd->stream->signal),
+				hd->stream->apply_seamless_boot_optimization, hd->plane != NULL ? "yes" : "no",
+				hd->plane != NULL ? (unsigned long long)hd->plane->address.grph.addr.quad_part
+					: 0ull, dc->optimized_required);
+	}
 	if (sOrig.accel != NULL)
 		for (int i = 0; i < H_COUNT; i++)
 			P("p1d: hook %s called %u\n", kHookName[i], sHookCalls[i]);
@@ -1079,11 +1137,48 @@ static status_t dcb_dump(struct dcn_backend *b, char *buf, size_t len)
 	return B_OK;
 }
 
-/* later */
+/* P2b plan 2.4 stream-off: commit the other head's stream alone, then release this one's */
+static void do_stream_off(void *arg)
+{
+	struct mcall *c = arg;
+	struct dcn_backend *b = c->b;
+	int h = head_of(b, c->conn);
+	struct head *hd = &b->head[h], *other = &b->head[!h];
+	struct dc_commit_streams_params cp = { 0 };
+	enum dc_status r;
+	bigtime_t t0 = sOps->now_ns();
+
+	c->st = B_NO_INIT;
+	if (hd->stream == NULL || hd->conn != c->conn)
+		return;
+	cp.streams = &other->stream;
+	cp.stream_count = other->stream != NULL;
+	cp.power_source = DC_POWER_SOURCE_AC;
+	r = dc_commit_streams(b->dc, &cp);
+	sOps->log("stream-off: head %d link %u: dc_commit_streams (%u stream left) -> %s after %lld us\n",
+		h, c->conn, cp.stream_count, dc_status_to_str(r), (long long)(sOps->now_ns() - t0) / 1000);
+	log_pipes(b, "stream-off: after commit");
+	if (r != DC_OK) {
+		c->st = B_ERROR;
+		return;
+	}
+	if (hd->plane != NULL)
+		dc_plane_state_release(hd->plane);
+	dc_stream_release(hd->stream);
+	hd->plane = NULL;
+	hd->stream = NULL;
+	c->st = B_OK;
+}
+
+/* shortcut: OFF is stream-off; ON is a modeset (DPMS proper is P2b.11) */
 static status_t dcb_set_dpms(struct dcn_backend *b, uint32 conn, uint32 mode)
 {
-	return B_UNSUPPORTED;
+	struct mcall c = { .conn = conn };
+
+	return mode == DCN_DPMS_OFF ? on_worker(b, do_stream_off, &c) : B_UNSUPPORTED;
 }
+
+/* later */
 static status_t dcb_set_backlight(struct dcn_backend *b, uint32 conn, uint32 level)
 {
 	return B_UNSUPPORTED;

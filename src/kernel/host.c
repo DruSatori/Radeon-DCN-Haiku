@@ -67,6 +67,12 @@
  * P2a.5: the signature is radeon_dcn.accelerant (framebuffer_accelerant true:
  * framebuffer.accelerant as in P2a.4); RDCN_GET_RETRACE_SEM gives the caller's
  * team a semaphore that a read-only poller thread releases once per frame.
+ * P2b.0 (docs/AMDGPU-P2B-PLAN.md 2.3, 2.10), on the graphics bring-up (run
+ * here if app_server has not): validate <head> (the EDID list through DC +
+ * DML, no write), plan-modeset <head> <native|off|WxH@Hz> (the head's slot
+ * filled with the test pattern, then the full modeset or stream-off under
+ * GATE_PLAN). modeset and stream-off are REFUSED in this build: a real
+ * modeset needs GATE_MODESET (P2b.3b).
  * After each: the write trace (refused writes per register) and the state.
  * /dev/misc/radeon_dcn_trace reads back every kept write (trace_read).
  *
@@ -97,7 +103,10 @@ typedef enum bios_type_enum bios_type_enum;
 #include <unistd.h>
 
 #include "../../driver/p1a/p1a_gate.h"
+#include "modeset.h"
+#include "rdcn_edid.h"
 #include "rdcn_ioctl.h"
+#include "rdcn_pattern.h"
 
 #define EXPORT		__attribute__((visibility("default")))
 #define REPORT_SIZE	(512 * 1024)	/* hwinit-dry / plan log DMUB timeouts and warnings */
@@ -366,6 +375,11 @@ static status_t bringup_step(struct bringup* b, int i, bool fail);
 static struct bringup sBu = { BU_IDLE, B_NO_INIT, -1, STEP_COUNT - 1, bringup_step, "bring-up" };
 static area_id sSharedArea = -1, sFbArea = -1;
 static struct vesa_shared_info* sShared;
+static void* sFb;		/* the kernel mapping of the GOP surface (sFbArea) */
+/* P2b.0: the modeset machine (modeset.c); its steps are below rdcn_bringup */
+static struct rdcn_ms sMs;
+static const char* const kModes[] = { "native", "edid", "standard" };
+static int sModes = RDCN_LIST_NATIVE;	/* setting modes; its consumer is the accelerant (P2b.9) */
 
 static status_t
 bringup_run(struct bringup* b)
@@ -408,9 +422,24 @@ bringup_settings(void)
 	const char* f = get_driver_parameter(set, "fail_at", NULL, NULL);
 	const char* t = get_driver_parameter(set, "stop_after", NULL, NULL);
 	if (f != NULL && (sBu.failAt = step_index(f, false)) < 0) {
-		report("settings: fail_at \"%s\" is not a step; ignored\n", f);
+		/* P2b plan 2.8: fail_at modeset[1][-verify] injects into the modeset machine */
+		int h = strncmp(f, "modeset1", 8) == 0;
+		const char* r = f + 7 + h;
 		sBu.failAt = -1;
+		if (strncmp(f, "modeset", 7) == 0 && (*r == '\0' || strcmp(r, "-verify") == 0))
+			sMs.fail[h] = *r == '\0' ? RDCN_FAIL_COMMIT : RDCN_FAIL_VERIFY;
+		else
+			report("settings: fail_at \"%s\" is not a step; ignored\n", f);
 	}
+	const char* modes = get_driver_parameter(set, "modes", NULL, NULL);
+	for (int i = 0; modes != NULL && i < 3; i++)
+		if (strcmp(modes, kModes[i]) == 0)
+			sModes = i;
+	if (get_driver_boolean_parameter(set, "native_only", false, true))
+		sModes = RDCN_LIST_NATIVE;
+	if (modes != NULL || sMs.fail[0] != RDCN_FAIL_NONE || sMs.fail[1] != RDCN_FAIL_NONE)
+		report("settings: modes %s, fail_at modeset head 0 %u head 1 %u (1 commit, 2 verify)\n",
+			kModes[sModes], sMs.fail[0], sMs.fail[1]);
 	if (t != NULL && (sBu.stopAfter = step_index(t, true)) < -1) {
 		report("settings: stop_after \"%s\" is not a step; taken as none\n", t);
 		sBu.stopAfter = -1;
@@ -509,33 +538,6 @@ same_geometry(const dcn_mode* a, const dcn_mode* b)
 		&& a->hsync_end == b->hsync_end && a->htotal == b->htotal
 		&& a->vdisplay == b->vdisplay && a->vsync_start == b->vsync_start
 		&& a->vsync_end == b->vsync_end && a->vtotal == b->vtotal;
-}
-
-/* an 18-byte EDID detailed timing descriptor as a mode; false for a display descriptor */
-static bool
-dtd_mode(const uint8* t, dcn_mode* m)
-{
-	uint32 ha = t[2] | (t[4] >> 4) << 8, hb = t[3] | (t[4] & 0xf) << 8;
-	uint32 va = t[5] | (t[7] >> 4) << 8, vb = t[6] | (t[7] & 0xf) << 8;
-	uint32 hso = t[8] | (t[11] >> 6 & 3) << 8, hsw = t[9] | (t[11] >> 4 & 3) << 8;
-	uint32 vso = (t[10] >> 4) | (t[11] >> 2 & 3) << 4, vsw = (t[10] & 0xf) | (t[11] & 3) << 4;
-	memset(m, 0, sizeof(*m));
-	m->clock_khz = (t[0] | t[1] << 8) * 10;
-	if (m->clock_khz == 0 || ha == 0 || va == 0)
-		return false;
-	m->hdisplay = ha;
-	m->hsync_start = ha + hso;
-	m->hsync_end = ha + hso + hsw;
-	m->htotal = ha + hb;
-	m->vdisplay = va;
-	m->vsync_start = va + vso;
-	m->vsync_end = va + vso + vsw;
-	m->vtotal = va + vb;
-	if ((t[17] & 0x18) == 0x18)	/* digital separate sync: bit 1 H+, bit 2 V+ */
-		m->flags = (t[17] & 2 ? DCN_MODE_PHSYNC : 0) | (t[17] & 4 ? DCN_MODE_PVSYNC : 0);
-	if (t[17] & 0x80)
-		m->flags |= DCN_MODE_INTERLACE;
-	return true;
 }
 
 /* the pixel clock of the boot EDID's detailed timing that has the live geometry */
@@ -1334,7 +1336,7 @@ run_plan(int mode, int seconds)
 		goto out;
 	}
 	st = kBackends[0]->read_edid(sBackend, conn, edid, &len);
-	if (st != B_OK || len < 128 || !dtd_mode(edid + 54, &m)) {
+	if (st != B_OK || len < 128 || !rdcn_dtd(edid + 54, &m)) {
 		report("%s: no preferred EDID timing on conn %u; stop\n", s, conn);
 		goto out;
 	}
@@ -1562,7 +1564,7 @@ bringup_adopt(const char* s)
 		return st;
 	}
 	st = kBackends[0]->read_edid(sBackend, sLive.conn, edid, &len);
-	if (st != B_OK || len < 128 || !dtd_mode(edid + 54, &sLive.m)
+	if (st != B_OK || len < 128 || !rdcn_dtd(edid + 54, &sLive.m)
 		|| !same_geometry(&live, &sLive.m)) {
 		report("%s: no preferred EDID timing with the live geometry on conn %u\n", s, sLive.conn);
 		return B_BAD_VALUE;
@@ -1592,11 +1594,10 @@ bringup_commit(const char* s, bool fail)
 	const dcn_surface* gop = &sLive.gop;
 	size_t size = ((size_t)gop->pitch_bytes * gop->height + B_PAGE_SIZE - 1)
 		& ~(size_t)(B_PAGE_SIZE - 1);
-	void* fb;
 	/* as the framebuffer driver: Haiku's boot frame buffer, write-combined (scanout.c fill) */
 	sFbArea = map_physical_memory(DRIVER_NAME " frame buffer", sFbPhys, size,
 		B_ANY_KERNEL_ADDRESS | B_WRITE_COMBINING_MEMORY, B_KERNEL_READ_AREA | B_KERNEL_WRITE_AREA,
-		&fb);
+		&sFb);
 	sSharedArea = create_area(DRIVER_NAME " shared info", (void**)&sShared, B_ANY_KERNEL_ADDRESS,
 		(sizeof(*sShared) + B_PAGE_SIZE - 1) & ~(B_PAGE_SIZE - 1), B_FULL_LOCK,
 		B_KERNEL_READ_AREA | B_KERNEL_WRITE_AREA | B_CLONEABLE_AREA);
@@ -1721,6 +1722,8 @@ bringup_step(struct bringup* b, int i, bool fail)
 	}
 }
 
+static void ms_up(void);
+
 static status_t
 rdcn_bringup(struct bringup* b)
 {
@@ -1733,6 +1736,8 @@ rdcn_bringup(struct bringup* b)
 				? "FAILED, sticky until reboot" : sDmubRefused != 0 ? "UP-DEGRADED" : "UP",
 			strerror(st), (long long)(system_time() - t0), worker_stack_high_water(),
 			gHost.writes_done, gHost.writes_dropped, sDmubRefused);
+	if (first && st == B_OK)
+		ms_up();
 	return st;
 }
 
@@ -1841,6 +1846,7 @@ cmd_adopt(int seconds)
  * status and its own CPU time every 60 s for 10 min, then every 10 min.
  */
 static int32 sRetraceSem = -1;	/* sem_id */
+static int64 sPollNominal;	/* ns; 0: the bring-up's mode. Set by a head-0 modeset (P2b plan 2.3 step 8) */
 static thread_id sVblankThread = -1;
 static int32 sVblankStop;
 
@@ -1935,6 +1941,13 @@ vblank_poller(void* unused)
 			prevRead = t;
 			snooze(t - edge > 100000 ? 10000 : 250);
 			continue;
+		}
+		uint64 relatch = (uint64)atomic_get64(&sPollNominal);
+		if (relatch != 0 && relatch != nominal) {	/* a new mode: a new window at its period */
+			report("%s: nominal period %llu -> %llu ns\n", s, (unsigned long long)nominal,
+				(unsigned long long)relatch);
+			nominal = relatch;
+			vstats_reset(&w);
 		}
 		bigtime_t wake = next_wake(prevRead, nominal);
 		prevRead = t;
@@ -2046,32 +2059,374 @@ retrace_selftest(void)
 		" +- 200 us jitter, window reset): mean %llu ns; limits %s: %s\n", (unsigned long long)mean,
 		limits ? "ok" : "WRONG", ok && limits ? "PASS" : "FAIL");
 
-	/* the poller's wake schedule against edges every 16667 us, wakes 0..150 us late */
-	bigtime_t base = 1000000, now = base + 30, prev = base - 100;
-	uint32 last = 0, reads = 0, missed = 0, frames = 0, late = 0, i = 0;
-	bool woke = true;
-	while (frames < 600) {
-		uint32 fc = (uint32)((now - base) / 16667);
-		reads++;
-		if (fc == last) {
+	/* the poller's wake schedule against edges every period (24, 50, 60, 85 Hz: P2b modes, 5f
+	 * item 5), wakes 0..150 us late */
+	static const uint32 kPeriod[] = { 41667, 20000, 16667, 11765 };	/* us */
+	uint32 reads = 0, missed = 0, frames = 0, late = 0;
+	for (int p = 0; p < 4; p++) {
+		bigtime_t base = 1000000, now = base + 30, prev = base - 100;
+		uint32 last = 0, n = 0, i = 0;
+		bool woke = true;
+		while (n < 600) {
+			uint32 fc = (uint32)((now - base) / kPeriod[p]);
+			reads++;
+			if (fc == last) {
+				prev = now;
+				now += 250 + (i++ * 37) % 151;
+				woke = false;
+				continue;
+			}
+			late += woke && n > 0;	/* the first read after the long sleep already past the edge */
+			missed += fc - last - 1;
+			n += fc - last;
+			last = fc;
+			bigtime_t wake = next_wake(prev, kPeriod[p] * 1000ull);
 			prev = now;
-			now += 250 + (i++ * 37) % 151;
-			woke = false;
-			continue;
+			now = wake + (i++ * 37) % 151;
+			now = now < prev ? prev : now;
+			woke = true;
 		}
-		late += woke && frames > 0;	/* the first read after the long sleep already past the edge */
-		missed += fc - last - 1;
-		frames += fc - last;
-		last = fc;
-		bigtime_t wake = next_wake(prev, 16666666);
-		prev = now;
-		now = wake + (i++ * 37) % 151;
-		now = now < prev ? prev : now;
-		woke = true;
+		frames += n;
 	}
-	report("selftest: retrace wake schedule (600 frames, 0..150 us wake latency): missed %u, late %u,"
-		" %u reads per 100 frames: %s\n", missed, late, reads * 100 / frames,
+	report("selftest: retrace wake schedule (600 frames each at 24/50/60/85 Hz, 0..150 us wake"
+		" latency): missed %u, late %u, %u reads per 100 frames: %s\n", missed, late,
+		reads * 100 / frames,
 		missed == 0 && late == 0 && reads <= frames * 4 ? "PASS" : "FAIL");
+}
+
+/*
+ * P2b.0 modeset steps (P2B plan 2.3) for the machine in modeset.c. Head n
+ * is OTGn/HUBPn (the backend checks DC's choice); its DIG and HPD are the
+ * link index (shortcut: true on haiku780, plan 1.2; read DC's encoder if a
+ * board differs). Byte strides (dcn_3_1_4_offset.h): OTG 0x200, HUBP/HUBPREQ
+ * 0x370, ODM 0x40, DIG 0x400, HPD 0x20.
+ * shortcut: real modesets are refused in this build (sMs.real false, and
+ * ms_commit refuses anything but GATE_PLAN): they need GATE_MODESET (P2b.3b).
+ */
+static uint32 sHeadConn[RDCN_HEADS] = { ~0u, ~0u };
+static area_id sSlotArea = -1;
+static uint8* sSlots;		/* VRAM [8, 56) MiB write-combined, mapped at the first fill */
+static bool sModesetClean;	/* the last commit's gate report */
+
+static status_t
+ms_validate(void* c, int head, const dcn_mode* m, const dcn_surface* s)
+{
+	return kBackends[0]->validate_mode(sBackend, sHeadConn[head], m, s);
+}
+
+/* the slot gets the test pattern (dev commands; shortcut: app_server's black fill is P2b.9) */
+static status_t
+ms_fill(void* c, int head, const dcn_mode* m, const dcn_surface* s)
+{
+	if (s->carve_offset < RDCN_SLOT_A)
+		return B_OK;	/* the GOP surface: the live desktop, never written */
+	if (sSlots == NULL) {
+		void* virt;
+		sSlotArea = sBar0Size < RDCN_SLOT_RESERVE ? B_BAD_VALUE
+			: map_physical_memory(DRIVER_NAME " slots", sBar0 + RDCN_SLOT_A,
+				RDCN_SLOT_RESERVE - RDCN_SLOT_A, B_ANY_KERNEL_ADDRESS | B_WRITE_COMBINING_MEMORY,
+				B_KERNEL_READ_AREA | B_KERNEL_WRITE_AREA, &virt);
+		if (sSlotArea < 0) {
+			report("modeset: map VRAM slots: %s\n", strerror(sSlotArea));
+			return sSlotArea;
+		}
+		sSlots = virt;
+	}
+	uint32* d = (uint32*)(sSlots + (s->carve_offset - RDCN_SLOT_A));
+	uint32 pitch = s->pitch_bytes / 4, id = rdcn_pattern_id(m->hdisplay, m->vdisplay, rdcn_hz(m));
+	uint32 bad = 0;
+	bigtime_t t0 = system_time();
+	if (!rdcn_pattern_fill(d, pitch, s->width, s->height, id, 8))
+		return B_BAD_VALUE;
+	__asm__ __volatile__("sfence" ::: "memory");
+	for (uint32 y = 0; y < s->height; y++)
+		for (uint32 x = 0; x < s->width; x++)
+			bad += ((volatile uint32*)d)[(size_t)y * pitch + x]
+				!= rdcn_pattern_px(x, y, s->width, s->height, id, 8);
+	report("modeset: head %d slot VRAM 0x%llx %ux%u pitch %u: pattern v%d id 0x%08x, read-back"
+		" mismatches %u, %lld us\n", head, (unsigned long long)s->carve_offset, s->width, s->height,
+		s->pitch_bytes, RDCN_PATTERN_VERSION, id, bad, (long long)(system_time() - t0));
+	return bad == 0 ? B_OK : B_IO_ERROR;
+}
+
+static status_t
+ms_commit(void* c, int head, const dcn_mode* m, const dcn_surface* s, uint32 f)
+{
+	const char* what = m != NULL ? "modeset" : "stream-off";
+	if (!(f & RDCN_STEP_DRY)) {
+		report("modeset: head %d real %s REFUSED: no GATE_MODESET in this build\n", head, what);
+		return B_NOT_ALLOWED;
+	}
+	uint32 seq = trace_seq();
+	trace_commit_begin(m != NULL ? m->clock_khz : sLive.m.clock_khz);	/* labels the DMUB words */
+	report("--- plan-modeset head %d %s from write seq %u: gate %d (every write dropped and"
+		" recorded)\n", head, what, seq, GATE_PLAN);
+	gHost.gate = GATE_PLAN;
+	bigtime_t t0 = system_time();
+	status_t st = m != NULL
+		? kBackends[0]->set_mode(sBackend, sHeadConn[head], m, s, DCN_SETMODE_NO_CRC)
+		: kBackends[0]->set_dpms(sBackend, sHeadConn[head], DCN_DPMS_OFF);
+	gHost.gate = GATE_CLOSED;
+	uint32 end = trace_seq();
+	report("plan-modeset: head %d %s -> %s after %lld us; writes seq %u..%u in /dev/" TRACE_DEVICE
+		"\n", head, what, strerror(st), (long long)(system_time() - t0), seq, end);
+	if (m != NULL && sPlaneSeq > seq) {
+		sModesetClean = trace_commit_report(seq, sPlaneSeq, "plan-modeset commit part");
+		sModesetClean = trace_commit_report(sPlaneSeq, end, "plan-modeset plane part")
+			&& sModesetClean;
+	} else
+		sModesetClean = trace_commit_report(seq, end, "plan-modeset");
+	trace_report(seq, false);
+	return st;
+}
+
+/* OTGn's timing as optc1_get_hw_timing reads it (dcb_adopt_boot, any OTG) */
+static void
+otg_timing(uint32 otg, dcn_mode* m)
+{
+	uint32 ht = (rd(0x13fa8 + otg) & 0x7fff) + 1, vt = (rd(0x13fbc + otg) & 0x7fff) + 1;
+	uint32 hb = rd(0x13fac + otg), vb = rd(0x13fd8 + otg), hs = rd(0x13fb0 + otg);
+	uint32 vs = rd(0x13fdc + otg), hbe = hb >> 16 & 0x7fff, vbe = vb >> 16 & 0x7fff;
+	memset(m, 0, sizeof(*m));
+	m->hdisplay = (hb & 0x7fff) - hbe;
+	m->hsync_start = ht - hbe + (hs & 0x7fff);
+	m->hsync_end = ht - hbe + (hs >> 16 & 0x7fff);
+	m->htotal = ht;
+	m->vdisplay = (vb & 0x7fff) - vbe;
+	m->vsync_start = vt - vbe + (vs & 0x7fff);
+	m->vsync_end = vt - vbe + (vs >> 16 & 0x7fff);
+	m->vtotal = vt;
+	m->flags = (rd(0x13fb4 + otg) & 1 ? 0 : DCN_MODE_PHSYNC)
+		| (rd(0x13fe0 + otg) & 1 ? 0 : DCN_MODE_PVSYNC);
+}
+
+/* OTGn frames over about four periods of m, within one frame of the nominal count */
+static bool
+rate_ok(uint32 otg, const dcn_mode* m, uint32* frames)
+{
+	uint64 period = (uint64)m->htotal * m->vtotal * 1000 / m->clock_khz;	/* us */
+	uint32 f0 = rd(OTG0_FRAME_COUNT + otg) & 0xffffff;
+	bigtime_t t0 = system_time();
+	snooze(4 * period + period / 2);
+	*frames = ((rd(OTG0_FRAME_COUNT + otg) & 0xffffff) - f0) & 0xffffff;
+	uint64 want = (uint64)(system_time() - t0) / period;
+	return *frames >= 3 && *frames + 1 >= want && *frames <= want + 1;
+}
+
+/* 2.3 step 7: registers only; m NULL: the head is off */
+static status_t
+ms_verify(void* c, int head, const dcn_mode* m, const dcn_surface* s, uint32 f)
+{
+	uint32 otg = head * 0x200, hubp = head * 0x370, odm = head * 0x40;
+	uint32 dig = sHeadConn[head] * 0x400, hpd = sHeadConn[head] * 0x20;
+	uint32 ctl = rd(0x14004 + otg), be = rd(0x155c8 + dig);
+	bool ok;
+	if (m == NULL) {
+		ok = !(ctl & 1) && !(be & 1);
+		report("verify: head %d off: OTG%d ctl 0x%08x, DIG BE_EN 0x%08x: %s\n", head, head, ctl, be,
+			ok ? "PASS" : "FAIL");
+		return ok ? B_OK : B_ERROR;
+	}
+	dcn_mode hw;
+	otg_timing(otg, &hw);
+	uint64 mc = gHost.fb_mc_base + s->carve_offset;
+	uint64 addr = (uint64)(rd(HUBP0_ADDRESS_HIGH + hubp) & 0xffff) << 32 | rd(HUBP0_ADDRESS + hubp);
+	uint64 inuse = (uint64)(rd(HUBP0_EARLIEST_INUSE_HIGH + hubp) & 0xffff) << 32
+		| rd(HUBP0_EARLIEST_INUSE + hubp);
+	uint32 sense = rd(0x14f50 + hpd) >> 1 & 1, frames = 0;
+	uint32 under = (rd(OPTC0_INPUT_GLOBAL_CONTROL + odm) >> 10 & 1)
+		| (rd(HUBP0_DCHUBP_CNTL + hubp) >> 28 & 7);
+	bool timing = same_geometry(&hw, m) && (hw.flags & 3) == (m->flags & 3);
+	bool rate = (ctl & 1) && rate_ok(otg, m, &frames);
+	/* the gate result means nothing for a dry plan: nothing reached the hardware */
+	bool gate = (f & RDCN_STEP_DRY) || (sModesetClean && trace_dmub_refused() == 0);
+	uint32 differ = 0;
+	if (head == 1) {	/* the lit head as at load (DIG FE bit 8 masked, as the samplers) */
+		uint64 gop = (uint64)(rd(HUBP0_ADDRESS_HIGH) & 0xffff) << 32 | rd(HUBP0_ADDRESS);
+		for (size_t r = 0; r < sizeof(sSnapRegs) / sizeof(sSnapRegs[0]); r++)
+			differ += ((rd(sSnapRegs[r]) ^ sSnap[r]) & (r == SNAP_FE ? ~FE_STEREOSYNC : ~0u)) != 0;
+		differ += gop != gHost.fb_mc_base + sMs.head[0].surf.carve_offset;
+	}
+	ok = timing && rate && addr == mc && inuse == mc && (be & 1) && sense && under == 0 && gate
+		&& differ == 0 && !(f & RDCN_STEP_FAIL);
+	report("verify: head %d: OTG%d %ux%u total %ux%u %s, %u frames in 4.5 periods %s, HUBP%d 0x%llx"
+		" inuse 0x%llx (want 0x%llx), DIG BE_EN 0x%08x, HPD sense %u, underflow 0x%x, gate %s, lit"
+		" snapshot differs %u%s: %s\n", head, head, hw.hdisplay, hw.vdisplay, hw.htotal, hw.vtotal,
+		timing ? "as requested" : "NOT the request", frames, rate ? "ok" : "BAD", head,
+		(unsigned long long)addr, (unsigned long long)inuse, (unsigned long long)mc, be, sense, under,
+		gate ? "clean" : "REFUSED", differ, f & RDCN_STEP_FAIL ? ", fail_at modeset-verify" : "",
+		ok ? "PASS" : "FAIL");
+	return ok ? B_OK : B_ERROR;
+}
+
+/* 2.3 step 8, head 0; shortcut: the accelerant re-reads none of this before P2b.9 (fb_offset,
+ * generation), which is why no head-0 slot modeset may run before then */
+static void
+ms_publish(void* c, int head, const dcn_mode* m, const dcn_surface* s)
+{
+	sShared->current_mode.timing = (display_timing){ m->clock_khz, m->hdisplay, m->hsync_start,
+		m->hsync_end, m->htotal, m->vdisplay, m->vsync_start, m->vsync_end, m->vtotal,
+		(m->flags & DCN_MODE_PHSYNC ? B_POSITIVE_HSYNC : 0)
+			| (m->flags & DCN_MODE_PVSYNC ? B_POSITIVE_VSYNC : 0) };
+	sShared->current_mode.virtual_width = s->width;
+	sShared->current_mode.virtual_height = s->height;
+	sShared->bytes_per_row = s->pitch_bytes;
+	atomic_set64(&sPollNominal, (int64)((uint64)m->htotal * m->vtotal * 1000000 / m->clock_khz));
+	uint8* k = s->carve_offset < RDCN_SLOT_A ? sFb : sSlots + (s->carve_offset - RDCN_SLOT_A);
+	frame_buffer_update((addr_t)k, s->width, s->height, 32, s->pitch_bytes);
+}
+
+static const struct rdcn_ms_ops kMsOps = { ms_validate, ms_fill, ms_commit, ms_verify, ms_publish,
+	report };
+
+/* after the first UP of a bring-up machine: head 0 runs the adopted mode on the GOP surface */
+static void
+ms_up(void)
+{
+	sMs.ops = &kMsOps;
+	sMs.real = false;	/* P2b.3b: true once GATE_MODESET exists */
+	sMs.native = sLive.m;
+	sMs.gop = sLive.gop;
+	sMs.head[0].live = true;
+	sMs.head[0].mode = sLive.m;
+	sMs.head[0].surf = sLive.gop;
+	sHeadConn[0] = sLive.conn;
+	atomic_set(&sMs.state, sDmubRefused != 0 ? RDCN_MS_DEGRADED : RDCN_MS_UP);
+}
+
+/* the head's link and EDID; head 1 is the first other link with a sink */
+static bool
+head_edid(int head, uint8* e, size_t* len)
+{
+	uint32 n = kBackends[0]->connector_count(sBackend);
+	for (uint32 i = 0; head == 1 && sHeadConn[1] == ~0u && i < n; i++) {
+		size_t l = *len;
+		if (i != sLive.conn && kBackends[0]->read_edid(sBackend, i, e, &l) == B_OK)
+			sHeadConn[1] = i;
+	}
+	return sHeadConn[head] != ~0u && kBackends[0]->read_edid(sBackend, sHeadConn[head], e, len) == B_OK;
+}
+
+static uint32
+parse_num(const char** p)
+{
+	uint32 v = 0;
+	while (**p >= '0' && **p <= '9' && v < 100000)
+		v = v * 10 + *(*p)++ - '0';
+	return v;
+}
+
+/* native, or WxH@Hz: the head's EDID list first, then the VIC and DMT tables (P2b.5 tries
+ * timings the sink's range drops) */
+static bool
+parse_mode(int head, const char* a, const uint8* e, size_t len, dcn_mode* m)
+{
+	static dcn_mode list[RDCN_LIST_MAX];
+	struct rdcn_sink k;
+	uint32 n = rdcn_edid_list(e, len, RDCN_LIST_EDID, &k, list, RDCN_LIST_MAX);
+	if (strcmp(a, "native") == 0) {
+		*m = head == 0 ? sLive.m : k.pref;
+		return m->clock_khz != 0;
+	}
+	uint32 w = parse_num(&a), h = *a == 'x' ? (a++, parse_num(&a)) : 0;
+	uint32 hz = *a == '@' ? (a++, parse_num(&a)) : 0;
+	if (*a != '\0' || w == 0 || h == 0 || hz == 0)
+		return false;
+	for (uint32 i = 0; i < n; i++)
+		if (list[i].hdisplay == w && list[i].vdisplay == h && rdcn_hz(&list[i]) == hz) {
+			*m = list[i];
+			return true;
+		}
+	for (uint32 v = 1; v <= 64; v++) {
+		const dcn_mode* t = rdcn_vic(v);
+		if (t != NULL && t->hdisplay == w && t->vdisplay == h && rdcn_hz(t) == hz) {
+			*m = *t;
+			return true;
+		}
+	}
+	const dcn_mode* t = rdcn_dmt_find(w, h, hz);
+	if (t != NULL)
+		*m = *t;
+	return t != NULL;
+}
+
+/* the EDID list through DC + DML with a plane (no register write), then the negatives of P2b.3 */
+static status_t
+cmd_validate(int head, const uint8* e, size_t len)
+{
+	static dcn_mode list[RDCN_LIST_MAX];
+	static const dcn_mode kNeg[] = {
+		{ 241500, 2560, 2608, 2640, 2720, 1440, 1443, 1448, 1481, DCN_MODE_PHSYNC },	/* CVT-RB */
+		{ 154000, 1920, 1968, 2000, 2080, 1200, 1203, 1209, 1235, DCN_MODE_PHSYNC },	/* CVT-RB */
+		{ 185625, 1920, 2008, 2052, 2200, 1080, 1084, 1089, 1125, RDCN_PP },	/* 75 Hz */
+		{ 170000, 1920, 2008, 2052, 2200, 1080, 1084, 1089, 1125, RDCN_PP },
+	};
+	struct rdcn_sink k;
+	dcn_surface s;
+	int policy = sModes == RDCN_LIST_STANDARD ? RDCN_LIST_STANDARD : RDCN_LIST_EDID;
+	uint32 n = rdcn_edid_list(e, len, policy, &k, list, RDCN_LIST_MAX), ok = 0, refused = 0;
+	report("validate: head %d link %u (bring-up %s): EDID %u blocks, range %s %u-%u Hz %u-%u kHz"
+		" %u kHz, TMDS %u kHz, preferred %ux%u %u kHz: %u %s modes\n", head, sHeadConn[head],
+		sMs.state == RDCN_MS_UP ? "UP" : "UP-DEGRADED", k.blocks, k.range ? "yes" : "no", k.vmin,
+		k.vmax, k.hmin, k.hmax, k.max_khz, k.tmds_khz, k.pref.hdisplay, k.pref.vdisplay,
+		k.pref.clock_khz, n, kModes[policy]);
+	for (uint32 i = 0; i < n + sizeof(kNeg) / sizeof(kNeg[0]); i++) {
+		const dcn_mode* m = i < n ? &list[i] : &kNeg[i - n];
+		bool fits = i < n || rdcn_mode_fits(&k, m);
+		status_t st = rdcn_slot_pick(&sMs, head, m, &s)
+			? kBackends[0]->validate_mode(sBackend, sHeadConn[head], m, &s) : B_BAD_VALUE;
+		ok += i < n && st == B_OK;
+		refused += i >= n && (st != B_OK || !fits);
+		report("validate: head %d %s%ux%u@%u.%03u %u kHz total %ux%u %c%c on 0x%llx: list filters %s,"
+			" DC %s\n", head, i < n ? "" : "negative ", m->hdisplay, m->vdisplay, rdcn_mhz(m) / 1000,
+			rdcn_mhz(m) % 1000, m->clock_khz, m->htotal, m->vtotal,
+			m->flags & DCN_MODE_PHSYNC ? '+' : '-', m->flags & DCN_MODE_PVSYNC ? '+' : '-',
+			(unsigned long long)s.carve_offset, fits ? "pass" : "drop", strerror(st));
+	}
+	report("validate: head %d: DC accepts %u of %u listed modes; negatives refused %u of %u; writes"
+		" refused since load %u\n", head, ok, n, refused, (unsigned)(sizeof(kNeg) / sizeof(kNeg[0])),
+		gHost.writes_dropped);
+	return B_OK;
+}
+
+/* validate <head> | plan-modeset <head> <native|off|WxH@Hz> */
+static status_t
+cmd_head(const char* cmd)
+{
+	static uint8 e[2048];
+	size_t len = sizeof(e);
+	bool plan = cmd[0] == 'p';
+	const char* a = strchr(cmd, ' ') + 1;
+	int head = a[0] - '0';
+	dcn_mode m;
+	if ((head != 0 && head != 1) || a[1] != (plan ? ' ' : '\0'))
+		return B_BAD_VALUE;
+	if (!sReady) {
+		report("%s: refused: load-time checks failed\n", cmd);
+		return B_NOT_ALLOWED;
+	}
+	if (atomic_get(&sMs.state) == RDCN_MS_DOWN)
+		rdcn_bringup(&sBu);	/* the graphics node's, if app_server has not run it */
+	if (atomic_get(&sMs.state) == RDCN_MS_DOWN) {
+		report("%s: refused: the bring-up is not UP\n", cmd);
+		return B_NO_INIT;
+	}
+	if (!head_edid(head, e, &len)) {
+		report("%s: head %d has no link with a sink EDID\n", cmd, head);
+		return B_NO_INIT;
+	}
+	if (!plan)
+		return cmd_validate(head, e, len);
+	bool off = strcmp(a + 2, "off") == 0;
+	if (!off && !parse_mode(head, a + 2, e, len, &m)) {
+		report("%s: not a mode (native, off or WxH@Hz in the EDID list or the tables)\n", cmd);
+		return B_BAD_VALUE;
+	}
+	status_t st = rdcn_modeset(&sMs, head, off ? NULL : &m, RDCN_MS_DRY | RDCN_MS_FORCE);
+	report("plan-modeset: head %d %s -> %s%s\n", head, a + 2, strerror(st), sMs.planned
+		? "; DC's state is now ahead of the hardware: real modesets refused until reboot" : "");
+	report_state("plan-modeset");
+	return st;
 }
 
 EXPORT void
@@ -2193,7 +2548,7 @@ rdcn_read(void* cookie, off_t pos, void* buf, size_t* len)
 static status_t
 rdcn_write(void* cookie, off_t pos, const void* buf, size_t* len)
 {
-	char cmd[16];
+	char cmd[48];
 	size_t n = *len < sizeof(cmd) - 1 ? *len : sizeof(cmd) - 1;
 	if (cookie != NULL) {
 		*len = 0;
@@ -2212,7 +2567,21 @@ rdcn_write(void* cookie, off_t pos, const void* buf, size_t* len)
 		bringup_selftest();
 		retrace_selftest();
 		trace_selftest();
+		rdcn_ms_selftest(report);
 		return B_OK;
+	}
+	if (strncmp(cmd, "modeset ", 8) == 0 || strncmp(cmd, "stream-off ", 11) == 0) {
+		/* shortcut: no GATE_MODESET before P2b.3b; refused here, in sMs (real false) and ms_commit */
+		report("%s: REFUSED: a real modeset needs GATE_MODESET (P2b.3b); this build only plans"
+			" (plan-modeset)\n", cmd);
+		*len = 0;
+		return B_NOT_ALLOWED;
+	}
+	if (strncmp(cmd, "validate ", 9) == 0 || strncmp(cmd, "plan-modeset ", 13) == 0) {
+		status_t st = cmd_head(cmd);
+		if (st != B_OK)
+			*len = 0;
+		return st;
 	}
 	int plan = strcmp(cmd, "plan") == 0 ? RUN_PLAN : strcmp(cmd, "plan-full") == 0 ? RUN_PLAN_FULL
 		: strcmp(cmd, "plan-adopt") == 0 ? RUN_PLAN_ADOPT : strncmp(cmd, "adopt ", 6) == 0 ? RUN_ADOPT

@@ -178,15 +178,15 @@ pattern_cases(void)
 }
 
 /*
- * P2b.3b replay: a recorded dry plan (docs/trace/p2b3-head*-plan.txt) through GATE_MODESET.
+ * P2b.3b replay: a recorded dry plan (docs/trace/p2b*-head*-plan.txt) through GATE_MODESET.
  * Returns the refused writes (~0u: no fixture); with show, one line per refusal.
  */
 static uint32
-replay(const char* dir, int h, const struct gm_scope* s, bool show, struct gm_replay* r,
+replay(const char* dir, const char* name, const struct gm_scope* s, bool show, struct gm_replay* r,
 	uint32* dmubBad, uint32* dmubN)
 {
 	char path[512], line[256];
-	snprintf(path, sizeof(path), "%s/p2b3-head%d-plan.txt", dir, h);
+	snprintf(path, sizeof(path), "%s/%s", dir, name);
 	FILE* f = fopen(path, "r");
 	memset(r, 0, sizeof(*r));
 	*dmubBad = *dmubN = 0;
@@ -320,7 +320,7 @@ gate_cases(const char* dir)
 	const struct gm_scope lit = { 0, { 0, 1 }, 148500, 0 };
 	const struct gm_scope fe = { 0, { 0, 1 }, 148500, 0, true };	/* P2b.6: head 0 native */
 	printf("     head-1 plan 1280x720@60 in the head-1 scope, refusals:\n");
-	uint32 ref = replay(dir, 1, &dark, true, &r, &bad, &n);
+	uint32 ref = replay(dir, "p2b3-head1-plan.txt", &dark, true, &r, &bad, &n);
 	snprintf(what, sizeof(what), "replay head-1 plan 1280x720@60 in the head-1 scope: %u"
 		" registers; writes: open %u, same %u, trigger %u, lit budget %u, shared %u, SMU %u, DMUB %u,"
 		" refused %u; DMUB commands %u, refused %u", r.n, r.count[GM_OPEN], r.count[GM_SAME],
@@ -428,7 +428,7 @@ gate_cases(const char* dir)
 		check(gm_dmub_ok(kCmd[i].s ? &off : &dark, kCmd[i].c) == kCmd[i].ok, what);
 	}
 	/* the head-1 plan is no head-0 one: its pipe-1 writes are refused in the head-0 scope */
-	ref = replay(dir, 1, &lit, false, &r, &bad, &n);
+	ref = replay(dir, "p2b3-head1-plan.txt", &lit, false, &r, &bad, &n);
 	snprintf(what, sizeof(what), "replay head-1 plan in the head-0 scope: refused %u writes, DMUB"
 		" %u of %u", ref, bad, n);
 	check(ref != ~0u && ref > 100 && bad >= 3, what);
@@ -438,7 +438,7 @@ gate_cases(const char* dir)
 	 * from sending it (dc_backend.c set_mode), and a fresh dry plan becomes the fixture
 	 */
 	printf("     head-0 plan native in the head-0 scope (head 1 off), refusals:\n");
-	ref = replay(dir, 0, &lit, true, &r, &bad, &n);
+	ref = replay(dir, "p2b3-head0-plan.txt", &lit, true, &r, &bad, &n);
 	snprintf(what, sizeof(what), "replay head-0 plan native in the head-0 scope: %u registers;"
 		" writes: open %u, same %u, trigger %u, shared %u, SMU %u, DMUB %u, refused %u (seq 853:"
 		" AllowZstatesEntry 0x700); DMUB commands %u, refused %u", r.n, r.count[GM_OPEN], r.count[GM_SAME], r.count[GM_TRIGGER],
@@ -449,7 +449,7 @@ gate_cases(const char* dir)
 	 * OTG0 0x13fb8 write is "same", not "open"; the 0x700 is still the one refusal
 	 */
 	static struct gm_replay rf;
-	uint32 badF, nF, refF = replay(dir, 0, &fe, true, &rf, &badF, &nF);
+	uint32 badF, nF, refF = replay(dir, "p2b3-head0-plan.txt", &fe, true, &rf, &badF, &nF);
 	snprintf(what, sizeof(what), "replay head-0 plan native in the frontend scope: %u registers;"
 		" writes: open %u, same %u, trigger %u, shared %u, SMU %u, DMUB %u, refused %u; DMUB"
 		" commands %u, refused %u: as the head-0 scope, one open write now same", rf.n, rf.count[GM_OPEN],
@@ -460,6 +460,24 @@ gate_cases(const char* dir)
 	for (int c = GM_TRIGGER; c < GM_COUNT; c++)
 		sameF = sameF && rf.count[c] == r.count[c];
 	check(refF == 1 && badF == 0 && nF == 4 && rf.n == 192 && sameF, what);
+	/* P2b.6: the 0.1.0-10 dry plan (no 0x700) passes whole; box: frontend open 190, same 1 */
+	static struct gm_replay r6, rf6;
+	uint32 bad6, n6, ref6 = replay(dir, "p2b6-head0-plan.txt", &lit, true, &r6, &bad6, &n6);
+	snprintf(what, sizeof(what), "replay head-0 plan native 0.1.0-10 in the head-0 scope: %u"
+		" registers; writes: open %u, same %u, shared %u, SMU %u, DMUB %u, refused %u; DMUB"
+		" commands %u, refused %u", r6.n, r6.count[GM_OPEN], r6.count[GM_SAME], r6.count[GM_SHARED],
+		r6.count[GM_SMU], r6.count[GM_DMUB], ref6, n6, bad6);
+	check(ref6 == 0 && bad6 == 0 && n6 == 4 && r6.n == 192 && r6.count[GM_OPEN] == 191
+		&& r6.count[GM_SAME] == 0 && r6.count[GM_SHARED] == 114 && r6.count[GM_SMU] == 21
+		&& r6.count[GM_DMUB] == 4, what);
+	ref6 = replay(dir, "p2b6-head0-plan.txt", &fe, true, &rf6, &bad6, &n6);
+	snprintf(what, sizeof(what), "replay head-0 plan native 0.1.0-10 in the frontend scope: %u"
+		" registers; writes: open %u, same %u, shared %u, SMU %u, DMUB %u, refused %u; DMUB"
+		" commands %u, refused %u (as the box)", rf6.n, rf6.count[GM_OPEN], rf6.count[GM_SAME],
+		rf6.count[GM_SHARED], rf6.count[GM_SMU], rf6.count[GM_DMUB], ref6, n6, bad6);
+	check(ref6 == 0 && bad6 == 0 && n6 == 4 && rf6.n == 192 && rf6.count[GM_OPEN] == 190
+		&& rf6.count[GM_SAME] == 1 && rf6.count[GM_TRIGGER] == 0 && rf6.count[GM_BUDGET] == 0
+		&& rf6.count[GM_SHARED] == 114 && rf6.count[GM_SMU] == 21 && rf6.count[GM_DMUB] == 4, what);
 	/* frontend mutations: the lit link and OTG0 timing change -> refused; open without the flag */
 	static const struct { uint32 b, v; int want; const char* what; } kFe[] = {
 		{ 0x13fa8, 0x00000897, GM_REFUSED, "OTG0_OTG_H_TOTAL" },

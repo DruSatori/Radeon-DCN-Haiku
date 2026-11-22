@@ -74,7 +74,9 @@
  * GATE_PLAN). P2b.3b: modeset 1 <native|WxH@Hz> <s> (1..600) under
  * GATE_MODESET, then a thread steps the pattern's motion bar and turns head 1
  * off after <s> s (the dead-man); stream-off 1. P2b.6: modeset 0 native <s>,
- * the lit head's front-end rebuild, then <s> s of read-only sampling.
+ * the lit head's front-end rebuild, then <s> s of read-only sampling. P2b.7:
+ * modeset 0 WxH@Hz <s> (the native geometry), the lit link reprogrammed, the
+ * hold, then the return to native and a 5 s hold, in one command.
  * After each: the write trace (refused writes per register) and the state.
  * /dev/misc/radeon_dcn_trace reads back every kept write (trace_read).
  *
@@ -174,7 +176,9 @@ static uint32 sSnapRegs[] = {
 	0x14f50,			/* lit HPD DC_HPD_INT_STATUS (sense bit 1) */
 };
 enum { SNAP_FE = 9, SNAP_BE_EN = 11, SNAP_HPD = 12 };
-static uint32 sSnap[sizeof(sSnapRegs) / sizeof(sSnapRegs[0])];
+/* P2b.7 (B6, B7): re-taken after each head-0 modeset (ms_publish); sSnapLoad keeps load time */
+static uint32 sSnap[sizeof(sSnapRegs) / sizeof(sSnapRegs[0])], sSnapLoad[sizeof(sSnap) / 4];
+static uint32 sLitFps = 60;	/* the lit head's nominal frame rate, for the samplers (+- 2) */
 #define FE_STEREOSYNC	(1u << 8)	/* DIGn_DIG_FE_CNTL bit 8: P1d.2 leaves it 1 */
 /* P1d.3 status registers the sampler reads (dcn_3_1_4_offset.h / _sh_mask.h) */
 #define OPTC0_INPUT_GLOBAL_CONTROL	0x13e28	/* bit 10 OPTC_UNDERFLOW_OCCURRED_STATUS */
@@ -683,7 +687,7 @@ init_driver(void)
 		sSnapRegs[r] += sBootConn * 0x400;
 	sSnapRegs[SNAP_HPD] += sBootConn * 0x20;
 	for (size_t i = 0; i < sizeof(sSnapRegs) / sizeof(sSnapRegs[0]); i++)
-		sSnap[i] = rd(sSnapRegs[i]);
+		sSnap[i] = sSnapLoad[i] = rd(sSnapRegs[i]);
 	sGopHi = rd(HUBP0_ADDRESS_HIGH);
 	sGopLo = rd(HUBP0_ADDRESS);
 	sReady = gate && vbios && fw && gHost.carve != NULL;
@@ -1065,7 +1069,7 @@ sample_lit_path(const char* s, int seconds, uint64 expect, bool plane)
 			inuse0 = inuse;
 		} else {
 			uint32 fps = (uint32)(((frame - frame0) & 0xffffff) * 1000000ull / (t - t0));
-			stalls += fps < 58 || fps > 62;
+			stalls += fps + 2 < sLitFps || fps > sLitFps + 2;
 			moved += !flipping && (addr != addr0 || inuse != inuse0);
 		}
 		if (flipping)
@@ -1125,9 +1129,9 @@ sample_lit_path(const char* s, int seconds, uint64 expect, bool plane)
 		t0 = t;
 	}
 	bool ok = stalls == 0 && moved == 0 && dark == 0 && differ == 0;
-	report("%s: %d s sampling %s: frame rate outside 60 +- 2/s %u, HUBP0 address %s %u,"
-		" OTG0/DIG BE/HPD off %u, OTG0 timing/DIG/HPD differ from load %u\n", s, i - 1,
-		ok ? "PASS" : "FAIL", stalls, expect != 0 ? "not the expected surface" : "changed",
+	report("%s: %d s sampling %s: frame rate outside %u +- 2/s %u, HUBP0 address %s %u,"
+		" OTG0/DIG BE/HPD off %u, OTG0 timing/DIG/HPD differ from the snapshot %u\n", s, i - 1,
+		ok ? "PASS" : "FAIL", sLitFps, stalls, expect != 0 ? "not the expected surface" : "changed",
 		moved, dark, differ);
 	if (plane) {
 		bool pok = pend == 0 && gated == 0 && under == 0 && other == 0 && crcMoved == 0
@@ -1858,12 +1862,21 @@ cmd_adopt(int seconds)
  * sleeps until 200 us before the earliest possible next edge (next_wake),
  * then polls every 250 us (10 ms when the counter stalls). Logs the period, frame rate, missed frames, underflow
  * status and its own CPU time every 60 s for 10 min, then every 10 min.
+ * P2b.7: a new nominal (set before a head-0 commit), a counter jump over 2^20
+ * (OTG0 restarted) or an edge after more than 50 ms (OTG0 off: the blank,
+ * logged) re-seeds the statistics without counting misses.
  */
 static int32 sRetraceSem = -1;	/* sem_id */
 static int64 sPollNominal;	/* ns; 0: the bring-up's mode. Set by a head-0 modeset (P2b plan 2.3 step 8) */
 static int32 sPollMissed;	/* frames the poller missed since it started (a head-1 commit checks it) */
 static thread_id sVblankThread = -1;
 static int32 sVblankStop;
+
+static uint64
+period_ns(const dcn_mode* m)
+{
+	return (uint64)m->htotal * m->vtotal * 1000000 / m->clock_khz;
+}
 
 struct vstats {
 	bigtime_t t0, last, minUs, maxUs;	/* first and last edge of the window; per-edge period */
@@ -1899,6 +1912,20 @@ vstats_reset(struct vstats* v)
 	v->maxUs = 0;
 	v->frames = v->missed = 0;
 	v->edges = 1;
+}
+
+/* an edge after a gap or a counter restart: the next periods count from it, the gap does not */
+static void
+vstats_reseed(struct vstats* v, bigtime_t t, uint32 frame)
+{
+	if (v->edges == 0) {
+		vstats_edge(v, t, frame);
+		return;
+	}
+	v->t0 += t - v->last;
+	v->last = t;
+	v->frame = frame;
+	v->edges++;
 }
 
 static uint64
@@ -1958,20 +1985,32 @@ vblank_poller(void* unused)
 			continue;
 		}
 		uint64 relatch = (uint64)atomic_get64(&sPollNominal);
+		uint32 d = (f - last) & 0xffffff;
+		bool reseed = d > 1u << 20 || t - edge > 50000;
 		if (relatch != 0 && relatch != nominal) {	/* a new mode: a new window at its period */
 			report("%s: nominal period %llu -> %llu ns\n", s, (unsigned long long)nominal,
 				(unsigned long long)relatch);
 			nominal = relatch;
 			vstats_reset(&w);
+			reseed = true;
 		}
+		if (t - edge > 50000 || d > 1u << 20)	/* P2b.7: the OTG0-off measurement */
+			report("%s: edge after a %lld us gap, frame %u -> %u (+%u): OTG0 off, stalled or"
+				" restarted; statistics re-seeded, not counted as missed\n", s,
+				(long long)(t - edge), last, f, d);
 		bigtime_t wake = next_wake(prevRead, nominal);
-		if (((f - last) & 0xffffff) > 1)
-			atomic_add(&sPollMissed, (int32)(((f - last) & 0xffffff) - 1));
+		if (!reseed && d > 1)
+			atomic_add(&sPollMissed, (int32)(d - 1));
 		prevRead = t;
 		last = f;
 		edge = t;
-		vstats_edge(&w, t, f);
-		vstats_edge(&all, t, f);
+		if (reseed) {
+			vstats_reseed(&w, t, f);
+			vstats_reseed(&all, t, f);
+		} else {
+			vstats_edge(&w, t, f);
+			vstats_edge(&all, t, f);
+		}
 		int32 count;
 		sem_id sem = atomic_get(&sRetraceSem);
 		if (get_sem_count(sem, &count) == B_OK && count < 0) {
@@ -2069,6 +2108,23 @@ retrace_selftest(void)
 	vstats_reset(&v);
 	vstats_edge(&v, t + 16667, (f + 1) & 0xffffff);
 	ok = ok && v.frames == 1 && v.missed == 0 && vstats_mean_ns(&v) == 16667000;
+	/* P2b.7: 60 Hz, a 200 ms dark gap with the counter restarted, then 50 Hz: the gap and the
+	 * jump are not counted, the mean is the frames' own */
+	struct vstats g;
+	memset(&g, 0, sizeof(g));
+	bigtime_t tg = 1000000;
+	for (uint32 i = 0; i < 60; i++)
+		vstats_edge(&g, tg += 16667, 100 + i);
+	vstats_reseed(&g, tg += 200000, 3);
+	for (uint32 i = 1; i <= 50; i++)
+		vstats_edge(&g, tg += 20000, 3 + i);
+	uint64 gm = vstats_mean_ns(&g), gw = (59 * 16667ull + 50 * 20000ull) * 1000 / 109;
+	bool gap = g.frames == 109 && g.missed == 0 && g.maxUs == 20000 && gm + 1000 >= gw
+		&& gm <= gw + 1000;
+	report("selftest: retrace re-seed (60 Hz, 200 ms gap, counter restart, 50 Hz): frames %u"
+		" missed %u, max %lld us, mean %llu ns (want %llu): %s\n", g.frames, g.missed,
+		(long long)g.maxUs, (unsigned long long)gm, (unsigned long long)gw, gap ? "PASS" : "FAIL");
+	ok = ok && gap;
 	bool limits = period_ok(16666667, 16666667) && period_ok(16966667, 16666667)
 		&& !period_ok(16966668, 16666667) && period_ok(16366667, 16666667)
 		&& !period_ok(16366666, 16666667);
@@ -2118,7 +2174,7 @@ retrace_selftest(void)
  * board differs). Byte strides (dcn_3_1_4_offset.h): OTG 0x200, HUBP/HUBPREQ
  * 0x370, ODM 0x40, DIG 0x400, HPD 0x20.
  * Real commits run under GATE_MODESET for the head (gate_modeset.c); head 0
- * native only (P2b.6, sMs.real), with the scope's frontend flag. A pipe other
+ * the native geometry only (P2b.7, sMs.real), scope frontend or reprogram. A pipe other
  * than the head's is refused at its first write (P2b.3: DPPCLKn_DTO_PARAM, before any DMUB
  * command), so DC's choice is caught before that pipe is touched; R5 in the
  * backend then fails the step and the machine turns head 1 off.
@@ -2131,9 +2187,9 @@ static bool sModesetClean;	/* the last commit's gate report */
 static struct uflags sUfPlane;
 static uint32 sUfFrames;
 static bigtime_t sUfClearAt;
-static bool sFeFail;	/* the last head-0 native commit's front-end assertions failed */
+static bool sFeFail;	/* the last head-0 commit's assertions (front end or reprogram) failed */
 
-enum { FE_HOOKS = 4 };
+enum { FE_HOOKS = 5 };
 /*
  * DC's hook call counts, parsed from the backend dump ("p1d: hook <name> called <n>");
  * ~0u: not found. shortcut: text parsing of the dump, until the backend ABI exports them
@@ -2142,7 +2198,7 @@ static void
 hook_counts(uint32 n[FE_HOOKS])
 {
 	static const char* const kName[FE_HOOKS] = { "enable_stream_timing",
-		"enable_tmds_link_output", "enable_stream", "enable_accelerated_mode" };
+		"enable_tmds_link_output", "enable_stream", "unblank_stream", "enable_accelerated_mode" };
 	static char buf[8192];
 	char key[64];
 	if (kBackends[0]->dump(sBackend, buf, sizeof(buf)) != B_OK)
@@ -2242,8 +2298,10 @@ lit_underflow(void)
  * stream-off and the revert: its snapshot, OTG0 frames over the commit at its
  * rate, no new poller miss, no new underflow. A difference sets lit_changed
  * and fails the step, so the machine turns head 1 off and marks it stuck.
- * Head 0 native (P2b.6): the frontend scope, the same lit checks, and the
- * front-end assertions (hook counts, DMUB VBIOS, OTG1/DIG1 off) for the verify.
+ * Head 0 at DC's committed timing (P2b.6): the frontend scope, the same lit
+ * checks, the front-end assertions. Another head-0 timing (P2b.7): the
+ * reprogram scope, no lit check (B5), the reprogram assertions (hooks +1,
+ * five DMUB VBIOS commands, OTG1/DIG1 off); the verify fails on either.
  */
 static status_t
 ms_commit(void* c, int head, const dcn_mode* m, const dcn_surface* s, uint32 f)
@@ -2251,10 +2309,14 @@ ms_commit(void* c, int head, const dcn_mode* m, const dcn_surface* s, uint32 f)
 	const char* what = m != NULL ? "modeset" : "stream-off";
 	bool dry = (f & RDCN_STEP_DRY) != 0;
 	const struct rdcn_ms_head* o = &sMs.head[!head];
-	/* P2b.6: head 0 at the adopted timing is a front-end rebuild; its link and timing stay */
-	bool fe = head == 0 && m != NULL && memcmp(m, &sMs.native, sizeof(*m)) == 0;
+	/*
+	 * P2b.6: head 0 at the timing DC has committed (the machine's flag) is a front-end rebuild;
+	 * its link and timing stay. P2b.7: any other head-0 timing is a reprogram of the lit link
+	 * (DC turns the old stream off first: the DMUB off forms) and the lit check is not for it
+	 */
+	bool fe = head == 0 && (f & RDCN_STEP_FRONTEND), target = head == 0 && m != NULL && !fe;
 	struct gm_scope sc = { head, { sHeadConn[0], sHeadConn[1] }, m != NULL ? m->clock_khz : 0,
-		o->live ? o->mode.clock_khz : 0, fe };
+		o->live ? o->mode.clock_khz : 0, fe, target && sMs.head[0].live };
 	/* before DC: a refusal inside DC would close the DMUB inbox until reboot */
 	if (!dry && (f & RDCN_STEP_FAIL)) {
 		report("modeset: head %d %s: fail_at modeset%d (driver settings): B_ERROR before DC, no"
@@ -2263,12 +2325,16 @@ ms_commit(void* c, int head, const dcn_mode* m, const dcn_surface* s, uint32 f)
 	}
 	uint32 seq = trace_seq(), f0 = rd(OTG0_FRAME_COUNT) & 0xffffff;
 	uint32 miss0 = atomic_get(&sPollMissed), uf0 = lit_underflow(), hk0[FE_HOOKS];
-	if (fe)
+	if (head == 0 && m != NULL)
 		hook_counts(hk0);
 	trace_modeset_begin(&sc);
-	report("--- %s head %d %s from write seq %u: gate %d (%s)\n", dry ? "plan-modeset" : "modeset",
+	report("--- %s head %d %s from write seq %u: gate %d (%s)%s\n", dry ? "plan-modeset" : "modeset",
 		head, what, seq, dry ? GATE_PLAN : GATE_MODESET, dry ? "every write dropped and recorded"
-			: "any refusal aborts");
+			: "any refusal aborts", fe ? ", scope frontend" : sc.reprogram ? ", scope reprogram" : "");
+	/* the poller measures the new period from the change on (P2b.7 section 4) */
+	int64 pn0 = atomic_get64(&sPollNominal);
+	if (!dry && head == 0 && m != NULL)
+		atomic_set64(&sPollNominal, (int64)period_ns(m));
 	if (!dry)
 		sCommitted = true;
 	gHost.gate = dry ? GATE_PLAN : GATE_MODESET;
@@ -2317,38 +2383,51 @@ ms_commit(void* c, int head, const dcn_mode* m, const dcn_surface* s, uint32 f)
 		st = B_OK;	/* the backend has no stream for the head: off already (a revert) */
 	if (dry)
 		return st;
-	const dcn_mode* l = &sMs.native;
+	const dcn_mode* l = &sMs.head[0].mode;	/* the lit head's live mode */
 	uint64 period = (uint64)l->htotal * l->vtotal * 1000 / l->clock_khz;	/* us */
 	uint32 frames = ((rd(OTG0_FRAME_COUNT) & 0xffffff) - f0) & 0xffffff;
 	uint32 want = (uint32)(dt / period), differ = lit_differ(), uf = lit_underflow();
 	uint32 missed = (uint32)(atomic_get(&sPollMissed) - miss0);
 	sFeFail = false;
-	if (fe) {	/* decision 19: a front-end rebuild calls none of these; OTG1 and DIG1 stay off */
+	if (head == 0 && m != NULL) {
+		/*
+		 * decision 19: a front-end rebuild calls none of these hooks and no DMUB VBIOS command;
+		 * a reprogram (P2b.7, the 0.1.0-10 dry plans) each of the first four once and the five
+		 * type-128 commands (transmitter off, pixel clock off, on, stream setup, transmitter
+		 * on). Both leave OTG1 and DIG1 off
+		 */
+		static const uint32 kRe[FE_HOOKS] = { 1, 1, 1, 1, 0 };
 		uint32 hk[FE_HOOKS], bad = 0, unknown = 0, dig1 = sHeadConn[1] != ~0u ? sHeadConn[1]
 			: sHeadConn[0] != 1 ? 1 : 0;
 		hook_counts(hk);
 		for (int i = 0; i < FE_HOOKS; i++) {
 			unknown += hk0[i] == ~0u || hk[i] == ~0u;
-			bad += hk[i] != hk0[i];
+			bad += hk[i] - hk0[i] != (fe ? 0 : kRe[i]);
 		}
 		uint32 otg1 = rd(0x14004 + 0x200), be1 = rd(0x155c8 + dig1 * 0x400), vb = trace_dmub_vbios();
-		sFeFail = bad + unknown != 0 || vb != 0 || (otg1 & 1) || (be1 & 1);
-		report("modeset: head 0 front-end assertions: hook deltas enable_stream_timing %d"
-			" enable_tmds_link_output %d enable_stream %d enable_accelerated_mode %d (unknown %u),"
-			" DMUB VBIOS (128) commands %u, OTG1 ctl 0x%08x, DIG%u BE_EN 0x%08x: %s\n",
-			(int)(hk[0] - hk0[0]), (int)(hk[1] - hk0[1]), (int)(hk[2] - hk0[2]),
-			(int)(hk[3] - hk0[3]), unknown, vb, otg1, dig1, be1, sFeFail ? "FAIL" : "PASS");
+		sFeFail = bad + unknown != 0 || vb != (fe ? 0u : 5u) || (otg1 & 1) || (be1 & 1);
+		report("modeset: head 0 %s assertions: hook deltas enable_stream_timing %d"
+			" enable_tmds_link_output %d enable_stream %d unblank_stream %d enable_accelerated_mode"
+			" %d (unknown %u), DMUB VBIOS (128) commands %u (want %u), OTG1 ctl 0x%08x, DIG%u BE_EN"
+			" 0x%08x: %s\n", fe ? "front-end" : "reprogram", (int)(hk[0] - hk0[0]),
+			(int)(hk[1] - hk0[1]), (int)(hk[2] - hk0[2]), (int)(hk[3] - hk0[3]),
+			(int)(hk[4] - hk0[4]), unknown, vb, fe ? 0 : 5, otg1, dig1, be1,
+			sFeFail ? "FAIL" : "PASS");
 	}
-	bool lit = differ == 0 && frames + 1 >= want && frames <= want + 1 && missed == 0
-		&& (uf & ~uf0) == 0;
+	/* B5: the target head's timing, counter and surface change by design; verify checks it */
+	bool lit = target || (differ == 0 && frames + 1 >= want && frames <= want + 1 && missed == 0
+		&& (uf & ~uf0) == 0);
 	report("modeset: lit head after the head-%d %s: snapshot differs %u, OTG0 %u frames in %lld us"
 		" (want %u +- 1), poller missed %u%s, underflow 0x%x (before 0x%x), gate %s: %s\n", head,
 		what, differ, frames, (long long)dt, want, missed, sVblankThread >= 0 ? ""
 			: " (poller not running)", uf, uf0, sModesetClean ? "clean" : "REFUSED",
-		lit ? "unchanged" : "DISTURBED");
+		target ? "not checked (the target: a new timing)" : lit ? "unchanged" : "DISTURBED");
 	if (!lit)
 		sMs.lit_changed = true;
-	return st != B_OK ? st : sModesetClean && lit ? B_OK : B_ERROR;
+	st = st != B_OK ? st : sModesetClean && lit ? B_OK : B_ERROR;
+	if (st != B_OK && head == 0 && m != NULL)
+		atomic_set64(&sPollNominal, pn0);
+	return st;
 }
 
 /* OTGn's timing as optc1_get_hw_timing reads it (dcb_adopt_boot, any OTG) */
@@ -2393,7 +2472,7 @@ ms_verify(void* c, int head, const dcn_mode* m, const dcn_surface* s, uint32 f)
 	uint32 ctl = rd(0x14004 + otg), be = rd(0x155c8 + dig);
 	bool ok;
 	uint32 differ = head == 1 ? lit_differ() : 0;
-	/* a native head-0 revert is this re-read alone: the assertions belong to the first verify */
+	/* a head-0 revert's verify skips them: the assertions belong to the first verify */
 	bool fe = head == 0 && !(f & (RDCN_STEP_DRY | RDCN_STEP_REVERT)) && sFeFail;
 	if (differ != 0)
 		sMs.lit_changed = true;
@@ -2432,7 +2511,7 @@ ms_verify(void* c, int head, const dcn_mode* m, const dcn_surface* s, uint32 f)
 		rate ? "ok" : "BAD", head, (unsigned long long)addr, (unsigned long long)inuse,
 		(unsigned long long)mc, be, sense, under, gate ? "clean" : "REFUSED", differ, ufs,
 		UF_ARGS(u), f & RDCN_STEP_FAIL ? ", fail_at modeset-verify" : fe
-			? ", front-end assertions FAILED" : "", ok ? "PASS" : "FAIL");
+			? ", head-0 commit assertions FAILED" : "", ok ? "PASS" : "FAIL");
 	return ok ? B_OK : B_ERROR;
 }
 
@@ -2448,9 +2527,24 @@ ms_publish(void* c, int head, const dcn_mode* m, const dcn_surface* s)
 	sShared->current_mode.virtual_width = s->width;
 	sShared->current_mode.virtual_height = s->height;
 	sShared->bytes_per_row = s->pitch_bytes;
-	atomic_set64(&sPollNominal, (int64)((uint64)m->htotal * m->vtotal * 1000000 / m->clock_khz));
+	atomic_set64(&sPollNominal, (int64)period_ns(m));
 	uint8* k = s->carve_offset < RDCN_SLOT_A ? sFb : sSlots + (s->carve_offset - RDCN_SLOT_A);
 	frame_buffer_update((addr_t)k, s->width, s->height, 32, s->pitch_bytes);
+	/*
+	 * B6/B7: the samplers and the lit checks follow the mode verify passed. Against load time
+	 * (the GOP's programming): after a return to native these lines are the DC-programmed
+	 * native's differences
+	 */
+	uint32 n = 0;
+	for (size_t r = 0; r < sizeof(sSnapRegs) / sizeof(sSnapRegs[0]); r++) {
+		sSnap[r] = rd(sSnapRegs[r]);
+		if (sSnap[r] != sSnapLoad[r] && n++ < 16)
+			report("modeset: head 0 snapshot [0x%05x] 0x%08x, load-time 0x%08x\n", sSnapRegs[r],
+				sSnap[r], sSnapLoad[r]);
+	}
+	sLitFps = rdcn_hz(m);
+	report("modeset: head 0 snapshot re-taken: %u of %u registers differ from load time; samplers"
+		" at %u +- 2 frames/s\n", n, (uint32)(sizeof(sSnapRegs) / sizeof(sSnapRegs[0])), sLitFps);
 }
 
 static const struct rdcn_ms_ops kMsOps = { ms_validate, ms_fill, ms_commit, ms_verify, ms_publish,
@@ -2461,11 +2555,12 @@ static void
 ms_up(void)
 {
 	sMs.ops = &kMsOps;
-	sMs.real = 3;	/* head 0 native only (P2b.6; other modes P2b.7), head 1 any */
+	sMs.real = 3;	/* head 0 the native geometry only (P2b.7; others P2b.8), head 1 any */
 	sMs.native = sLive.m;
 	sMs.gop = sLive.gop;
 	sMs.head[0].live = true;
 	sMs.head[0].mode = sLive.m;
+	sMs.head[0].dc_mode = sLive.m;	/* the adopt committed the GOP's timing */
 	sMs.head[0].surf = sLive.gop;
 	sHeadConn[0] = sLive.conn;
 	atomic_set(&sMs.state, sDmubRefused != 0 ? RDCN_MS_DEGRADED : RDCN_MS_UP);
@@ -2603,13 +2698,13 @@ watch_clear(void)
 	return st;
 }
 
-/* OTG1's frame count at its next edge and when it was seen (250 us polls, up to 50 ms) */
+/* OTGn's frame count at its next edge and when it was seen (250 us polls, up to 50 ms) */
 static uint32
-otg1_edge(bigtime_t* t)
+otg_edge(uint32 otg, bigtime_t* t)
 {
-	uint32 f0 = rd(OTG0_FRAME_COUNT + 0x200) & 0xffffff, f;
+	uint32 f0 = rd(OTG0_FRAME_COUNT + otg) & 0xffffff, f;
 	bigtime_t end = system_time() + 50000;
-	while ((f = rd(OTG0_FRAME_COUNT + 0x200) & 0xffffff) == f0 && system_time() < end)
+	while ((f = rd(OTG0_FRAME_COUNT + otg) & 0xffffff) == f0 && system_time() < end)
 		snooze(250);
 	*t = system_time();
 	return f;
@@ -2628,10 +2723,11 @@ head1_watch(void* unused)
 	report("head-1 watch: bar %u px every 100 ms; stream-off in %lld s\n", w / 64,
 		(long long)((sWatchDeadline - system_time()) / 1000000));
 	bigtime_t r0, r1 = 0;
-	uint32 f0 = otg1_edge(&r0);
+	uint32 f0 = otg_edge(0x200, &r0);
 	for (uint32 k = 1; atomic_get(&sWatchStop) == 0 && h->live; k++) {
 		if (r1 == 0 && system_time() - r0 >= 2000000) {
-			uint32 frames = (otg1_edge(&r1) - f0) & 0xffffff, mhz = rdcn_rate_mhz(frames, r1 - r0);
+			uint32 frames = (otg_edge(0x200, &r1) - f0) & 0xffffff;
+			uint32 mhz = rdcn_rate_mhz(frames, r1 - r0);
 			report("head-1 watch: head 1 rate %u.%03u Hz: %s (%u frames in %lld us, nominal %u.%03u"
 				" +- 0.100 Hz)\n", mhz / 1000, mhz % 1000, rdcn_rate_close(mhz, &h->mode) ? "ok"
 					: "BAD", frames, (long long)(r1 - r0), nominal / 1000, nominal % 1000);
@@ -2705,28 +2801,45 @@ watch_start(uint32 seconds)
 }
 
 /*
- * P2b.6 hold after a real head-0 modeset (no head-0 dead-man): the P1c.2b sampler,
- * read-only (plane false: no flip_status, no revert), on the surface verify passed,
- * then the lit head's underflow flags and the poller's misses over the hold. Reported only.
+ * P2b.6 hold after a real head-0 modeset (no head-0 dead-man): P2b.7 first OTG0's rate edge
+ * to edge over 2 s (+- 0.1 Hz of the live mode), then the P1c.2b sampler for the rest,
+ * read-only (plane false: no flip_status, no revert), on the surface verify passed, at the
+ * live mode's rate (sLitFps), then the lit head's underflow flags and the poller's misses over
+ * the hold. Reported only; true: PASS.
  */
-static void
-head0_hold(uint32 seconds)
+static bool
+head0_hold(const char* s, uint32 seconds)
 {
-	uint32 miss0 = atomic_get(&sPollMissed);
-	bool ok = sample_lit_path("modeset 0 hold", (int)seconds,
+	const dcn_mode* m = &sMs.head[0].mode;
+	uint32 miss0 = atomic_get(&sPollMissed), nominal = rdcn_mhz(m);
+	bigtime_t r0, r1;
+	uint32 f0 = otg_edge(0, &r0);
+	snooze_until(r0 + 1990000, B_SYSTEM_TIMEBASE);
+	uint32 frames = (otg_edge(0, &r1) - f0) & 0xffffff, mhz = rdcn_rate_mhz(frames, r1 - r0);
+	bool rate = rdcn_rate_close(mhz, m);
+	report("%s: OTG0 rate %u.%03u Hz: %s (%u frames in %lld us, nominal %u.%03u +- 0.100 Hz)\n",
+		s, mhz / 1000, mhz % 1000, rate ? "ok" : "BAD", frames, (long long)(r1 - r0),
+		nominal / 1000, nominal % 1000);
+	bool smp = sample_lit_path(s, seconds > 2 ? (int)seconds - 2 : 0,
 		gHost.fb_mc_base + sMs.head[0].surf.carve_offset, false);
 	struct uflags u = head_flags(0);
 	uint32 missed = (uint32)(atomic_get(&sPollMissed) - miss0);
-	report("modeset 0 hold: %u s: sampler %s, underflow " UF_FMT ", poller missed %u%s: %s\n",
-		seconds, ok ? "PASS" : "FAIL", UF_ARGS(u), missed, sVblankThread >= 0 ? ""
-			: " (poller not running)", ok && UF_CODE(u) == 0 && missed == 0 ? "PASS" : "FAIL");
+	bool ok = smp && rate && UF_CODE(u) == 0 && missed == 0;
+	report("%s: %u s: rate %s, sampler %s, underflow " UF_FMT ", poller missed %u%s: %s\n", s,
+		seconds, rate ? "ok" : "BAD", smp ? "PASS" : "FAIL", UF_ARGS(u), missed,
+		sVblankThread >= 0 ? "" : " (poller not running)", ok ? "PASS" : "FAIL");
+	return ok;
 }
 
 /*
  * validate <head> | plan-modeset <head> <native|off|WxH@Hz>
- * | modeset 1 <native|WxH@Hz> <s> | modeset 0 native <s> | stream-off 1
+ * | modeset 1 <native|WxH@Hz> <s> | modeset 0 <native|WxH@Hz> <s> | stream-off 1
  * Head 0 (P2b.6): FORCE, or the live native mode is a no-op; after success the
- * lit path is sampled for s seconds (a hold: nothing happens at its end).
+ * lit path is sampled for s seconds (a hold). P2b.7 (decision 2): a head-0 mode
+ * other than native is one blocking command: modeset, verify, hold s, then the
+ * machine's own return to native (a full reprogram, verify) and a 5 s hold;
+ * "modeset 0 native <s>" stays the operator's return. A failed step leaves head
+ * 0 stuck (the machine), so nothing is tried again this boot.
  */
 static status_t
 cmd_head(const char* cmd)
@@ -2788,8 +2901,20 @@ cmd_head(const char* cmd)
 		? "; DC's state is now ahead of the hardware: real modesets refused until reboot" : "");
 	if (real && st == B_OK && head == 1 && sMs.head[1].live)
 		st = watch_start(seconds);
-	if (real && st == B_OK && head == 0)
-		head0_hold(seconds);
+	if (real && st == B_OK && head == 0) {
+		bool hold = head0_hold("modeset 0 hold", seconds), ret = false, hold2 = true;
+		dcn_mode n = sMs.native;
+		if (memcmp(&m, &n, sizeof(m)) != 0) {
+			st = rdcn_modeset(&sMs, 0, &n, RDCN_MS_FORCE);
+			ret = true;
+			report("modeset 0: return to native -> %s\n", strerror(st));
+			hold2 = st == B_OK && head0_hold("modeset 0 return hold", 5);
+		}
+		report("modeset 0 %s %u: modeset PASS, hold %s%s%s%s: stage %s\n", arg, seconds,
+			hold ? "PASS" : "FAIL", ret ? ", return " : "", ret ? (st == B_OK ? "PASS" : "FAIL")
+				: "", ret ? (hold2 ? ", return hold PASS" : ", return hold FAIL") : "",
+			hold && hold2 && st == B_OK ? "PASS" : "FAIL");
+	}
 	report_state(s);
 	return st;
 }

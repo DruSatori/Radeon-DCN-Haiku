@@ -26,10 +26,12 @@ enum {
 	RDCN_MS_DRY = 1 << 0,	/* commit under GATE_PLAN: every write dropped and recorded */
 	RDCN_MS_FORCE = 1 << 1,	/* a full modeset even when the head already runs the mode */
 };
-/* rdcn_ms.real: head 0 may run modes other than native (P2b.7) */
+/* rdcn_ms.real: head 0 may run modes of any geometry, not only the native one's (P2b.8) */
 enum { RDCN_REAL_HEAD0_ANY = 1 << 2 };
-/* step flags passed to commit / verify */
-enum { RDCN_STEP_DRY = 1 << 0, RDCN_STEP_FAIL = 1 << 1, RDCN_STEP_REVERT = 1 << 2 };
+/* step flags passed to commit / verify. FRONTEND (commit, head 0): the timing DC has committed
+ * for the head (dc_mode) stays, so only the front end is rebuilt (P2b.6) */
+enum { RDCN_STEP_DRY = 1 << 0, RDCN_STEP_FAIL = 1 << 1, RDCN_STEP_REVERT = 1 << 2,
+	RDCN_STEP_FRONTEND = 1 << 3 };
 /* injected failures (settings fail_at modeset[1][-verify]) */
 enum { RDCN_FAIL_NONE, RDCN_FAIL_COMMIT, RDCN_FAIL_VERIFY };
 
@@ -44,9 +46,11 @@ struct rdcn_ms_ops {
 };
 
 struct rdcn_ms_head {
-	bool live, stuck;	/* stuck: head 1's revert failed, or head 0 native failed; no more calls */
+	bool live, stuck;	/* stuck: head 1's revert failed, or a head-0 call failed; no more calls */
 	dcn_mode mode;
 	dcn_surface surf;
+	dcn_mode dc_mode;	/* the mode of DC's last committed stream (dry commits too: DC's state
+				 * is then ahead of the hardware); head 0 only */
 };
 
 struct rdcn_ms {
@@ -55,7 +59,7 @@ struct rdcn_ms {
 	int32 busy;
 	int32 state;		/* RDCN_MS_*: DEGRADED = decision 15, DEAD = head 0 revert failed */
 	uint32 real;		/* bit n: real (non-dry) modesets of head n allowed (GATE_MODESET);
-				 * head 0 native only unless RDCN_REAL_HEAD0_ANY */
+				 * head 0 the native geometry only unless RDCN_REAL_HEAD0_ANY */
 	bool planned;		/* a dry commit ran: DC's state and DMUB pointer are ahead of the hardware */
 	bool lit_changed;	/* set by the steps: a head-1 call disturbed the lit head; stuck */
 	uint32 fail[RDCN_HEADS];	/* RDCN_FAIL_* */
@@ -64,8 +68,9 @@ struct rdcn_ms {
 	struct rdcn_ms_head head[RDCN_HEADS];
 };
 
-/* the surface for m on head (2.2): head 0 native -> the GOP surface, else the slot head 0 is
- * not scanning (ping-pong A/B); head 1 -> its slot. false: m does not fit a slot */
+/* the surface for m on head (2.2): head 0 at the native geometry -> the GOP surface (P2b.7),
+ * else the slot head 0 is not scanning (ping-pong A/B); head 1 -> its slot. false: m does not
+ * fit a slot */
 bool rdcn_slot_pick(const struct rdcn_ms* ms, int head, const dcn_mode* m, dcn_surface* s);
 /* 2.3 steps 1-9; m NULL: stream-off (head 1 only). B_BUSY for a second caller */
 status_t rdcn_modeset(struct rdcn_ms* ms, int head, const dcn_mode* m, uint32 flags);

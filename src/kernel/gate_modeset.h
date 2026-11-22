@@ -19,6 +19,8 @@ struct gm_scope {
 	uint32 other_khz;	/* the other head's live pixel clock (0: off); the SMU lower bounds */
 	bool frontend;		/* P2b.6 head 0 native: own link and OTG timing same value only,
 				 * no DMUB VBIOS (128) command */
+	bool reprogram;		/* P2b.7 head 0 live, a new timing: its own link and PLL take the
+				 * DMUB "off" forms before the "on" ones */
 };
 
 /* allowed first: GM_REFUSED and above abort the stage */

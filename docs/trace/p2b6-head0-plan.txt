@@ -1,14 +1,12 @@
-# P2b.6 dry plan on haiku780 (2026-11-22, 0.1.0-10): plan-modeset 0 native under GATE_PLAN,
-# Samsung on link 0 lit (DIG0, 1920x1080 148.5 MHz), Kiwi on link 1 dark. DC no longer sends
-# AllowZstatesEntry 0x700 (dc_backend.c set_mode); p2b3-head0-plan.txt keeps it as the negative case.
-# "dmub" lines: every DMUB command DC published, from the report. The trace was not kept (box
-# rebooted), so the writes are p2b3-head0-plan.txt minus its 0x700 SMU message (seq 851..853),
-# renumbered from 762, then checked against this run's report: all 330 writes' register, value and
-# caller where the report gives them (first 32 writes, every shared/SMU/DMUB write, per-register
-# count, live value and first caller, last value), and register/caller order against this
-# version's real modeset trace. Two live values differed and take the report's: 0x0ea98 (seq 1008)
-# and the last 0x0eacc (seq 1021); the four 0x0eacc writes between keep the 0.1.0-4 values.
-# Replayed through GATE_MODESET by tests/host_selftest.c (P2b.6).
+# P2b.6 dry plan on haiku780 (2026-11-22, 0.1.0-10), recorded directly (P2b.7 boot 1, a fresh
+# boot): plan-modeset 0 native under GATE_PLAN, Samsung on link 0 lit (DIG0, 1920x1080 148.5 MHz),
+# Kiwi on link 1 dark. DC sends no AllowZstatesEntry 0x700 (dc_backend.c set_mode);
+# p2b3-head0-plan.txt keeps it as the negative case. The reconstruction this file replaces matched
+# it in register, caller and order; values differ only in four HUBP0_DCHUBP_CNTL (0x0eacc) writes,
+# seq 903, 909, 938, 1021 (live status bits; pipe 0, open), so the replay expectations stay.
+# "dmub" lines: every DMUB command DC published, from the report. Writes: the trace
+# (/dev/misc/radeon_dcn_trace) read before the reboot, seq 762..1091 (330 writes, every one dropped).
+# Replayed through GATE_MODESET by tests/host_selftest.c (P2b.7).
 dmub 73 0 0 0002533c 000247a3 00030d40 000029b1
 dmub 73 0 0 0002533c 000186a0 00000000 00000000
 dmub 73 0 0 0002533c 000247a3 00030d40 000029b1
@@ -154,13 +152,13 @@ dmub 73 0 0 0002533c 000247a3 00030d40 000029b1
     900 g6 R 0x0d554 new 0x00000000 old 0x00000000 generic_reg_set_ex
     901 g6 R 0x0ead0 new 0x00f11111 old 0x00f11111 generic_reg_update_ex
     902 g6 R 0x0eadc new 0x04000000 old 0x04000000 hubp3_init
-    903 g6 R 0x0eacc new 0x000f0400 old 0x000f0400 generic_reg_update_ex
+    903 g6 R 0x0eacc new 0x000e0400 old 0x000f0400 generic_reg_update_ex
     904 g6 R 0x13530 new 0x00000003 old 0x00000003 generic_reg_update_ex
     905 g6 R 0x0e5ec new 0x00000303 old 0x00000303 generic_reg_update_ex
     906 g6 R 0x10614 new 0x70000010 old 0x70000010 generic_reg_update_ex
     907 g6 R 0x00564 new 0x00ff00ff old 0x00ff00ff generic_reg_set_ex
     908 g6 R 0x005d8 new 0x00000001 old 0x00000001 generic_reg_update_ex
-    909 g6 R 0x0eacc new 0x000f0400 old 0x000f0400 generic_reg_update_ex
+    909 g6 R 0x0eacc new 0x000f0400 old 0x000e0400 generic_reg_update_ex
     910 g6 R 0x0ead8 new 0x00000100 old 0x00000100 hubp2_vready_at_or_After_vsync
     911 g6 R 0x0eacc new 0x000f0400 old 0x000f0400 generic_reg_update_ex
     912 g6 R 0x0ecb0 new 0x00e40000 old 0x00e40000 generic_reg_update_ex
@@ -189,7 +187,7 @@ dmub 73 0 0 0002533c 000247a3 00030d40 000029b1
     935 g6 R 0x0ebc0 new 0x08000000 old 0x08000000 generic_reg_set_ex
     936 g6 R 0x0ec40 new 0x000000b1 old 0x000000b1 generic_reg_set_ex
     937 g6 R 0x0ebd0 new 0x80000000 old 0x80000000 generic_reg_update_ex
-    938 g6 R 0x0eacc new 0x000f0400 old 0x000f0400 generic_reg_update_ex
+    938 g6 R 0x0eacc new 0x000f0400 old 0x000e0400 generic_reg_update_ex
     939 g6 R 0x0ece0 new 0x01000004 old 0x01000004 generic_reg_update_ex
     940 g6 R 0x0ec20 new 0x0e092492 old 0x0e092492 generic_reg_set_ex
     941 g6 R 0x0ec24 new 0x00080000 old 0x00080000 generic_reg_set_ex
@@ -272,7 +270,7 @@ dmub 73 0 0 0002533c 000247a3 00030d40 000029b1
    1018 g6 R 0x0eb68 new 0x00000000 old 0x00000000 generic_reg_update_ex
    1019 g6 R 0x0eb2c new 0x00000080 old 0x00000080 generic_reg_set_ex
    1020 g6 R 0x0eb28 new 0x00000000 old 0x00000000 generic_reg_set_ex
-   1021 g6 R 0x0eacc new 0x000f0408 old 0x000f0400 generic_reg_update_ex
+   1021 g6 R 0x0eacc new 0x000f0400 old 0x000f0400 generic_reg_update_ex
    1022 g6 R 0x10a44 new 0x0001f000 old 0x0001f000 generic_reg_update_ex
    1023 g6 R 0x106b4 new 0x00000000 old 0x00000000 generic_reg_set_ex
    1024 g6 R 0x10780 new 0x00000000 old 0x00000000 generic_reg_update_ex

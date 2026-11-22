@@ -308,6 +308,102 @@ rate_cases(void)
 	}
 }
 
+/*
+ * P2b.7: the head-0 1080p50 dry plan and the stacked return to native (0.1.0-10, boot 2) in the
+ * reprogram scope (both 148.5 MHz) pass whole; in 0.1.0-10's scopes (lit without the off forms,
+ * native wrongly frontend) they are refused as the box reported, minus the closed-inbox cascade
+ */
+static void
+reprogram_cases(const char* dir, const struct gm_scope* lit, const struct gm_scope* fe,
+	const struct gm_scope* rp)
+{
+	static struct gm_replay r, old;
+	/* box: 1080p50 7 DMUB refused, the return 19 registers + 8 DMUB (after the first refusal the
+	 * inbox is closed, so every later command is refused; the host checks each command alone) */
+	static const struct { const char* name; uint32 n, regs, open, shared, cmds, oldRef, oldBad;
+		const char* what; } kPlan[] = {
+		{ "p2b7-head0-p50-plan.txt", 393, 218, 291, 72, 8, 0, 2, "1080p50" },
+		{ "p2b7-head0-return-plan.txt", 437, 220, 296, 110, 9, 19, 5, "return to native" },
+	};
+	char what[400];
+	for (size_t i = 0; i < sizeof(kPlan) / sizeof(kPlan[0]); i++) {
+		uint32 bad, n, badO, nO;
+		printf("     head-0 plan %s in the reprogram scope, refusals:\n", kPlan[i].what);
+		uint32 ref = replay(dir, kPlan[i].name, rp, true, &r, &bad, &n);
+		uint32 writes = 0;
+		for (int c = 0; c < GM_COUNT; c++)
+			writes += r.count[c];
+		snprintf(what, sizeof(what), "replay head-0 plan %s (0.1.0-10) in the reprogram scope: %u"
+			" writes, %u registers; open %u, same %u, trigger %u, budget %u, shared %u, SMU %u, DMUB"
+			" %u, refused %u; DMUB commands %u, refused %u", kPlan[i].what, writes, r.n,
+			r.count[GM_OPEN], r.count[GM_SAME], r.count[GM_TRIGGER], r.count[GM_BUDGET],
+			r.count[GM_SHARED], r.count[GM_SMU], r.count[GM_DMUB], ref, n, bad);
+		check(ref == 0 && bad == 0 && writes == kPlan[i].n && r.n == kPlan[i].regs
+			&& r.count[GM_OPEN] == kPlan[i].open && r.count[GM_SAME] == 0
+			&& r.count[GM_TRIGGER] == 1 && r.count[GM_BUDGET] == 0
+			&& r.count[GM_SHARED] == kPlan[i].shared && r.count[GM_SMU] == 21
+			&& r.count[GM_DMUB] == n && n == kPlan[i].cmds, what);
+		ref = replay(dir, kPlan[i].name, i == 0 ? lit : fe, false, &old, &badO, &nO);
+		snprintf(what, sizeof(what), "replay head-0 plan %s in 0.1.0-10's %s scope: refused %u"
+			" writes, DMUB %u of %u (as the box, without the closed-inbox cascade)", kPlan[i].what,
+			i == 0 ? "lit" : "frontend", ref, badO, nO);
+		check(ref == kPlan[i].oldRef && badO == kPlan[i].oldBad && nO == kPlan[i].cmds, what);
+	}
+	/* the reprogram scope opens head 0's own instances only; r: the return plan's registers */
+	static const struct { uint32 b, v; int want; const char* what; } kReg[] = {
+		{ 0x13fa8, 0x00000a4f, GM_OPEN, "OTG0_OTG_H_TOTAL (own timing)" },
+		{ 0x174b4, 0x00000000, GM_OPEN, "UNIPHYA_LINK_CNTL (own link)" },
+		{ 0x00400, 0x00000000, GM_OPEN, "PHYPLL0_PIXCLK_RESYNC_CNTL (own PLL)" },
+		{ 0x13fa8 + 0x200, 0x00000a4f, GM_REFUSED, "OTG1_OTG_H_TOTAL (head 1)" },
+		{ 0x14004 + 0x200, 0x00000001, GM_REFUSED, "OTG1_OTG_CONTROL (head 1 on)" },
+		{ 0x1552c + 0x400, 0x00000001, GM_REFUSED, "DIG1_DIG_FE_CNTL (link 1)" },
+		{ 0x174b4 + 0x8, 0x00000001, GM_REFUSED, "UNIPHYB_LINK_CNTL (link 1)" },
+		{ 0x00404, 0x00000001, GM_REFUSED, "PHYPLL1_PIXCLK_RESYNC_CNTL (PLL 1)" },
+		{ 0x0eb28 + 0x370, 0x00800000, GM_REFUSED, "HUBPREQ1 surface address (pipe 1)" },
+	};
+	for (size_t i = 0; i < sizeof(kReg) / sizeof(kReg[0]); i++) {
+		snprintf(what, sizeof(what), "reprogram scope [0x%05x] <- 0x%08x (%s): %s", kReg[i].b,
+			kReg[i].v, kReg[i].what, gm_class_name[kReg[i].want]);
+		check(mutate(&r, rp, kReg[i].b, kReg[i].v) == kReg[i].want, what);
+	}
+	/* the five recorded type-128 words (link 0, PLL 0x14) and their mutations */
+	static const struct { uint32 c[5]; bool lit, rp; const char* what; } kCmd[] = {
+		{ { 60u << 24 | 1 << 8 | 128, 0x00020000, 0, 0xf60c0001, 0 }, false, true,
+			"TRANSMITTER disable UNIPHYA (recorded)" },
+		{ { 16u << 24 | 2 << 8 | 128, 0, 0x010f0014, 0xff, 0 }, false, true,
+			"SET_PIXEL_CLOCK off PLL0 (recorded)" },
+		{ { 16u << 24 | 2 << 8 | 128, 0x0016a8c8, 0x00021e14, 0, 0 }, true, true,
+			"SET_PIXEL_CLOCK on PLL0 148.5 MHz crtc 0 (recorded)" },
+		{ { 12u << 24 | 128, 0x04020f00, 0x00003a02, 0, 0 }, true, true,
+			"STREAM_SETUP DIG0 (recorded)" },
+		{ { 60u << 24 | 1 << 8 | 128, 0x04020100, 0x00003a02, 0xf6000001, 0 }, true, true,
+			"TRANSMITTER enable UNIPHYA (recorded)" },
+		{ { 60u << 24 | 1 << 8 | 128, 0x00020001, 0, 0xf60c0002, 0 }, false, false,
+			"TRANSMITTER disable UNIPHYB (other link)" },
+		{ { 60u << 24 | 1 << 8 | 128, 0x00020000, 0x00003a02, 0xf60c0001, 0 }, false, false,
+			"TRANSMITTER disable with a symclk" },
+		{ { 60u << 24 | 1 << 8 | 128, 0x04020101, 0x00003a02, 0xf6000002, 0 }, false, false,
+			"TRANSMITTER enable UNIPHYB (other link)" },
+		{ { 16u << 24 | 2 << 8 | 128, 0, 0x010f0015, 0xff, 0 }, false, false,
+			"SET_PIXEL_CLOCK off PLL1 (other PLL)" },
+		{ { 16u << 24 | 2 << 8 | 128, 0x0016a8c8, 0x00021e15, 0, 0 }, false, false,
+			"SET_PIXEL_CLOCK on PLL1 (other PLL)" },
+		{ { 16u << 24 | 2 << 8 | 128, 0x0016a8c8, 0x00021e14, 1, 0 }, false, false,
+			"SET_PIXEL_CLOCK on crtc 1 (wrong head id)" },
+		{ { 16u << 24 | 2 << 8 | 128, 0x000b5464, 0x00021e14, 0, 0 }, false, false,
+			"SET_PIXEL_CLOCK on 74.25 MHz (not the request)" },
+		{ { 12u << 24 | 128, 0x04020f01, 0x00003a02, 0, 0 }, false, false, "STREAM_SETUP DIG1" },
+	};
+	for (size_t i = 0; i < sizeof(kCmd) / sizeof(kCmd[0]); i++) {
+		snprintf(what, sizeof(what), "DMUB %u/%u %08x %08x %08x (%s): reprogram scope %s, lit"
+			" scope %s, frontend refused", kCmd[i].c[0] & 0xff, kCmd[i].c[0] >> 8 & 0xff,
+			kCmd[i].c[1], kCmd[i].c[2], kCmd[i].c[3], kCmd[i].what, kCmd[i].rp ? "allowed"
+			: "refused", kCmd[i].lit ? "allowed" : "refused");
+		check(gm_dmub_ok(rp, kCmd[i].c) == kCmd[i].rp && gm_dmub_ok(lit, kCmd[i].c) == kCmd[i].lit
+			&& !gm_dmub_ok(fe, kCmd[i].c), what);
+	}
+}
+
 static void
 gate_cases(const char* dir)
 {
@@ -319,6 +415,7 @@ gate_cases(const char* dir)
 	const struct gm_scope off = { 1, { 0, 1 }, 0, 148500 };
 	const struct gm_scope lit = { 0, { 0, 1 }, 148500, 0 };
 	const struct gm_scope fe = { 0, { 0, 1 }, 148500, 0, true };	/* P2b.6: head 0 native */
+	const struct gm_scope rp = { 0, { 0, 1 }, 148500, 0, false, true };	/* P2b.7: a new timing */
 	printf("     head-1 plan 1280x720@60 in the head-1 scope, refusals:\n");
 	uint32 ref = replay(dir, "p2b3-head1-plan.txt", &dark, true, &r, &bad, &n);
 	snprintf(what, sizeof(what), "replay head-1 plan 1280x720@60 in the head-1 scope: %u"
@@ -519,6 +616,7 @@ gate_cases(const char* dir)
 		check(gm_dmub_ok(&lit, kFeCmd[i].c) == kFeCmd[i].lit
 			&& gm_dmub_ok(&fe, kFeCmd[i].c) == kFeCmd[i].ok, what);
 	}
+	reprogram_cases(dir, &lit, &fe, &rp);
 }
 
 int

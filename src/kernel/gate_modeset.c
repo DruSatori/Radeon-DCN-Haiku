@@ -10,7 +10,8 @@
  *     triggers, or its DLG/TTU/DET/global-sync budget (DC re-budgets a live
  *     pipe when a second one joins: P2b.3 head 1, seq 900-948)
  *   any other instance, HPD (reads only)           same value only
- *   frontend (head 0 native): its own link and OTG timing  same value only
+ *   frontend (head 0 at DC's committed timing): its own link and OTG timing
+ *     same value only; reprogram (head 0, a new timing): open as any own instance
  *   the shared registers both plans wrote          allowed (DPPCLK_DTO_CTRL:
  *     the other head's bits pinned)
  *   SMU mailbox, DMCUB inbox/GPINT                 the allowlists below
@@ -192,24 +193,25 @@ gm_stream_setup_ok(const uint32* c, uint32 dig, uint32 khz)
  * DISABLE (0) with DVI, 0 lanes, symclk 0 (dcn10_link_encoder_disable_output);
  * hpdsel = HPD index + 1, digfe_sel 0; connobj_id and HPO_instance (0xf6:
  * ENGINE_ID_UNKNOWN - HPO_0) not checked.
- * shortcut: the off forms are derived from the DC source, not recorded; the
- * first stream-off (P2b.4) records them.
+ * The off forms were recorded for link 1 (P2b.4) and link 0 (P2b.7 dry plan).
+ * reprogram (a lit head's timing change: DC turns the old stream off first):
+ * the on and the off forms, each for the head's own link and PLL.
  */
 bool
 gm_dmub_ok(const struct gm_scope* s, const uint32* c)
 {
 	uint32 hdr = c[0] & 0x3f00ffff, link = s->link[s->head], pll = 0x14 + link;
-	bool on = s->khz != 0;
+	bool on = s->khz != 0, off = !on || s->reprogram;
 	if (s->frontend && (c[0] & 0xff) == 128)
 		return false;
 	if (hdr == (12u << 24 | 128))
 		return on && gm_stream_setup_ok(c, link, s->khz);
 	if (hdr == (16u << 24 | 2 << 8 | 128))
-		return on ? c[1] == s->khz * 10 && c[2] == (0x021e00 | pll) && c[3] == (uint32)s->head
-			: c[1] == 0 && (c[2] & 0xff0000ff) == (0x01000000 | pll) && c[3] == 0xff;
+		return (on && c[1] == s->khz * 10 && c[2] == (0x021e00 | pll) && c[3] == (uint32)s->head)
+			|| (off && c[1] == 0 && (c[2] & 0xff0000ff) == (0x01000000 | pll) && c[3] == 0xff);
 	if (hdr == (60u << 24 | 1 << 8 | 128))
-		return c[1] == ((on ? 0x04020100 : 0x00020000) | link) && c[2] == s->khz / 10
-			&& (c[3] & 0xffff) == link + 1;
+		return ((on && c[1] == (0x04020100 | link) && c[2] == s->khz / 10)
+			|| (off && c[1] == (0x00020000 | link) && c[2] == 0)) && (c[3] & 0xffff) == link + 1;
 	return gm_notify_ok(c, s->other_khz);
 }
 

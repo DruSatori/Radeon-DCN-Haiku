@@ -361,8 +361,11 @@ gate_cases(const char* dir)
 	static const struct { uint32 b, old, v; int want; const char* what; } kClr[] = {
 		{ 0x13e68, 0x00000400, 0x00001400, GM_OPEN, "OPTC1 underflow clear (trace seq 3978)" },
 		{ 0x0ee3c, 0x100f001b, 0x900f001b, GM_OPEN, "HUBP1 underflow clear" },
+		/* 0.1.0-9: HUBP_UNDERFLOW_CLEAR does not self-clear; do_clear_underflow releases it */
+		{ 0x0ee3c, 0x800f0012, 0x000f0012, GM_OPEN, "HUBP1 underflow clear release" },
 		{ 0x13e28, 0x00000400, 0x00001400, GM_REFUSED, "OPTC0 underflow clear (lit)" },
 		{ 0x0eacc, 0x000f0400, 0x800f0400, GM_BUDGET, "HUBP0 underflow clear (lit)" },
+		{ 0x0eacc, 0x800f0400, 0x000f0400, GM_BUDGET, "HUBP0 underflow clear release (lit)" },
 	};
 	for (size_t i = 0; i < sizeof(kClr) / sizeof(kClr[0]); i++) {
 		snprintf(what, sizeof(what), "head-1 scope [0x%05x] 0x%08x <- 0x%08x (%s): %s",

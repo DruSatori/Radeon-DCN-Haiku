@@ -28,6 +28,7 @@
 #include "clk_mgr_internal.h"
 #include "dc_bios_types.h"
 #include "hw_sequencer_private.h"
+#include "dcn20/dcn20_hubp.h"
 
 struct dcn_backend {
 	struct dm_lite dm;
@@ -1209,6 +1210,14 @@ static void do_clear_underflow(void *arg)
 		return;
 	tg->funcs->clear_optc_underflow(tg);
 	hubp->funcs->hubp_clear_underflow(hubp);
+	/*
+	 * HUBP_UNDERFLOW_CLEAR does not self-clear (0.1.0-8 trace: 0xee3c reads back 0x800f0012
+	 * and later RMWs keep bit 31), Linux never writes it back; release it, as a pulse.
+	 * OPTC_UNDERFLOW_CLEAR does self-clear (seq 428 wrote 0x1000, seq 3978 read old 0x400).
+	 */
+	struct dcn20_hubp *hubp2 = TO_DCN20_HUBP(hubp);
+	generic_reg_update_ex(hubp->ctx, hubp2->hubp_regs->DCHUBP_CNTL, 1,
+		hubp2->hubp_shift->HUBP_UNDERFLOW_CLEAR, hubp2->hubp_mask->HUBP_UNDERFLOW_CLEAR, 0);
 	c->st = B_OK;
 }
 

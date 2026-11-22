@@ -196,11 +196,14 @@ static const dcn_backend_ops* const kBackends[] = { &dcn_backend_dc };
 void
 report(const char* fmt, ...)
 {
-	char line[256];
+	static const char kTrunc[] = "...[truncated]\n";
+	char line[512];
 	va_list ap;
 	va_start(ap, fmt);
-	vsnprintf(line, sizeof(line), fmt, ap);
+	int len = vsnprintf(line, sizeof(line), fmt, ap);
 	va_end(ap);
+	if (len >= (int)sizeof(line))	/* scripts parse a line's last word: never lose it silently */
+		memcpy(line + sizeof(line) - sizeof(kTrunc), kTrunc, sizeof(kTrunc));
 	dprintf(DRIVER_NAME ": %s", line);
 	cpu_status cs = disable_interrupts();
 	acquire_spinlock(&sReportLock);

@@ -51,25 +51,34 @@ static const uint32 kCreateAllowed[] = {
 };
 
 /*
- * P1c.2b deny list: the lit path (GOP pipe 0 -> OTG0 -> DIG1 -> PHY B, HDMI
- * link 1, HPD1). A write here under GATE_OPEN is refused and reported: it is
- * an assertion (P1c.2a saw none). Byte offsets, inclusive, from
- * dcn_3_1_4_offset.h (seg1 0xc0, seg2 0x34c0).
+ * The lit link's DIG (= its PHY and HPD instance), from the load-time
+ * adopt_boot. A range with a stride names instance 0 and moves to this one.
+ * P1c's board (DIG1) until trace_lit; no commit runs without an adopt.
  */
-static const struct { uint32 first, last; const char* what; } kDeny[] = {
+static uint32 sLitDig = 1;
+typedef struct { uint32 first, last; const char* what; uint32 stride; } range;
+/*
+ * P1c.2b deny list: the lit path (GOP pipe 0 -> OTG0 -> the adopted DIG ->
+ * its PHY and HPD). A write here under GATE_OPEN is refused and reported: it
+ * is an assertion (P1c.2a saw none). Byte offsets, inclusive, from
+ * dcn_3_1_4_offset.h (seg1 0xc0, seg2 0x34c0); strides from its instances.
+ */
+static const range kDeny[] = {
 	{ 0x00500, 0x0050c, "DCCG OTG0_PIXEL_RATE_CNTL, DP_DTO0_PHASE/MODULO, OTG0_PHYPLL_PIXEL_RATE_CNTL" },
-	{ 0x0d44c, 0x0d44c, "DCCG PHYBSYMCLK_CLOCK_CNTL" },
+	{ 0x0d448, 0x0d448, "DCCG lit PHYxSYMCLK_CLOCK_CNTL", 4 },
 	{ 0x0ea94, 0x0eaf0, "HUBP0 (DCSURF config .. DCHUBP_CNTL .. MEASURE_WIN)" },
 	{ 0x0eb1c, 0x0eca0, "HUBPREQ0 (surface pitch/address, FLIP_CONTROL, EARLIEST_INUSE)" },
 	{ 0x13e28, 0x13e44, "ODM0 (OPTC0 input/data source)" },
 	{ 0x13fa8, 0x14184, "OTG0 (H/V total/blank/sync, OTG_CONTROL, OTG_MASTER_EN, update lock)" },
-	{ 0x14f14, 0x14f14, "DIO_LINKB_CNTL" },
-	{ 0x14f70, 0x14f80, "HPD1_DC_HPD_*" },
-	{ 0x1592c, 0x1592c, "DIG1_DIG_FE_CNTL" },
-	{ 0x159c4, 0x159c8, "DIG1_DIG_BE_CNTL, DIG1_DIG_BE_EN_CNTL" },
-	{ 0x15a98, 0x15a98, "DIG1_FORCE_DIG_DISABLE" },
-	{ 0x174bc, 0x174c0, "UNIPHYB_LINK_CNTL, UNIPHYB_CHANNEL_XBAR_CNTL" },
-	{ 0x17b00, 0x17be4, "DCIO_UNIPHY1 (PHY B transmitter macro)" },
+	{ 0x14f10, 0x14f10, "lit DIO_LINKx_CNTL", 4 },
+	{ 0x14f50, 0x14f60, "lit HPDn_DC_HPD_*", 0x20 },
+	{ 0x1552c, 0x1552c, "lit DIGn_DIG_FE_CNTL", 0x400 },
+	{ 0x155c4, 0x155c8, "lit DIGn_DIG_BE_CNTL, DIGn_DIG_BE_EN_CNTL", 0x400 },
+	{ 0x15698, 0x15698, "lit DIGn_FORCE_DIG_DISABLE", 0x400 },
+	{ 0x174b4, 0x174b8, "lit UNIPHYx_LINK_CNTL, UNIPHYx_CHANNEL_XBAR_CNTL", 8 },
+	/* shortcut: DCIO_UNIPHY0 is not in dcn_3_1_4_offset.h (1..4 are); its range is UNIPHY1's
+	 * minus the stride, an unnamed hole there. Name it if a header ever does */
+	{ 0x177a0, 0x17884, "lit DCIO_UNIPHYn (transmitter macro)", 0x360 },
 };
 static uint32 sDenyHits;
 
@@ -78,7 +87,6 @@ static uint32 sDenyHits;
  * once that record is reviewed, the P1d.2 commit gate. Byte offsets,
  * inclusive (dcn_3_1_4_offset.h; DENTIST is seg1 0xc0 + 0x64).
  */
-typedef struct { uint32 first, last; const char* what; } range;
 static const range kHardDeny[] = {	/* may not change in any seamless stage */
 	{ 0x13fa8, 0x13fbc, "OTG0 H timing, V_TOTAL" },
 	{ 0x13fd8, 0x13fe4, "OTG0 V blank/sync, TRIGA_CNTL" },
@@ -88,17 +96,17 @@ static const range kHardDeny[] = {	/* may not change in any seamless stage */
 	{ 0x1403c, 0x14040, "OTG0 count control" },
 	{ 0x14070, 0x14070, "OTG0 0x14070 (plan: MASTER_EN)" },
 	{ 0x00500, 0x0050c, "DCCG OTG0 pixel rate / DTO / PHYPLL rate" },
-	{ 0x0d44c, 0x0d44c, "DCCG PHYBSYMCLK_CLOCK_CNTL" },
-	{ 0x15a98, 0x15a98, "DIG1_FORCE_DIG_DISABLE" },
-	{ 0x14f14, 0x14f14, "DIO_LINKB_CNTL" },
-	{ 0x14f70, 0x14f80, "HPD1" },
-	{ 0x174bc, 0x174c0, "UNIPHYB_LINK_CNTL/XBAR" },
-	{ 0x17b00, 0x17be4, "DCIO_UNIPHY1" },
+	{ 0x0d448, 0x0d448, "DCCG lit PHYxSYMCLK_CLOCK_CNTL", 4 },
+	{ 0x15698, 0x15698, "lit DIGn_FORCE_DIG_DISABLE", 0x400 },
+	{ 0x14f10, 0x14f10, "lit DIO_LINKx_CNTL", 4 },
+	{ 0x14f50, 0x14f60, "lit HPDn", 0x20 },
+	{ 0x174b4, 0x174b8, "lit UNIPHYx_LINK_CNTL/XBAR", 8 },
+	{ 0x177a0, 0x17884, "lit DCIO_UNIPHYn", 0x360 },
 };
 static const range kSameOnly[] = {	/* may be written with the value already there */
 	{ 0x13fc0, 0x13fcc, "OTG0 V_TOTAL_MIN/MAX/MID/CONTROL" },
-	{ 0x1592c, 0x1592c, "DIG1_DIG_FE_CNTL" },
-	{ 0x159c4, 0x159c8, "DIG1_DIG_BE_CNTL/BE_EN_CNTL" },
+	{ 0x1552c, 0x1552c, "lit DIGn_DIG_FE_CNTL", 0x400 },
+	{ 0x155c4, 0x155c8, "lit DIGn_DIG_BE_CNTL/BE_EN_CNTL", 0x400 },
 };
 static const range kTrigger[] = {	/* a write acts even with the same value: human review */
 	{ 0x00490, 0x00490, "DENTIST_DISPCLK_CNTL (DIO FIFO resync)" },
@@ -111,9 +119,11 @@ static const range kTrigger[] = {	/* a write acts even with the same value: huma
 static const char*
 in_ranges(const range* r, size_t n, uint32 dword)
 {
-	for (size_t i = 0; i < n; i++)
-		if (dword >= r[i].first / 4 && dword <= r[i].last / 4)
+	for (size_t i = 0; i < n; i++) {
+		uint32 o = r[i].stride * sLitDig;
+		if (dword >= (r[i].first + o) / 4 && dword <= (r[i].last + o) / 4)
 			return r[i].what;
+	}
 	return NULL;
 }
 #define CLASS(t, d)	in_ranges(t, sizeof(t) / sizeof(t[0]), d)
@@ -121,12 +131,12 @@ in_ranges(const range* r, size_t n, uint32 dword)
 /*
  * P1d.2 GATE_COMMIT (plan 6.1). A write outside the former deny list passes
  * (as GATE_OPEN); one inside it passes only if value-identical, a trigger,
- * the DIG1 FE stereosync toggle, or in the plan budget. From the plane add
+ * the lit DIG FE stereosync toggle, or in the plan budget. From the plane add
  * (DCN_STAGE_PLANE, P1d.3) on, also the plane budget, the plane SMU
  * allowlist and DMUB CLK_MGR NOTIFY_CLOCKS. Byte offsets.
  */
-#define DIG1_FE_CNTL		(0x1592c / 4)
-#define STEREOSYNC_GATE_EN	(1u << 8)	/* DIG1_DIG_FE_CNTL (dcn_3_1_4_sh_mask.h) */
+#define LIT_FE_CNTL		((0x1552c + sLitDig * 0x400) / 4)
+#define STEREOSYNC_GATE_EN	(1u << 8)	/* DIGn_DIG_FE_CNTL (dcn_3_1_4_sh_mask.h) */
 #define TRIGA_MANUAL_TRIG	(0x13fe8 / 4)
 #define DMCUB_INBOX1_WPTR	(0x0da58 / 4)
 #define DMCUB_GPINT_DATAIN1	(0x0dae0 / 4)
@@ -192,16 +202,18 @@ static const uint32 kPlaneBudget[] = {
 /*
  * Plane-stage SMU allowlist (plan 6.1; ids from dcn314_smu.c): the six
  * messages the plan's plane add sent, parameter in MHz (clocks: ceil of kHz)
- * within [lo, hi]. lo is this mode's DML requirement (dc_validate: dispclk
- * 145454, dppclk 143283, dcfclk 200000, deep sleep 10233 kHz), so
- * optimize_bandwidth (not observed, plan 8a) may repeat but never lower them;
+ * within [lo, hi]. lo is the adopted mode's requirement, so
+ * optimize_bandwidth (not observed, plan 8a) may repeat but never lower it:
+ * dispclk and dppclk the pixel clock plus DML's 0.5 % downspread (floor MHz),
+ * deep sleep DML's 1.15 x pixel clock / 16 (V: 10233 kHz at 142 380, 10673
+ * at 148 500); lo 0 below means derived from the clock (smu_plane_ok).
  * 0x12/0x15 only with 0 (mission mode, Z-states disallowed).
  */
 static const struct { uint32 msg, lo, hi; } kSmuPlane[] = {
-	{ 0x04, 146, 600 },	/* SetDispclkFreq */
-	{ 0x06, 144, 600 },	/* SetDppclkFreq */
+	{ 0x04, 0, 600 },	/* SetDispclkFreq */
+	{ 0x06, 0, 600 },	/* SetDppclkFreq */
 	{ 0x07, 200, 800 },	/* SetHardMinDcfclkByFreq */
-	{ 0x08, 11, 400 },	/* SetMinDeepSleepDcfclk */
+	{ 0x08, 0, 400 },	/* SetMinDeepSleepDcfclk */
 	{ 0x12, 0, 0 },		/* SetDisplayIdleOptimizations */
 	{ 0x15, 0, 0 },		/* AllowZstatesEntry (0 = disallow) */
 };
@@ -209,10 +221,13 @@ static const struct { uint32 msg, lo, hi; } kSmuPlane[] = {
 enum { C_OPEN, C_SAME, C_TRIGGER, C_FE, C_BUDGET, C_PLANE, C_DMUB, C_SMUOK, C_SMU, C_REFUSED,
 	C_HARD, C_COUNT };
 static const char* const kClassName[C_COUNT] = { "open (not lit path)", "same value",
-	"trigger", "DIG1 FE stereosync (bit 8 only)", "plan budget", "plane budget",
+	"trigger", "lit DIG FE stereosync (bit 8 only)", "plan budget", "plane budget",
 	"DMUB publish/GPINT", "SMU plane allowlist", "SMU (refused)", "REFUSED", "HARD-DENY" };
 static bool sCommitAbort, sDmubVeto, sFeSeen;
+/* a DMUB command was refused under GATE_COMMIT: DC's inbox pointer is ahead of the hardware's */
+static bool sDmubStale;
 static uint32 sFePre, sDmubSent, sDmubRefused, sSmu91;
+static uint32 sLitClk;	/* the adopted mode's pixel clock, kHz (trace_commit_begin) */
 static uint32 sPlaneFrom = ~0u;	/* write seq at DCN_STAGE_PLANE; ~0: not reached */
 static uint32 sSeq;	/* writes attempted since load (the trace ring index) */
 
@@ -227,11 +242,15 @@ drr_off(void)
 }
 
 static bool
-smu_plane_ok(uint32 msg, uint32 param)
+smu_plane_ok(uint32 msg, uint32 param, uint32 clk)
 {
-	for (size_t i = 0; i < sizeof(kSmuPlane) / sizeof(kSmuPlane[0]); i++)
-		if (kSmuPlane[i].msg == msg)
-			return param >= kSmuPlane[i].lo && param <= kSmuPlane[i].hi;
+	for (size_t i = 0; i < sizeof(kSmuPlane) / sizeof(kSmuPlane[0]); i++) {
+		if (kSmuPlane[i].msg != msg)
+			continue;
+		uint32 lo = msg == 0x04 || msg == 0x06 ? (uint32)(clk * 1005ull / 1000000)
+			: msg == 0x08 ? (clk * 23 / 320 + 999) / 1000 : kSmuPlane[i].lo;
+		return param >= lo && param <= kSmuPlane[i].hi;
+	}
 	return false;
 }
 
@@ -245,7 +264,7 @@ commit_class(uint32 dword, uint32 old, uint32 v, uint32 pre, bool plane, uint32 
 	if (dword == C2PMSG_83 || dword == C2PMSG_91)	/* closed before the plane: 91 keeps "done" */
 		return plane ? C_SMUOK : C_SMU;
 	if (dword == C2PMSG_67)
-		return plane && smu_plane_ok(v, param) ? C_SMUOK : C_SMU;
+		return plane && smu_plane_ok(v, param, sLitClk) ? C_SMUOK : C_SMU;
 	if (dword >= DMCUB_FIRST && dword <= DMCUB_LAST)
 		return dword == DMCUB_INBOX1_WPTR || (dword == DMCUB_GPINT_DATAIN1
 			&& v == GPINT_NOTIFY_OTG0) ? C_DMUB : C_REFUSED;
@@ -259,7 +278,7 @@ commit_class(uint32 dword, uint32 old, uint32 v, uint32 pre, bool plane, uint32 
 		return C_SAME;
 	if (CLASS(kHardDeny, dword) != NULL)
 		return C_HARD;
-	if (dword == DIG1_FE_CNTL)	/* only STEREOSYNC_GATE_EN may differ (P1d.2: it stays 1) */
+	if (dword == LIT_FE_CNTL)	/* only STEREOSYNC_GATE_EN may differ (P1d.2: it stays 1) */
 		return ((v ^ pre) & ~STEREOSYNC_GATE_EN) == 0 ? C_FE : C_REFUSED;
 	for (size_t i = 0; i < sizeof(kCommitBudget) / sizeof(kCommitBudget[0]); i++)
 		if (dword == kCommitBudget[i] / 4)
@@ -277,11 +296,25 @@ commit_class(uint32 dword, uint32 old, uint32 v, uint32 pre, bool plane, uint32 
 }
 
 void
-trace_commit_begin(void)
+trace_lit(uint32 dig)
 {
-	sCommitAbort = sDmubVeto = sFeSeen = false;
+	sLitDig = dig;
+}
+
+void
+trace_commit_begin(uint32 clock_khz)
+{
+	sCommitAbort = sFeSeen = false;
+	sDmubVeto = sDmubStale;	/* never publish after a refusal: the stale commands would run */
 	sDmubSent = sDmubRefused = 0;
 	sPlaneFrom = ~0u;
+	sLitClk = clock_khz;
+}
+
+uint32
+trace_dmub_refused(void)
+{
+	return sDmubRefused;
 }
 
 void
@@ -300,25 +333,38 @@ trace_commit_abort(const char* why)
 
 /*
  * The DMUB commands P1d.1 saw at commit, exact: DMUB_CMD__VBIOS (128)
- * DIGX_ENCODER_CONTROL (0), 12 bytes: DIG 1, action STREAM_SETUP (0x0f), mode
- * DVI (2), 4 lanes, pixel clock 14238 x 10 kHz. From the plane add on also
+ * DIGX_ENCODER_CONTROL (0), 12 bytes: the lit DIG, action STREAM_SETUP (0x0f),
+ * mode DVI (2), 4 lanes, the adopted pixel clock in 10 kHz (V: 04020f01
+ * 0000379e for DIG1 at 142 380 kHz, 04020f00 00003a02 for DIG0 at 148 500).
+ * The engine is DC's stream encoder, the link encoder's preferred engine: the
+ * DIG of its transmitter (dcn10_link_encoder_construct), i.e. the DIG BE that
+ * adopt_boot found and matched to link_enc_hw_inst. From the plane add on also
  * DMUB_CMD__CLK_MGR (73) NOTIFY_CLOCKS (0), sent by every update_clocks
  * (dcn314_clk_mgr.c): it only tells the DMCUB the clocks DC just set through
  * the SMU, so type/sub_type are exact and dispclk/dppclk/dcfclk/deep sleep
  * (kHz, struct dmub_clocks) must be in the SMU allowlist ranges; payload_bytes
  * (0 in the plan) and the dpm0/bypass fields are not checked. Once one is
- * refused the inbox stays closed (the DMCUB would run it with the next publish).
+ * refused under GATE_COMMIT the inbox stays closed until reboot: DC's write
+ * pointer is then past the hardware's, and the next publish would make the
+ * DMCUB run the refused commands first (plan P2b 1.2).
  */
 static bool
-notify_clocks_ok(const uint32* c)
+notify_clocks_ok(const uint32* c, uint32 clk)
 {
 	static const uint32 kMsg[4] = { 0x04, 0x06, 0x07, 0x08 };
 	if ((c[0] & 0xffff) != 73)
 		return false;
 	for (int i = 0; i < 4; i++)
-		if (!smu_plane_ok(kMsg[i], (c[1 + i] + 999) / 1000))
+		if (!smu_plane_ok(kMsg[i], (c[1 + i] + 999) / 1000, clk))
 			return false;
 	return true;
+}
+
+static bool
+dmub_ok(const uint32* c, uint32 dig, uint32 clk, bool plane)
+{
+	return ((c[0] & 0x3f00ffff) == (12u << 24 | 128) && c[1] == (0x04020f00 | dig)
+		&& c[2] == clk / 10 && c[3] == 0) || (plane && notify_clocks_ok(c, clk));
 }
 
 void
@@ -327,13 +373,56 @@ host_dmub_cmd(void* hp, const uint32* c)
 	struct host* h = hp;
 	if (h->gate != GATE_COMMIT && h->gate != GATE_PLAN)
 		return;
-	bool ok = !sDmubVeto && (((c[0] & 0x3f00ffff) == (12u << 24 | 128) && c[1] == 0x04020f01
-		&& c[2] == 0x0000379e && c[3] == 0) || (sSeq >= sPlaneFrom && notify_clocks_ok(c)));
+	bool ok = !sDmubVeto && dmub_ok(c, sLitDig, sLitClk, sSeq >= sPlaneFrom);
 	sDmubVeto |= !ok;
+	sDmubStale |= !ok && h->gate == GATE_COMMIT;
 	*(ok ? &sDmubSent : &sDmubRefused) += 1;
 	report("dmub gate%s: cmd type %u sub_type %u %08x %08x %08x -> %s\n",
 		h->gate == GATE_PLAN ? " (as GATE_COMMIT)" : "", c[0] & 0xff, (c[0] >> 8) & 0xff, c[1],
-		c[2], c[3], ok ? "allowed" : "REFUSED (inbox closed for the rest of the stage)");
+		c[2], c[3], ok ? "allowed" : sDmubStale ? "REFUSED (inbox closed until reboot)"
+			: "REFUSED (inbox closed for the rest of the stage)");
+}
+
+/*
+ * selftest (no GPU access): the STREAM_SETUP and NOTIFY_CLOCKS words of three
+ * adoptions (P1d.1: DIG1 142 380 kHz, the old Kiwi; twosink log boot 1 DIG1 and
+ * boot 2 DIG0 at 148 500; deep sleep words from plan P2b 1.2 and DML), each
+ * STREAM_SETUP accepted only for its own adoption, and the lit-relative ranges.
+ */
+void
+trace_selftest(void)
+{
+	static const struct { uint32 dig, clk, setup[4], notify[5]; } k[] = {
+		{ 1, 142380, { 12u << 24 | 128, 0x04020f01, 0x0000379e, 0 },
+			{ 73, 0x0002382e, 0x00022fb3, 0x00030d40, 0x000027f9 } },
+		{ 1, 148500, { 12u << 24 | 128, 0x04020f01, 0x00003a02, 0 },
+			{ 73, 0x0002533c, 0x000247a3, 0x00030d40, 0x000029b1 } },
+		{ 0, 148500, { 12u << 24 | 128, 0x04020f00, 0x00003a02, 0 },
+			{ 73, 0x0002533c, 0x000247a3, 0x00030d40, 0x000029b1 } },
+	};
+	enum { N = sizeof(k) / sizeof(k[0]) };
+	uint32 n = 0, bad = 0;
+	for (uint32 a = 0; a < N; a++)
+		for (uint32 w = 0; w < N; w++, n += 3) {
+			bool own = k[a].dig == k[w].dig && k[a].clk == k[w].clk;
+			bad += dmub_ok(k[w].setup, k[a].dig, k[a].clk, false) != own;
+			/* lower bounds: a faster mode's clocks pass, a slower one's do not */
+			bad += dmub_ok(k[w].notify, k[a].dig, k[a].clk, true) != (k[w].clk >= k[a].clk);
+			bad += dmub_ok(k[w].notify, k[a].dig, k[a].clk, false);	/* before the plane add */
+		}
+	uint32 lit = sLitDig;
+	sLitDig = 0;
+	bool rel = denied(0x1552c / 4) && denied(0x14f50 / 4) && denied(0x174b4 / 4)
+		&& denied(0x0d448 / 4) && !denied(0x1592c / 4) && !denied(0x14f70 / 4)
+		&& !denied(0x174bc / 4) && !denied(0x17b00 / 4);
+	sLitDig = 1;
+	rel = rel && denied(0x1592c / 4) && denied(0x15a98 / 4) && denied(0x17b00 / 4)
+		&& denied(0x17be4 / 4) && denied(0x0d44c / 4) && denied(0x14f14 / 4)
+		&& denied(0x14f80 / 4) && !denied(0x1552c / 4) && !denied(0x0d448 / 4);
+	sLitDig = lit;
+	report("selftest: DMUB allowlist from the adoption (3 adoptions x 3 recorded command sets"
+		" x 3 checks): %u cases, wrong %u; lit-relative ranges DIG0/DIG1 %s: %s\n", n, bad,
+		rel ? "ok" : "WRONG", bad == 0 && rel ? "PASS" : "FAIL");
 }
 
 /*
@@ -355,10 +444,7 @@ static const struct { uint32 first, last; } kDdcAllowed[] = {
 static const char*
 denied(uint32 dword)
 {
-	for (size_t i = 0; i < sizeof(kDeny) / sizeof(kDeny[0]); i++)
-		if (dword >= kDeny[i].first / 4 && dword <= kDeny[i].last / 4)
-			return kDeny[i].what;
-	return NULL;
+	return CLASS(kDeny, dword);
 }
 
 uint32
@@ -469,7 +555,7 @@ allowed(struct host* h, uint32 dword, uint32 v)
 			if (sCommitAbort)
 				return false;
 			uint32 old = denied(dword) != NULL ? h->mmio[dword] : 0;
-			if (dword == DIG1_FE_CNTL && !sFeSeen) {
+			if (dword == LIT_FE_CNTL && !sFeSeen) {
 				sFeSeen = true;
 				sFePre = old;
 			}
@@ -707,10 +793,10 @@ trace_commit_report(uint32 from, uint32 to, const char* s)
 		hardSame += c == C_SAME && CLASS(kHardDeny, e->dword) != NULL;
 		if (i < nr && plan)
 			r[i].sim = e->value;
-		if (e->dword == DIG1_FE_CNTL) {
+		if (e->dword == LIT_FE_CNTL) {
 			fe = true;
 			fePre = i < nr ? r[i].pre : e->old;
-			feEnd = plan ? e->value : gHost.mmio[DIG1_FE_CNTL];
+			feEnd = plan ? e->value : gHost.mmio[LIT_FE_CNTL];
 		}
 		if (c != C_OPEN)
 			report("%s: seq %u [0x%05x] 0x%08x -> 0x%08x %s%s\n", s, e->seq, e->dword * 4, old,
@@ -718,14 +804,14 @@ trace_commit_report(uint32 from, uint32 to, const char* s)
 					: "");
 	}
 	report("%s as GATE_COMMIT: %u writes: open %u, same value %u (hard-deny registers %u), trigger"
-		" %u, DIG1 FE stereosync %u, plan budget %u, plane budget %u, DMUB publish/GPINT %u, SMU"
+		" %u, DIG%u FE stereosync %u, plan budget %u, plane budget %u, DMUB publish/GPINT %u, SMU"
 		" plane allowlist %u\n", s, to - from, n[C_OPEN], n[C_SAME], hardSame, n[C_TRIGGER],
-		n[C_FE], n[C_BUDGET], n[C_PLANE], n[C_DMUB], n[C_SMUOK]);
+		sLitDig, n[C_FE], n[C_BUDGET], n[C_PLANE], n[C_DMUB], n[C_SMUOK]);
 	report("%s as GATE_COMMIT: refused: SMU %u, lit path/DMCUB %u, HARD-DENY %u; dropped after"
 		" abort/DMUB refusal %u\n", s, n[C_SMU], n[C_REFUSED], n[C_HARD], dropped);
 	if (fe)	/* P1d.2 left STEREOSYNC_GATE_EN at 1: reported, not a failure */
-		report("%s: DIG1_DIG_FE_CNTL before 0x%08x, at the end 0x%08x (only bit 8 may differ;"
-			" end value not checked)\n", s, fePre, feEnd);
+		report("%s: DIG%u_DIG_FE_CNTL before 0x%08x, at the end 0x%08x (only bit 8 may differ;"
+			" end value not checked)\n", s, sLitDig, fePre, feEnd);
 	report("%s: DMUB commands since the stage began: allowed %u, refused %u\n", s, sDmubSent,
 		sDmubRefused);
 	return n[C_REFUSED] == 0 && n[C_HARD] == 0 && n[C_SMU] == 0 && !sCommitAbort;

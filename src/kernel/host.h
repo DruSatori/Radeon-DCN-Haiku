@@ -68,8 +68,16 @@ void trace_report(uint32 since, bool list);
 size_t trace_read(off_t pos, void* buf, size_t len);
 /* GATE_OPEN writes refused by the deny list (P1c.2b); GATE_COMMIT hard-deny hits */
 uint32 trace_deny_hits(void);
-/* P1d.2 GATE_COMMIT: reset before a commit (or plan) stage; abort refuses every later write */
-void trace_commit_begin(void);
+/* the lit link's DIG (adopt_boot at load): the deny, same-value and stereosync rules follow it */
+void trace_lit(uint32 dig);
+/* P1d.2 GATE_COMMIT: reset before a commit (or plan) stage of the adopted mode (its pixel
+ * clock sets the DMUB and SMU allowlists); abort refuses every later write */
+void trace_commit_begin(uint32 clock_khz);
+/* DMUB commands refused since trace_commit_begin; after one under GATE_COMMIT the inbox
+ * stays closed until reboot */
+uint32 trace_dmub_refused(void);
+/* the DMUB allowlist on recorded words and the lit-relative ranges (no GPU access) */
+void trace_selftest(void);
 void trace_commit_abort(const char* why);
 /* P1d.3: DCN_STAGE_PLANE reached; the plane budget, SMU allowlist and NOTIFY_CLOCKS open */
 void trace_commit_plane(void);

@@ -153,15 +153,17 @@ static uint32 sBootConn;
 static bool sBootAdopted;
 static uint32 sPlaneSeq;	/* write seq at set_mode's plane add (DCN_STAGE_PLANE) */
 static bool sCommitted;		/* a commit reached the hardware: never destroy the backend */
-/* P1d.2 sampler: lit-path registers that must keep their load-time value (plan 6.3) */
-static const uint32 kSnapRegs[] = {
+/* P1d.2 sampler: lit-path registers that must keep their load-time value (plan 6.3);
+ * the DIG and HPD entries are instance 0's, moved to the lit link's at load */
+static uint32 sSnapRegs[] = {
 	0x13fa8, 0x13fac, 0x13fb0, 0x13fb4, 0x13fb8, 0x13fbc,	/* OTG0 H timing, V_TOTAL */
 	0x13fd8, 0x13fdc, 0x14004,	/* OTG0 V_BLANK, V_SYNC_A, OTG_CONTROL */
-	0x1592c, 0x159c4, 0x159c8,	/* DIG1 FE_CNTL, BE_CNTL, BE_EN_CNTL */
-	0x14f70,			/* HPD1_DC_HPD_INT_STATUS (sense bit 1) */
+	0x1552c, 0x155c4, 0x155c8,	/* lit DIG FE_CNTL, BE_CNTL, BE_EN_CNTL */
+	0x14f50,			/* lit HPD DC_HPD_INT_STATUS (sense bit 1) */
 };
-static uint32 sSnap[sizeof(kSnapRegs) / sizeof(kSnapRegs[0])];
-#define DIG1_FE_STEREOSYNC	(1u << 8)	/* DIG1_DIG_FE_CNTL bit 8: P1d.2 leaves it 1 */
+enum { SNAP_FE = 9, SNAP_BE_EN = 11, SNAP_HPD = 12 };
+static uint32 sSnap[sizeof(sSnapRegs) / sizeof(sSnapRegs[0])];
+#define FE_STEREOSYNC	(1u << 8)	/* DIGn_DIG_FE_CNTL bit 8: P1d.2 leaves it 1 */
 /* P1d.3 status registers the sampler reads (dcn_3_1_4_offset.h / _sh_mask.h) */
 #define OPTC0_INPUT_GLOBAL_CONTROL	0x13e28	/* bit 10 OPTC_UNDERFLOW_OCCURRED_STATUS */
 #define HUBP0_DCHUBP_CNTL		0x0eacc	/* bits 30:28 HUBP_UNDERFLOW_STATUS */
@@ -579,6 +581,7 @@ adopt_at_load(void)
 		return;
 	}
 	sBootAdopted = true;
+	trace_lit(sBootConn);	/* on a PROBE backend conn is the DIG index (dcb_adopt_boot) */
 	bool clk = boot_edid_clock(&sBootMode);
 	report_adopt("adopt", &sBootMode, &sBootSurface, sBootConn,
 		clk ? "boot EDID DTD with these timings" : "clock unknown at load: no boot EDID DTD"
@@ -666,8 +669,13 @@ init_driver(void)
 		.dmub_cmd = host_dmub_cmd,
 	};
 	adopt_at_load();
-	for (size_t i = 0; i < sizeof(kSnapRegs) / sizeof(kSnapRegs[0]); i++)
-		sSnap[i] = rd(kSnapRegs[i]);
+	/* DIG stride 0x400, HPD 0x20 (dcn_3_1_4_offset.h); shortcut: HPD instance = DIG, true on
+	 * haiku780 (VBIOS hpd source per connector; read it from DC if a board differs) */
+	for (int r = SNAP_FE; r <= SNAP_BE_EN; r++)
+		sSnapRegs[r] += sBootConn * 0x400;
+	sSnapRegs[SNAP_HPD] += sBootConn * 0x20;
+	for (size_t i = 0; i < sizeof(sSnapRegs) / sizeof(sSnapRegs[0]); i++)
+		sSnap[i] = rd(sSnapRegs[i]);
 	sGopHi = rd(HUBP0_ADDRESS_HIGH);
 	sGopLo = rd(HUBP0_ADDRESS);
 	sReady = gate && vbios && fw && gHost.carve != NULL;
@@ -996,10 +1004,10 @@ flip_report(const char* s)
 /*
  * P1c.2b stand-in for "picture unchanged for 60 s": once a second, the lit
  * path's HUBP0 address and EARLIEST_INUSE, OTG0 enable/status and frame
- * counter (60 +- 2 frames/s), DIG1 BE enable and HPD1 sense (offsets: p1a_gate.h,
- * probe.c; OTG0_OTG_STATUS 0x14024, _FRAME_COUNT 0x14030 bits 23:0), and
- * kSnapRegs equal to their load-time values (P1d plan 6.3; not DCHUBP_CNTL,
- * whose status bits move on their own, 8a; DIG1 FE without STEREOSYNC_GATE_EN).
+ * counter (60 +- 2 frames/s), the lit DIG's BE enable and HPD sense (offsets:
+ * p1a_gate.h, probe.c; OTG0_OTG_STATUS 0x14024, _FRAME_COUNT 0x14030 bits 23:0), and
+ * sSnapRegs equal to their load-time values (P1d plan 6.3; not DCHUBP_CNTL,
+ * whose status bits move on their own, 8a; the DIG FE without STEREOSYNC_GATE_EN).
  * expect != 0: address and EARLIEST_INUSE must be that MC address (P1d.3: A
  * after the plane add, the GOP surface after the revert). plane (P1d.3): also
  * DC's flip_status (pending, HUBP power-gated; skipped once reverted), the
@@ -1035,7 +1043,7 @@ sample_lit_path(const char* s, int seconds, uint64 expect, bool plane)
 		uint64 inuse = (uint64)(rd(HUBP0_EARLIEST_INUSE_HIGH) & 0xffff) << 32
 			| rd(HUBP0_EARLIEST_INUSE);
 		uint32 otg = rd(0x14004), status = rd(0x14024), frame = rd(0x14030) & 0xffffff;
-		uint32 be = rd(0x159c8), hpd = rd(0x14f70);
+		uint32 be = rd(sSnapRegs[SNAP_BE_EN]), hpd = rd(sSnapRegs[SNAP_HPD]);
 		if (i == 0) {
 			addr0 = addr;
 			inuse0 = inuse;
@@ -1050,15 +1058,15 @@ sample_lit_path(const char* s, int seconds, uint64 expect, bool plane)
 		else
 			moved += expect != 0 && (addr != expect || inuse != expect);
 		dark += !(otg & 1) || !(be & 1) || !((hpd >> 1) & 1);
-		for (size_t r = 0; r < sizeof(kSnapRegs) / sizeof(kSnapRegs[0]); r++) {
-			uint32 m = kSnapRegs[r] == 0x1592c ? ~DIG1_FE_STEREOSYNC : ~0u;
-			uint32 v = rd(kSnapRegs[r]);
+		for (size_t r = 0; r < sizeof(sSnapRegs) / sizeof(sSnapRegs[0]); r++) {
+			uint32 m = r == SNAP_FE ? ~FE_STEREOSYNC : ~0u;
+			uint32 v = rd(sSnapRegs[r]);
 			if (((v ^ sSnap[r]) & m) != 0 && differ++ < 16)
-				report("%s: t+%2d s [0x%05x] 0x%08x, load-time 0x%08x\n", s, i, kSnapRegs[r], v,
+				report("%s: t+%2d s [0x%05x] 0x%08x, load-time 0x%08x\n", s, i, sSnapRegs[r], v,
 					sSnap[r]);
 		}
 		report("%s: t+%2d s HUBP0 addr 0x%llx inuse 0x%llx OTG0 ctl 0x%08x status 0x%08x"
-			" frame %u DIG1 BE_EN 0x%08x HPD1 0x%08x sense %u\n", s, i,
+			" frame %u lit DIG BE_EN 0x%08x HPD 0x%08x sense %u\n", s, i,
 			(unsigned long long)addr, (unsigned long long)inuse, otg, status, frame, be,
 			hpd, (hpd >> 1) & 1);
 		if (plane) {
@@ -1102,7 +1110,7 @@ sample_lit_path(const char* s, int seconds, uint64 expect, bool plane)
 	}
 	bool ok = stalls == 0 && moved == 0 && dark == 0 && differ == 0;
 	report("%s: %d s sampling %s: frame rate outside 60 +- 2/s %u, HUBP0 address %s %u,"
-		" OTG0/DIG1 BE/HPD1 off %u, OTG0 timing/DIG1/HPD1 differ from load %u\n", s, i - 1,
+		" OTG0/DIG BE/HPD off %u, OTG0 timing/DIG/HPD differ from load %u\n", s, i - 1,
 		ok ? "PASS" : "FAIL", stalls, expect != 0 ? "not the expected surface" : "changed",
 		moved, dark, differ);
 	if (plane) {
@@ -1365,7 +1373,7 @@ run_plan(int mode, int seconds)
 			goto out;
 		}
 		uint32 cseq = trace_seq();
-		trace_commit_begin();
+		trace_commit_begin(m.clock_khz);
 		report("--- %s (P1d.%c) from write seq %u: gate %d\n", s, "2345"[mode - RUN_COMMIT], cseq,
 			GATE_COMMIT);
 		bigtime_t deadline = system_time() + seconds * 1000000LL;
@@ -1417,7 +1425,7 @@ run_plan(int mode, int seconds)
 			(unsigned long long)((uint64)(sGopHi & 0xffff) << 32 | sGopLo),
 			scanout_valid(&gop) ? "accepts it" : "REJECTS it");
 	uint32 pseq = trace_seq();
-	trace_commit_begin();	/* the DMUB allowlist labels the plan's commands */
+	trace_commit_begin(m.clock_khz);	/* the DMUB allowlist labels the plan's commands */
 	bigtime_t t0 = system_time();
 	st = kBackends[0]->set_mode(sBackend, conn, &m, onGop ? &gop : &a,
 		full ? 0 : onGop ? DCN_SETMODE_ADOPT | DCN_SETMODE_NO_CRC : DCN_SETMODE_ADOPT);
@@ -1526,6 +1534,10 @@ claim(void)
 	return true;
 }
 
+/* decision 15: UP with a refused DMUB command is UP-DEGRADED (desktop on the adopted mode;
+ * the P2b modeset path must refuse while this is non-zero) */
+static uint32 sDmubRefused;
+
 /* the live pipe the bring-up takes over (detect step), for the commit step */
 static struct {
 	dcn_mode m;
@@ -1618,7 +1630,7 @@ bringup_commit(const char* s, bool fail)
 		sShared->has_edid ? "boot EDID = the sink's (product, serial)"
 			: "none (no boot EDID, or not the sink's)");
 	uint32 cseq = trace_seq();
-	trace_commit_begin();
+	trace_commit_begin(sLive.m.clock_khz);
 	if (fail)
 		trace_commit_abort("fail_at commit (driver settings)");
 	report("--- %s commit from write seq %u: gate %d\n", s, cseq, GATE_COMMIT);
@@ -1644,6 +1656,10 @@ bringup_commit(const char* s, bool fail)
 		trace_deny_hits(), clean ? "clean" : "REFUSED WRITES, see above", gate ? "PASS" : "FAIL");
 	if (st == B_OK && (!clean || !gate || fail))
 		st = B_ERROR;
+	sDmubRefused = trace_dmub_refused();
+	if (st == B_OK && sDmubRefused != 0)
+		report("%s: DEGRADED: %u DMUB command(s) refused; native adopt only, modesets refused,"
+			" DMUB inbox closed until reboot (decision 15)\n", s, sDmubRefused);
 	return st;
 }
 
@@ -1713,9 +1729,10 @@ rdcn_bringup(struct bringup* b)
 	status_t st = bringup_run(b);
 	if (first && st != B_BUSY)
 		report("%s: %s (%s) after %lld us; worker stack high water %u; writes done %u"
-			" refused %u\n", b->name, st == B_OK ? "UP" : "FAILED, sticky until reboot",
+			" refused %u; DMUB commands refused %u\n", b->name, st != B_OK
+				? "FAILED, sticky until reboot" : sDmubRefused != 0 ? "UP-DEGRADED" : "UP",
 			strerror(st), (long long)(system_time() - t0), worker_stack_high_water(),
-			gHost.writes_done, gHost.writes_dropped);
+			gHost.writes_done, gHost.writes_dropped, sDmubRefused);
 	return st;
 }
 
@@ -1743,7 +1760,7 @@ adopt_sampler(void* unused)
 	bigtime_t start = system_time(), t0 = start;
 	int i;
 	report("%s: %d s from now, every second: frame rate 60 +- 2, HUBP0 address and EARLIEST_INUSE"
-		" == 0x%llx, OTG0/DIG1/HPD1 as at load (DIG1 FE bit 8 masked), underflow OTG/HUBP, flip"
+		" == 0x%llx, OTG0/DIG/HPD as at load (DIG FE bit 8 masked), underflow OTG/HUBP, flip"
 		" pending, cursor off, SMU resp 1; a line per bad second (first 32), a summary every 30 s;"
 		" no revert (variant S)\n", s, seconds, (unsigned long long)mc);
 	for (i = 1; i <= seconds && atomic_get(&sAdoptStop) == 0; i++) {
@@ -1753,13 +1770,13 @@ adopt_sampler(void* unused)
 		uint32 fps = (uint32)(((frame - frame0) & 0xffffff) * 1000000ull / (t - t0));
 		uint64 addr = (uint64)(rd(HUBP0_ADDRESS_HIGH) & 0xffff) << 32 | rd(HUBP0_ADDRESS);
 		uint64 inuse = inuse_mc();
-		uint32 otg = rd(0x14004), be = rd(0x159c8), hpd = rd(0x14f70);
+		uint32 otg = rd(0x14004), be = rd(sSnapRegs[SNAP_BE_EN]), hpd = rd(sSnapRegs[SNAP_HPD]);
 		uint32 uf = rd(OPTC0_INPUT_GLOBAL_CONTROL), hc = rd(HUBP0_DCHUBP_CNTL);
 		uint32 flip = rd(HUBP0_FLIP_CONTROL), cur = rd(CURSOR0_CONTROL), smu = rd(SMU_C2PMSG_91);
 		uint32 diff = 0, otgUf = (uf >> 10) & 1, hubpUf = (hc >> 28) & 7;
-		for (size_t r = 0; r < sizeof(kSnapRegs) / sizeof(kSnapRegs[0]); r++) {
-			uint32 m = kSnapRegs[r] == 0x1592c ? ~DIG1_FE_STEREOSYNC : ~0u;
-			diff += ((rd(kSnapRegs[r]) ^ sSnap[r]) & m) != 0;
+		for (size_t r = 0; r < sizeof(sSnapRegs) / sizeof(sSnapRegs[0]); r++) {
+			uint32 m = r == SNAP_FE ? ~FE_STEREOSYNC : ~0u;
+			diff += ((rd(sSnapRegs[r]) ^ sSnap[r]) & m) != 0;
 		}
 		bool b[] = { fps < 58 || fps > 62, addr != mc || inuse != mc,
 			!(otg & 1) || !(be & 1) || !((hpd >> 1) & 1), diff != 0, otgUf || hubpUf,
@@ -1772,8 +1789,8 @@ adopt_sampler(void* unused)
 		pend += b[5];
 		other += b[6];
 		if ((b[0] || b[1] || b[2] || b[3] || b[4] || b[5] || b[6]) && bad++ < 32)
-			report("%s: t+%d s BAD: %u fps, HUBP0 0x%llx inuse 0x%llx, OTG0 ctl 0x%08x DIG1 BE_EN"
-				" 0x%08x HPD1 0x%08x, %u snapshot registers differ, underflow OTG %u HUBP %u, flip"
+			report("%s: t+%d s BAD: %u fps, HUBP0 0x%llx inuse 0x%llx, OTG0 ctl 0x%08x DIG BE_EN"
+				" 0x%08x HPD 0x%08x, %u snapshot registers differ, underflow OTG %u HUBP %u, flip"
 				" pending %u, cursor %u, SMU 0x%x\n", s, i, fps, (unsigned long long)addr,
 				(unsigned long long)inuse, otg, be, hpd, diff, otgUf, hubpUf, (flip >> 8) & 1,
 				cur & 1, smu);
@@ -1788,7 +1805,7 @@ adopt_sampler(void* unused)
 	bool ok = stalls + moved + dark + differ + under + pend + other == 0
 		&& gHost.writes_dropped == dropped0;
 	report("%s: %s after %d of %d s%s: frame rate outside 60 +- 2/s %u, HUBP0 not 0x%llx %u,"
-		" OTG0/DIG1 BE/HPD1 off %u, snapshot differs %u, underflow %u, flip pending %u, cursor on /"
+		" OTG0/DIG BE/HPD off %u, snapshot differs %u, underflow %u, flip pending %u, cursor on /"
 		" SMU not 1 %u, writes refused %u\n", s, ok ? "PASS" : "FAIL", i - 1, seconds,
 		atomic_get(&sAdoptStop) ? " (stopped: unload)" : "", stalls, (unsigned long long)mc, moved,
 		dark, differ, under, pend, other, gHost.writes_dropped - dropped0);
@@ -2194,6 +2211,7 @@ rdcn_write(void* cookie, off_t pos, const void* buf, size_t* len)
 		scanout_selftest();
 		bringup_selftest();
 		retrace_selftest();
+		trace_selftest();
 		return B_OK;
 	}
 	int plan = strcmp(cmd, "plan") == 0 ? RUN_PLAN : strcmp(cmd, "plan-full") == 0 ? RUN_PLAN_FULL

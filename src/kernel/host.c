@@ -705,6 +705,15 @@ init_driver(void)
 	return B_OK;
 }
 
+/* the P1a gate, plus pipe 1 on head 1's slot while head 1 is live (P2b): exactly that pipe set */
+static bool
+scanout_gate(struct p1a_gate* g)
+{
+	const struct rdcn_ms_head* h = &sMs.head[1];
+	return p1a_check_gate_ex(rd, report, sBar0Size, sHaikuOff, g, h->live ? 1 : -1,
+		gHost.fb_mc_base + h->surf.carve_offset);
+}
+
 static void
 report_state(const char* s)
 {
@@ -723,8 +732,7 @@ report_state(const char* s)
 	report("%s: worker stack high water %u of 131072 bytes; register writes done %u"
 		" refused %u out-of-BAR %u\n", s, worker_stack_high_water(), gHost.writes_done,
 		gHost.writes_dropped, gHost.oob);
-	report("%s: scanout gate after: %s\n", s,
-		p1a_check_gate(rd, report, sBar0Size, sHaikuOff, &g) ? "PASS" : "FAIL");
+	report("%s: scanout gate after: %s\n", s, scanout_gate(&g) ? "PASS" : "FAIL");
 }
 
 /* P1c.1a: PSP firmware load, then dmub_srv takes over (no DC) */
@@ -2169,11 +2177,18 @@ lit_differ(void)
 	return differ + (gop != gHost.fb_mc_base + sMs.head[0].surf.carve_offset);
 }
 
-/* the lit pipe's sticky underflow flags: OPTC0 bit 10 (bit 0 here), HUBP0 bits 30:28 */
+/* a pipe's sticky underflow flags: OPTCn bit 10 (bit 0 here), HUBPn bits 30:28 */
+static uint32
+head_underflow(uint32 head)
+{
+	return (rd(OPTC0_INPUT_GLOBAL_CONTROL + head * 0x40) >> 10 & 1)
+		| (rd(HUBP0_DCHUBP_CNTL + head * 0x370) >> 28 & 7) << 1;
+}
+
 static uint32
 lit_underflow(void)
 {
-	return (rd(OPTC0_INPUT_GLOBAL_CONTROL) >> 10 & 1) | (rd(HUBP0_DCHUBP_CNTL) >> 28 & 7) << 1;
+	return head_underflow(0);
 }
 
 /*
@@ -2446,10 +2461,24 @@ cmd_validate(int head, const uint8* e, size_t len)
  * pattern, its motion bar moves W/64 px every 100 ms (ping-pong; only the
  * old and new bar columns of the band are redrawn, about 2 x W/32 x H/8
  * pixels) for the capture's motion check; at the deadline, stream-off.
+ * P2b.5: OTG1's rate from its frame counter, edge to edge over 2 s; head 1's
+ * underflow flags sampled once a second (reported, never acted on).
  */
 static thread_id sWatchThread = -1;
 static int32 sWatchStop, sWatchRunning;
 static bigtime_t sWatchDeadline;
+
+/* OTG1's frame count at its next edge and when it was seen (250 us polls, up to 50 ms) */
+static uint32
+otg1_edge(bigtime_t* t)
+{
+	uint32 f0 = rd(OTG0_FRAME_COUNT + 0x200) & 0xffffff, f;
+	bigtime_t end = system_time() + 50000;
+	while ((f = rd(OTG0_FRAME_COUNT + 0x200) & 0xffffff) == f0 && system_time() < end)
+		snooze(250);
+	*t = system_time();
+	return f;
+}
 
 static int32
 head1_watch(void* unused)
@@ -2458,13 +2487,33 @@ head1_watch(void* unused)
 	uint32 w = h->surf.width, ht = h->surf.height, pitch = h->surf.pitch_bytes / 4, bw = w / 32;
 	uint32 id = rdcn_pattern_id(w, ht, rdcn_hz(&h->mode)), lo = 8, span = w - 16 - bw, bar = lo;
 	uint32* d = (uint32*)(sSlots + (h->surf.carve_offset - RDCN_SLOT_A));
+	uint32 nominal = rdcn_mhz(&h->mode), uf = 0, ufSamples = 0, samples = 0;
+	bool deadman = false;
 	report("head-1 watch: bar %u px every 100 ms; stream-off in %lld s\n", w / 64,
 		(long long)((sWatchDeadline - system_time()) / 1000000));
+	bigtime_t r0, r1 = 0;
+	uint32 f0 = otg1_edge(&r0);
 	for (uint32 k = 1; atomic_get(&sWatchStop) == 0 && h->live; k++) {
+		if (r1 == 0 && system_time() - r0 >= 2000000) {
+			uint32 frames = (otg1_edge(&r1) - f0) & 0xffffff, mhz = rdcn_rate_mhz(frames, r1 - r0);
+			report("head-1 watch: head 1 rate %u.%03u Hz: %s (%u frames in %lld us, nominal %u.%03u"
+				" +- 0.100 Hz)\n", mhz / 1000, mhz % 1000, rdcn_rate_close(mhz, &h->mode) ? "ok"
+					: "BAD", frames, (long long)(r1 - r0), nominal / 1000, nominal % 1000);
+		}
+		if (k % 10 == 0) {
+			uint32 u = head_underflow(1);
+			samples++;
+			ufSamples += u != 0;
+			if (u & ~uf)
+				report("head-1 watch: head 1 underflow 0x%x (OPTC1 bit 0, HUBP1 3:1) at sample %u\n",
+					u, samples);
+			uf |= u;
+		}
 		if (system_time() >= sWatchDeadline) {
 			status_t st = rdcn_modeset(&sMs, 1, NULL, 0);
 			if (st != B_BUSY) {
 				report("head-1 watch: dead-man stream-off -> %s\n", strerror(st));
+				deadman = true;
 				break;
 			}
 		} else {
@@ -2477,6 +2526,15 @@ head1_watch(void* unused)
 			bar = nb;
 		}
 		snooze(100000);
+	}
+	if (r1 == 0)
+		report("head-1 watch: head 1 rate not measured (on for less than 2 s)\n");
+	report("head-1 watch: head 1 underflow in %u of %u samples (flags 0x%x)\n", ufSamples, samples,
+		uf);
+	if (deadman) {	/* "stream-off 1" reports its own gate (report_state) */
+		struct p1a_gate g;
+		memset(&g, 0, sizeof(g));
+		report("head-1 watch: scanout gate after: %s\n", scanout_gate(&g) ? "PASS" : "FAIL");
 	}
 	atomic_set(&sWatchRunning, 0);
 	return 0;

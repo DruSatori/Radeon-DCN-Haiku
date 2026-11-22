@@ -74,7 +74,9 @@
 #ifndef P1A_GATE_H
 #define P1A_GATE_H
 
+#ifndef P1A_HOST_TYPES	/* the host selftest brings its own (dcn_backend.h) */
 #include <SupportDefs.h>
+#endif
 
 #define HUBP0_SURFACE_CONFIG		0x0ea94
 #define HUBP0_TILING_CONFIG		0x0ea9c
@@ -163,10 +165,13 @@ p1a_earliest(p1a_rd rd)
  * VMID 0, scanout at VRAM offset 0 == Haiku's GOP frame buffer, surface fits
  * in BAR0, no flip pending, EARLIEST_INUSE == the programmed address.
  * haikuOff < 0 means Haiku's frame buffer VRAM offset is unknown.
+ * P2b: extra > 0 expects one more active pipe, HUBP<extra> -> enabled
+ * OTG<extra> with VMID 0 at extraMc (a lit dark head); extra <= 0 is the P1a
+ * gate as it was, log lines included.
  */
 static inline int
-p1a_check_gate(p1a_rd rd, p1a_log log, uint64 bar0Size, int64 haikuOff,
-	struct p1a_gate* g)
+p1a_check_gate_ex(p1a_rd rd, p1a_log log, uint64 bar0Size, int64 haikuOff,
+	struct p1a_gate* g, int extra, uint64 extraMc)
 {
 	int ok = 1, active = 0;
 #define P1A_FAIL(...) do { log("gate FAIL: " __VA_ARGS__); ok = 0; } while (0)
@@ -201,11 +206,15 @@ p1a_check_gate(p1a_rd rd, p1a_log log, uint64 bar0Size, int64 haikuOff,
 		if (cntl == 0xffffffff || (cntl & 1) || mc == 0)
 			continue;
 		active++;
-		if (n != 0 || vtg != 0 || !(otg & 1) || (vmid & 0xf) != 0)
+		if (extra > 0 && n == extra) {
+			if (vtg != (uint32)n || !(otg & 1) || (vmid & 0xf) != 0 || mc != extraMc)
+				P1A_FAIL("active HUBP%d is not on enabled OTG%d with VMID 0 at 0x%llx\n", n,
+					n, (unsigned long long)extraMc);
+		} else if (n != 0 || vtg != 0 || !(otg & 1) || (vmid & 0xf) != 0)
 			P1A_FAIL("active HUBP%d is not HUBP0 -> enabled OTG0 with VMID 0\n", n);
 	}
-	if (active != 1)
-		P1A_FAIL("%d active pipes (need exactly 1)\n", active);
+	if (active != 1 + (extra > 0))
+		P1A_FAIL("%d active pipes (need exactly %d)\n", active, 1 + (extra > 0));
 
 	uint32 cfg = rd(HUBP0_SURFACE_CONFIG), til = rd(HUBP0_TILING_CONFIG);
 	uint32 vpd = rd(HUBP0_VIEWPORT_DIMENSION), pit = rd(HUBP0_SURFACE_PITCH);
@@ -253,6 +262,13 @@ p1a_check_gate(p1a_rd rd, p1a_log log, uint64 bar0Size, int64 haikuOff,
 	g->ok = ok;
 	log("gate %s\n", ok ? "PASS" : "FAIL");
 	return ok;
+}
+
+static inline int
+p1a_check_gate(p1a_rd rd, p1a_log log, uint64 bar0Size, int64 haikuOff,
+	struct p1a_gate* g)
+{
+	return p1a_check_gate_ex(rd, log, bar0Size, haikuOff, g, -1, 0);
 }
 
 /* VRAM offset of a DMCUB window start, or -1 if the address is not in VRAM */

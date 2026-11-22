@@ -31,6 +31,21 @@ rdcn_hz(const dcn_mode* m)
 	return (rdcn_mhz(m) + 500) / 1000;
 }
 
+/* a measured refresh in mHz: frames counted between two frame edges us apart */
+static inline uint32
+rdcn_rate_mhz(uint32 frames, uint64 us)
+{
+	return us == 0 ? 0 : (uint32)(((uint64)frames * 1000000000 + us / 2) / us);
+}
+
+/* a measured rate within +- 0.1 Hz of the mode's nominal */
+static inline bool
+rdcn_rate_close(uint32 mhz, const dcn_mode* m)
+{
+	uint32 n = rdcn_mhz(m);
+	return (mhz > n ? mhz - n : n - mhz) <= 100;
+}
+
 static inline uint32
 rdcn_line_khz(const dcn_mode* m)
 {

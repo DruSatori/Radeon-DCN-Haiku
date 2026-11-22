@@ -21,6 +21,8 @@
 #include "rdcn_pattern.h"
 #include "gate_modeset.h"
 #include "modeset.h"
+#define P1A_HOST_TYPES
+#include "../driver/p1a/p1a_gate.h"
 
 static int sBad;
 
@@ -221,6 +223,91 @@ mutate(const struct gm_replay* r, const struct gm_scope* s, uint32 b, uint32 v)
 	return gm_replay_write(&copy, s, b / 4, v, old);
 }
 
+/* P2b.5: the scanout gate's pipe set on a fake register file (the P2b.4 run's values) */
+static uint32 sRegs[P1A_MMIO_NEEDED / 4];
+
+static uint32
+fake_rd(uint32 b)
+{
+	return sRegs[b / 4];
+}
+
+static void
+quiet(const char* fmt, ...)
+{
+}
+
+static void
+scanout_cases(void)
+{
+	static const struct { bool pipe1, otg1; uint32 addr1, cntl2; int extra; bool ok;
+		const char* what; } kCase[] = {
+		{ false, false, 0, 0x2b, -1, true, "pipe 0 alone, head 1 off: PASS (P2a)" },
+		{ true, true, 0x02800000, 0x2b, -1, false, "pipe 1 lit, head 1 off: FAIL (run 1's line)" },
+		{ true, true, 0x02800000, 0x2b, 1, true, "pipe 1 on its slot, head 1 live: PASS" },
+		{ true, true, 0x03000000, 0x2b, 1, false, "pipe 1 on another address: FAIL" },
+		{ true, false, 0x02800000, 0x2b, 1, false, "pipe 1 on a disabled OTG1: FAIL" },
+		{ false, false, 0, 0x2b, 1, false, "head 1 live, pipe 1 blank: FAIL" },
+		{ true, true, 0x02800000, 0x2a, 1, false, "head 1 live and pipe 2 active too: FAIL" },
+	};
+	for (size_t i = 0; i < sizeof(kCase) / sizeof(kCase[0]); i++) {
+		memset(sRegs, 0, sizeof(sRegs));
+		sRegs[MMMC_VM_FB_LOCATION_BASE / 4] = 0x8000;
+		sRegs[MMMC_VM_FB_LOCATION_TOP / 4] = 0x80ff;
+		sRegs[MMMC_VM_FB_OFFSET / 4] = 0x760;
+		sRegs[kHubpCntl[0] / 4] = 0x000f0002;
+		sRegs[HUBP0_ADDRESS_HIGH / 4] = sRegs[HUBP0_EARLIEST_INUSE_HIGH / 4] = 0x80;
+		sRegs[kOtgControl[0] / 4] = 1;
+		sRegs[HUBP0_SURFACE_CONFIG / 4] = ARGB8888;
+		sRegs[HUBP0_TILING_CONFIG / 4] = 0x80;
+		sRegs[HUBP0_VIEWPORT_DIMENSION / 4] = 1080 << 16 | 1920;
+		sRegs[HUBP0_SURFACE_PITCH / 4] = 1919;
+		sRegs[kHubpCntl[1] / 4] = kCase[i].pipe1 ? 0x000f0012 : 0x000f0013;
+		sRegs[kHubpAddrHi[1] / 4] = 0x80;
+		sRegs[kHubpAddr[1] / 4] = kCase[i].addr1;
+		sRegs[kOtgControl[1] / 4] = kCase[i].otg1;
+		sRegs[kHubpCntl[2] / 4] = 0x000f0000 | kCase[i].cntl2;
+		sRegs[kHubpAddrHi[2] / 4] = 0x80;
+		sRegs[kHubpAddr[2] / 4] = 0x05000000;
+		sRegs[kOtgControl[2] / 4] = 1;
+		sRegs[kHubpCntl[3] / 4] = 0x000f003b;
+		struct p1a_gate g;
+		check(p1a_check_gate_ex(fake_rd, quiet, 256u << 20, 0, &g, kCase[i].extra,
+			0x8002800000ull) == kCase[i].ok, kCase[i].what);
+	}
+	struct p1a_gate g;
+	memset(sRegs, 0xff, sizeof(sRegs));
+	check(!p1a_check_gate(fake_rd, quiet, 256u << 20, 0, &g), "scanout gate: unreadable: FAIL");
+}
+
+/* P2b.5: the head-1 rate from OTG1's frame counter, edge to edge */
+static void
+rate_cases(void)
+{
+	static const dcn_mode k720 = { 74250, 1280, 1390, 1430, 1650, 720, 725, 730, 750, RDCN_PP };
+	static const dcn_mode k1080 = { 148500, 1920, 2008, 2052, 2200, 1080, 1084, 1089, 1125, RDCN_PP };
+	static const dcn_mode k1080a = { 142380, 1920, 1968, 2000, 2080, 1080, 1083, 1088, 1142, 0 };
+	char what[160];
+	static const struct { const dcn_mode* m; uint32 frames; uint64 us, mhz; bool ok; } kCase[] = {
+		{ &k720, 120, 2000000, 60000, true },	/* 2 s exactly */
+		{ &k720, 121, 2016667, 60000, true },	/* edge aligned: one more frame, one period more */
+		{ &k720, 120, 2003300, 59901, true },	/* 3.3 ms late at the end: just inside */
+		{ &k720, 120, 2004000, 59880, false },	/* 4 ms: outside +- 0.1 Hz */
+		{ &k720, 100, 2000000, 50000, false },	/* a 50 Hz timing where 60 was asked */
+		{ &k1080, 100, 2000000, 50000, false },
+		{ &k1080a, 120, 2000000, 60000, true },	/* 59.940 nominal: 60.000 is 0.060 off */
+		{ &k720, 0, 2000000, 0, false },	/* OTG1 stalled */
+		{ &k720, 5, 0, 0, false },
+	};
+	for (size_t i = 0; i < sizeof(kCase) / sizeof(kCase[0]); i++) {
+		uint32 mhz = rdcn_rate_mhz(kCase[i].frames, kCase[i].us);
+		snprintf(what, sizeof(what), "head 1 rate %u frames in %llu us = %u.%03u Hz against %u.%03u:"
+			" %s", kCase[i].frames, (unsigned long long)kCase[i].us, mhz / 1000, mhz % 1000,
+			rdcn_mhz(kCase[i].m) / 1000, rdcn_mhz(kCase[i].m) % 1000, kCase[i].ok ? "ok" : "BAD");
+		check(mhz == kCase[i].mhz && rdcn_rate_close(mhz, kCase[i].m) == kCase[i].ok, what);
+	}
+}
+
 static void
 gate_cases(const char* dir)
 {
@@ -370,6 +457,8 @@ main(int argc, char** argv)
 		&& k.tmds_khz == 0, "bad CTA checksum: base block only, list capped at max");
 	pattern_cases();
 	gate_cases(dir);
+	scanout_cases();
+	rate_cases();
 	check(rdcn_ms_selftest(say), "modeset machine and slots");
 	printf("host selftest: %s (%d failed)\n", sBad == 0 ? "PASS" : "FAIL", sBad);
 	return sBad != 0;

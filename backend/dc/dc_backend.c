@@ -1130,6 +1130,18 @@ static status_t dcb_dump(struct dcn_backend *b, char *buf, size_t len)
 				hd->plane != NULL ? (unsigned long long)hd->plane->address.grph.addr.quad_part
 					: 0ull, dc->optimized_required);
 	}
+	uint32_t blocks, areas;
+
+	hdcn_alloc_counts(&blocks, &areas);
+	P("p2b: live allocations %u (own areas %u)", blocks, areas);
+	if (dc->current_state != NULL) {
+		P(", current_state streams %u", dc->current_state->stream_count);
+		for (int i = 0; i < dc->current_state->stream_count; i++)
+			P(", stream %d refs %u planes %d", i,
+				kref_read(&dc->current_state->streams[i]->refcount),
+				dc->current_state->stream_status[i].plane_count);
+	}
+	P("\n");
 	if (sOrig.accel != NULL)
 		for (int i = 0; i < H_COUNT; i++)
 			P("p1d: hook %s called %u\n", kHookName[i], sHookCalls[i]);

@@ -2210,6 +2210,12 @@ ms_commit(void* c, int head, const dcn_mode* m, const dcn_surface* s, uint32 f)
 		report("modeset: head %d real %s REFUSED: head 0 is P2b.6\n", head, what);
 		return B_NOT_ALLOWED;
 	}
+	/* before DC: a refusal inside DC would close the DMUB inbox until reboot */
+	if (!dry && (f & RDCN_STEP_FAIL)) {
+		report("modeset: head %d %s: fail_at modeset%d (driver settings): B_ERROR before DC, no"
+			" register write\n", head, what, head);
+		return B_ERROR;
+	}
 	uint32 seq = trace_seq(), f0 = rd(OTG0_FRAME_COUNT) & 0xffffff;
 	uint32 miss0 = atomic_get(&sPollMissed), uf0 = lit_underflow();
 	trace_modeset_begin(&sc);
@@ -2412,6 +2418,8 @@ parse_mode(int head, const char* a, const uint8* e, size_t len, dcn_mode* m)
 		}
 	}
 	const dcn_mode* t = rdcn_dmt_find(w, h, hz);
+	if (t == NULL)
+		t = rdcn_neg_find(w, h, hz);	/* the machine refuses these at sane(), no write */
 	if (t != NULL)
 		*m = *t;
 	return t != NULL;
@@ -2422,12 +2430,8 @@ static status_t
 cmd_validate(int head, const uint8* e, size_t len)
 {
 	static dcn_mode list[RDCN_LIST_MAX];
-	static const dcn_mode kNeg[] = {
-		{ 241500, 2560, 2608, 2640, 2720, 1440, 1443, 1448, 1481, DCN_MODE_PHSYNC },	/* CVT-RB */
-		{ 154000, 1920, 1968, 2000, 2080, 1200, 1203, 1209, 1235, DCN_MODE_PHSYNC },	/* CVT-RB */
-		{ 185625, 1920, 2008, 2052, 2200, 1080, 1084, 1089, 1125, RDCN_PP },	/* 75 Hz */
-		{ 170000, 1920, 2008, 2052, 2200, 1080, 1084, 1089, 1125, RDCN_PP },
-	};
+	uint32 nNeg;
+	const dcn_mode* kNeg = rdcn_neg(&nNeg);
 	struct rdcn_sink k;
 	dcn_surface s;
 	int policy = sModes == RDCN_LIST_STANDARD ? RDCN_LIST_STANDARD : RDCN_LIST_EDID;
@@ -2437,7 +2441,7 @@ cmd_validate(int head, const uint8* e, size_t len)
 		sMs.state == RDCN_MS_UP ? "UP" : "UP-DEGRADED", k.blocks, k.range ? "yes" : "no", k.vmin,
 		k.vmax, k.hmin, k.hmax, k.max_khz, k.tmds_khz, k.pref.hdisplay, k.pref.vdisplay,
 		k.pref.clock_khz, n, kModes[policy]);
-	for (uint32 i = 0; i < n + sizeof(kNeg) / sizeof(kNeg[0]); i++) {
+	for (uint32 i = 0; i < n + nNeg; i++) {
 		const dcn_mode* m = i < n ? &list[i] : &kNeg[i - n];
 		bool fits = i < n || rdcn_mode_fits(&k, m);
 		status_t st = rdcn_slot_pick(&sMs, head, m, &s)
@@ -2451,7 +2455,7 @@ cmd_validate(int head, const uint8* e, size_t len)
 			(unsigned long long)s.carve_offset, fits ? "pass" : "drop", strerror(st));
 	}
 	report("validate: head %d: DC accepts %u of %u listed modes; negatives refused %u of %u; writes"
-		" refused since load %u\n", head, ok, n, refused, (unsigned)(sizeof(kNeg) / sizeof(kNeg[0])),
+		" refused since load %u\n", head, ok, n, refused, nNeg,
 		gHost.writes_dropped);
 	return B_OK;
 }
@@ -2531,11 +2535,8 @@ head1_watch(void* unused)
 		report("head-1 watch: head 1 rate not measured (on for less than 2 s)\n");
 	report("head-1 watch: head 1 underflow in %u of %u samples (flags 0x%x)\n", ufSamples, samples,
 		uf);
-	if (deadman) {	/* "stream-off 1" reports its own gate (report_state) */
-		struct p1a_gate g;
-		memset(&g, 0, sizeof(g));
-		report("head-1 watch: scanout gate after: %s\n", scanout_gate(&g) ? "PASS" : "FAIL");
-	}
+	if (deadman)	/* "stream-off 1" reports its own state */
+		report_state("head-1 watch");
 	atomic_set(&sWatchRunning, 0);
 	return 0;
 }
@@ -2763,6 +2764,15 @@ rdcn_write(void* cookie, off_t pos, const void* buf, size_t* len)
 	cmd[n] = '\0';
 	while (n > 0 && (cmd[n - 1] == '\n' || cmd[n - 1] == ' '))
 		cmd[--n] = '\0';
+	if (strcmp(cmd, "clear") == 0) {	/* the loop's report starts empty; syslog keeps it all */
+		cpu_status cs = disable_interrupts();
+		acquire_spinlock(&sReportLock);
+		sReportLen = 0;
+		release_spinlock(&sReportLock);
+		restore_interrupts(cs);
+		report("report: cleared\n");
+		return B_OK;
+	}
 	if (strcmp(cmd, "selftest") == 0) {
 		worker_selftest();
 		scanout_selftest();

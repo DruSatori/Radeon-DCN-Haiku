@@ -35,6 +35,8 @@ void hdcn_log(int level, const char* fmt, ...)
 /* WARN_ON/ASSERT/BUG_ON that fired: logged and counted, never silent */
 void hdcn_warn(const char* file, int line, const char* what);
 uint32_t hdcn_warn_count(void);
+/* live hdcn_alloc blocks, and those backed by their own area (leak check per cycle) */
+void hdcn_alloc_counts(uint32_t* blocks, uint32_t* areas);
 
 int hdcn_fpu_depth(void);
 /* nonzero when called on the DC worker thread (src/kernel/worker.c) */

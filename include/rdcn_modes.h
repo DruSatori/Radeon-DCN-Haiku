@@ -139,4 +139,32 @@ rdcn_dmt_find(uint32 w, uint32 h, uint32 hz)
 	return NULL;
 }
 
+/* the validate negatives of P2b.3: refused by DC, DML or the list filters */
+static inline const dcn_mode*
+rdcn_neg(uint32* count)
+{
+	static const dcn_mode k[] = {
+		{ 241500, 2560, 2608, 2640, 2720, 1440, 1443, 1448, 1481, DCN_MODE_PHSYNC },	/* CVT-RB */
+		{ 154000, 1920, 1968, 2000, 2080, 1200, 1203, 1209, 1235, DCN_MODE_PHSYNC },	/* CVT-RB */
+		{ 185625, 1920, 2008, 2052, 2200, 1080, 1084, 1089, 1125, RDCN_PP },	/* 75 Hz */
+		{ 170000, 1920, 2008, 2052, 2200, 1080, 1084, 1089, 1125, RDCN_PP },	/* 69 Hz */
+	};
+	*count = sizeof(k) / sizeof(k[0]);
+	return k;
+}
+
+/* a negative "modeset 1" may name: only those above the machine's 165 MHz (sane()), so it is
+ * refused before any write; 1920x1200@60 (154 MHz, only the list filter drops it) is left out */
+static inline const dcn_mode*
+rdcn_neg_find(uint32 w, uint32 h, uint32 hz)
+{
+	uint32 n;
+	const dcn_mode* k = rdcn_neg(&n);
+	for (uint32 i = 0; i < n; i++)
+		if (k[i].clock_khz > 165000 && k[i].hdisplay == w && k[i].vdisplay == h
+			&& rdcn_hz(&k[i]) == hz)
+			return &k[i];
+	return NULL;
+}
+
 #endif	/* RDCN_MODES_H */

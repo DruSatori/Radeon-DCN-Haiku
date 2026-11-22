@@ -147,6 +147,13 @@ hdcn_warn_count(void)
 	return (uint32_t)atomic_get(&sWarnCount);
 }
 
+void
+hdcn_alloc_counts(uint32_t* blocks, uint32_t* areas)
+{
+	*blocks = (uint32_t)atomic_get(&sAllocCount);
+	*areas = (uint32_t)atomic_get(&sAreaCount);
+}
+
 uint32
 hdcn_regwait_timeouts(void)
 {

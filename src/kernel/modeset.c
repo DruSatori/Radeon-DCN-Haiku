@@ -17,6 +17,7 @@
  * unchanged hardware and marks the boot planned.
  */
 #include "modeset.h"
+#include "rdcn_modes.h"
 
 #include <string.h>
 
@@ -325,6 +326,9 @@ rdcn_ms_selftest(void (*log)(const char* fmt, ...))
 	CASE(fake_case(&ms, 1, NULL, 0, 0, B_OK, "cy", RDCN_MS_UP) && !ms.head[1].live);
 	CASE(fake_case(&ms, 1, &kX, 0, 1u << 2, B_ERROR, "VFCRr", RDCN_MS_UP) && !ms.head[1].live
 		&& !ms.head[1].stuck);
+	ms.fail[1] = RDCN_FAIL_COMMIT;	/* fail_at modeset1: the commit fails, the revert runs */
+	CASE(fake_case(&ms, 1, &kX, 0, 0, B_ERROR, "VFCRr", RDCN_MS_UP) && !ms.head[1].live
+		&& !ms.head[1].stuck);
 	ms.fail[1] = RDCN_FAIL_VERIFY;
 	CASE(fake_case(&ms, 1, &kX, 0, 0, B_ERROR, "VFCYRr", RDCN_MS_UP));
 	ms.fail[1] = RDCN_FAIL_NONE;
@@ -332,6 +336,15 @@ rdcn_ms_selftest(void (*log)(const char* fmt, ...))
 		&& ms.head[1].stuck);
 	CASE(fake_case(&ms, 1, NULL, 0, 0, B_NOT_ALLOWED, "", RDCN_MS_UP));
 	CASE(fake_case(&ms, 0, &kX, 0, 0, B_OK, "VFCYP", RDCN_MS_UP));
+	/* P2b.5: the negatives "modeset 1" can name are refused at sane(), before any step */
+	fake_reset(&ms, true);
+	static const uint32 kNegName[][3] = { { 2560, 1440, 60 }, { 1920, 1080, 75 },
+		{ 1920, 1080, 69 } };
+	for (uint32 i = 0; i < sizeof(kNegName) / sizeof(kNegName[0]); i++) {
+		const dcn_mode* g = rdcn_neg_find(kNegName[i][0], kNegName[i][1], kNegName[i][2]);
+		CASE(g != NULL && fake_case(&ms, 1, g, 0, 0, B_BAD_VALUE, "", RDCN_MS_UP));
+	}
+	CASE(rdcn_neg_find(1920, 1200, 60) == NULL);	/* DC accepts it: no negative for modeset */
 	/* slot allocator */
 	fake_reset(&ms, true);
 	CASE(rdcn_slot_pick(&ms, 0, &kNative, &s) && s.carve_offset == 0 && s.pitch_bytes == 7680);
@@ -344,7 +357,7 @@ rdcn_ms_selftest(void (*log)(const char* fmt, ...))
 	CASE(!rdcn_slot_pick(&ms, 0, &big, &s));
 #undef CASE
 	log("selftest: modeset machine (fake steps: gates, dry plan, success, a failure at every"
-		" step, revert, DEAD, head-1 stuck, B_BUSY, fail_at) and slots A/B/head 1: %u cases,"
-		" wrong %u: %s\n", n, bad, bad == 0 ? "PASS" : "FAIL");
+		" step, revert, DEAD, head-1 stuck, B_BUSY, fail_at, negatives) and slots A/B/head 1:"
+		" %u cases, wrong %u: %s\n", n, bad, bad == 0 ? "PASS" : "FAIL");
 	return bad == 0;
 }

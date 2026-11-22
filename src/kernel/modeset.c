@@ -253,6 +253,7 @@ static const dcn_mode kNative = { 148500, 1920, 2008, 2052, 2200, 1080, 1084, 10
 static const dcn_mode kX = { 74250, 1280, 1390, 1430, 1650, 720, 725, 730, 750, 3 };
 static const dcn_mode kY = { 65000, 1024, 1048, 1184, 1344, 768, 771, 777, 806, 0 };
 static const dcn_mode kP50 = { 148500, 1920, 2448, 2492, 2640, 1080, 1084, 1089, 1125, 3 };
+static const dcn_mode kP30 = { 74250, 1920, 2008, 2052, 2200, 1080, 1084, 1089, 1125, 3 };
 
 static void
 fake_reset(struct rdcn_ms* ms, bool real)
@@ -383,6 +384,24 @@ rdcn_ms_selftest(void (*log)(const char* fmt, ...))
 	CASE(fake_case(&ms, 0, &kP50, RDCN_MS_FORCE, 0, B_OK, "VFCYP", RDCN_MS_UP));
 	CASE(fake_case(&ms, 0, &kNative, RDCN_MS_FORCE, 1u << 3, B_ERROR, "VFCYrP", RDCN_MS_UP)
 		&& sFake.feMask == 0 && ms.head[0].stuck);
+	/* P2b.8: 1080p30 (74.25 MHz, the native geometry) and back, both reprograms */
+	fake_reset(&ms, true);
+	ms.real = 3;
+	CASE(fake_case(&ms, 0, &kP30, RDCN_MS_FORCE, 0, B_OK, "VFCYP", RDCN_MS_UP) && sFake.feMask == 0
+		&& same_timing(&ms.head[0].dc_mode, &kP30) && ms.head[0].surf.carve_offset == 0);
+	CASE(fake_case(&ms, 0, &kNative, RDCN_MS_FORCE, 0, B_OK, "VFCYP", RDCN_MS_UP)
+		&& sFake.feMask == 0 && same_timing(&ms.head[0].dc_mode, &kNative) && !ms.head[0].stuck);
+	/* P2b.8 T2/T3: fail_at modeset / modeset-verify on head 0 at 1080p50 */
+	fake_reset(&ms, true);
+	ms.real = 3;
+	ms.fail[0] = RDCN_FAIL_COMMIT;
+	CASE(fake_case(&ms, 0, &kP50, RDCN_MS_FORCE, 0, B_ERROR, "VFCrP", RDCN_MS_UP)
+		&& ms.head[0].stuck && ms.head[0].live && same_timing(&ms.head[0].dc_mode, &kNative));
+	fake_reset(&ms, true);
+	ms.real = 3;
+	ms.fail[0] = RDCN_FAIL_VERIFY;
+	CASE(fake_case(&ms, 0, &kP50, RDCN_MS_FORCE, 0, B_ERROR, "VFCYRrP", RDCN_MS_UP)
+		&& sFake.feMask == 0 && ms.head[0].stuck && same_timing(&ms.head[0].dc_mode, &kNative));
 	/* the stacked dry plans of boot 2: the second (native) is a reprogram, as the real return */
 	fake_reset(&ms, true);
 	ms.real = 3;

@@ -1961,6 +1961,8 @@ thread_cpu_us(void)
 	return get_thread_info(find_thread(NULL), &ti) == B_OK ? ti.user_time + ti.kernel_time : 0;
 }
 
+static uint32 sHeadConn[RDCN_HEADS];	/* defined with the modeset ops below */
+
 static int32
 vblank_poller(void* unused)
 {
@@ -1976,12 +1978,30 @@ vblank_poller(void* unused)
 	report("%s: started; nominal period %llu ns; a line every 60 s for 10 min, then every 10 min;"
 		" verdict per window: period %llu +- 300000 ns, CPU < 1 %%, underflow 0\n", s,
 		(unsigned long long)nominal, (unsigned long long)nominal);
+	/* P2b.8 (8g item 24): OTG0 master enable and the lit DIG's BE_EN, read only, every poll */
+	uint32 en = 3;
+	bigtime_t offAt[2] = { start, start };
 	while (atomic_get(&sVblankStop) == 0) {
 		bigtime_t t = system_time();
-		uint32 f = rd(OTG0_FRAME_COUNT) & 0xffffff;
+		uint32 f = rd(OTG0_FRAME_COUNT) & 0xffffff, conn = sHeadConn[0];
+		uint32 now = (rd(0x14004) & 1) | (conn != ~0u ? (rd(0x155c8 + conn * 0x400) & 1) << 1 : 2);
+		for (int b = 0; b < 2; b++) {
+			if (((now ^ en) >> b & 1) == 0)
+				continue;
+			const char* name = b == 0 ? "OTG0" : "DIG BE_EN";
+			if (!(now >> b & 1)) {
+				offAt[b] = t;
+				report("%s: %s off at %lld us (frame %u)\n", s, name, (long long)t, f);
+			} else
+				report("%s: %s on at %lld us after %lld us off (frame %u)\n", s, name, (long long)t,
+					(long long)(t - offAt[b]), f);
+		}
+		en = now;
 		if (f == last) {
 			prevRead = t;
-			snooze(t - edge > 100000 ? 10000 : 250);
+			/* fine while OTG0 is off, for at most 5 s, so the on edge is timed to 250 us */
+			bool dark = !(en & 1) && t - offAt[0] < 5000000;
+			snooze(t - edge > 100000 && !dark ? 10000 : 250);
 			continue;
 		}
 		uint64 relatch = (uint64)atomic_get64(&sPollNominal);
@@ -2321,6 +2341,9 @@ ms_commit(void* c, int head, const dcn_mode* m, const dcn_surface* s, uint32 f)
 	if (!dry && (f & RDCN_STEP_FAIL)) {
 		report("modeset: head %d %s: fail_at modeset%d (driver settings): B_ERROR before DC, no"
 			" register write\n", head, what, head);
+		/* no write: the gate report is the last real commit's (clean on a fresh boot), for the
+		 * verify-only revert; a refusal in that commit stays a refusal */
+		sModesetClean = trace_modeset_clean();
 		return B_ERROR;
 	}
 	uint32 seq = trace_seq(), f0 = rd(OTG0_FRAME_COUNT) & 0xffffff;

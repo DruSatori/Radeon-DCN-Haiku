@@ -413,6 +413,49 @@ reprogram_cases(const char* dir, const struct gm_scope* lit, const struct gm_sco
 		check(gm_dmub_ok(rp, kCmd[i].c) == kCmd[i].rp && gm_dmub_ok(lit, kCmd[i].c) == kCmd[i].lit
 			&& !gm_dmub_ok(fe, kCmd[i].c), what);
 	}
+	/*
+	 * P2b.8: head 0 at 74.25 MHz (1080p30/25/24) in its reprogram scope. The on forms are derived
+	 * from the request (link 0, PLL 0x14) like head 1's recorded ones; the off forms carry no clock
+	 */
+	const struct gm_scope rp74 = { 0, { 0, 1 }, 74250, 0, false, true };
+	static const struct { uint32 c[5]; bool rp74, rp; const char* what; } k74[] = {
+		{ { 16u << 24 | 2 << 8 | 128, 0x000b5464, 0x00021e14, 0, 0 }, true, false,
+			"SET_PIXEL_CLOCK on PLL0 74.25 MHz crtc 0 (derived)" },
+		{ { 12u << 24 | 128, 0x04020f00, 0x00001d01, 0, 0 }, true, false,
+			"STREAM_SETUP DIG0 74.25 MHz (derived)" },
+		{ { 60u << 24 | 1 << 8 | 128, 0x04020100, 0x00001d01, 0xf6000001, 0 }, true, false,
+			"TRANSMITTER enable UNIPHYA 74.25 MHz (derived)" },
+		{ { 60u << 24 | 1 << 8 | 128, 0x00020000, 0, 0xf60c0001, 0 }, true, true,
+			"TRANSMITTER disable UNIPHYA (recorded)" },
+		{ { 16u << 24 | 2 << 8 | 128, 0, 0x010f0014, 0xff, 0 }, true, true,
+			"SET_PIXEL_CLOCK off PLL0 (recorded)" },
+		{ { 16u << 24 | 2 << 8 | 128, 0x0016a8c8, 0x00021e14, 0, 0 }, false, true,
+			"SET_PIXEL_CLOCK on PLL0 148.5 MHz (not the request)" },
+		{ { 12u << 24 | 128, 0x04020f00, 0x00003a02, 0, 0 }, false, true,
+			"STREAM_SETUP DIG0 148.5 MHz (not the request)" },
+		{ { 60u << 24 | 1 << 8 | 128, 0x04020100, 0x00003a02, 0xf6000001, 0 }, false, true,
+			"TRANSMITTER enable UNIPHYA 148.5 MHz (not the request)" },
+		{ { 16u << 24 | 2 << 8 | 128, 0x000b5464, 0x00021e15, 0, 0 }, false, false,
+			"SET_PIXEL_CLOCK 74.25 MHz on PLL1 (other PLL)" },
+		{ { 16u << 24 | 2 << 8 | 128, 0x000b5464, 0x00021e14, 1, 0 }, false, false,
+			"SET_PIXEL_CLOCK 74.25 MHz on crtc 1 (wrong head id)" },
+		{ { 16u << 24 | 2 << 8 | 128, 0x000b5465, 0x00021e14, 0, 0 }, false, false,
+			"SET_PIXEL_CLOCK 74.2501 MHz (off by 100 Hz)" },
+		{ { 12u << 24 | 128, 0x04020f01, 0x00001d01, 0, 0 }, false, false,
+			"STREAM_SETUP DIG1 74.25 MHz" },
+		{ { 12u << 24 | 128, 0x04020f00, 0x00001d02, 0, 0 }, false, false,
+			"STREAM_SETUP DIG0 74.26 MHz" },
+		{ { 60u << 24 | 1 << 8 | 128, 0x04020101, 0x00001d01, 0xf6000002, 0 }, false, false,
+			"TRANSMITTER enable UNIPHYB 74.25 MHz (other link)" },
+	};
+	for (size_t i = 0; i < sizeof(k74) / sizeof(k74[0]); i++) {
+		snprintf(what, sizeof(what), "DMUB %u/%u %08x %08x %08x (%s): 74.25 MHz reprogram scope %s,"
+			" 148.5 MHz reprogram scope %s", k74[i].c[0] & 0xff, k74[i].c[0] >> 8 & 0xff,
+			k74[i].c[1], k74[i].c[2], k74[i].c[3], k74[i].what, k74[i].rp74 ? "allowed" : "refused",
+			k74[i].rp ? "allowed" : "refused");
+		check(gm_dmub_ok(&rp74, k74[i].c) == k74[i].rp74 && gm_dmub_ok(rp, k74[i].c) == k74[i].rp,
+			what);
+	}
 }
 
 static void

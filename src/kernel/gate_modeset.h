@@ -1,0 +1,46 @@
+/*
+ * Copyright 2026 Druware. Distributed under the terms of the MIT License.
+ *
+ * GATE_MODESET (docs/AMDGPU-P2B-PLAN.md 2.5, P2b.3b): the write, DMUB and SMU
+ * rules of a full modeset of one head, frozen from the P2b.3 dry plans
+ * (docs/trace/p2b3-head*-plan.txt). Portable C on the backend types, so the
+ * kernel gate (trace.c) and the host replay (tests/host_selftest.c) run the
+ * same tables.
+ */
+#ifndef RDCN_GATE_MODESET_H
+#define RDCN_GATE_MODESET_H
+
+#include "dcn_backend.h"
+
+struct gm_scope {
+	int head;		/* the head being set: its pipe (= head index) and its link are open */
+	uint32 link[2];		/* each head's link: its DIG, PHY, HPD and PLL index (haiku780) */
+	uint32 khz;		/* the requested pixel clock; 0: stream-off */
+	uint32 other_khz;	/* the other head's live pixel clock (0: off); the SMU lower bounds */
+};
+
+/* allowed first: GM_REFUSED and above abort the stage */
+enum { GM_OPEN, GM_SAME, GM_TRIGGER, GM_BUDGET, GM_SHARED, GM_SMU, GM_DMUB, GM_REFUSED, GM_COUNT };
+extern const char* const gm_class_name[GM_COUNT];
+
+/* a register write; old: the value before it; smu_param: the last C2PMSG_83 write */
+int gm_reg_class(const struct gm_scope* s, uint32 dword, uint32 old, uint32 v, uint32 smu_param);
+/* SMU message msg with param (MHz) against the bounds; lit_khz 0: lower bound 0 */
+bool gm_smu_ok(uint32 msg, uint32 param, uint32 lit_khz);
+/* DMUB CLK_MGR NOTIFY_CLOCKS: its four clocks (kHz) inside gm_smu_ok */
+bool gm_notify_ok(const uint32* c, uint32 lit_khz);
+/* DMUB DIGX_ENCODER_CONTROL STREAM_SETUP for DIG dig at khz */
+bool gm_stream_setup_ok(const uint32* c, uint32 dig, uint32 khz);
+/* a DMUB command (c[0] the header) inside the scope */
+bool gm_dmub_ok(const struct gm_scope* s, const uint32* c);
+
+/* a recorded sequence: a dropped write leaves the register as it was, so "old" is the
+ * value the sequence's own earlier writes would have left (as trace_commit_report) */
+struct gm_replay {
+	uint32 n, param, count[GM_COUNT];
+	struct { uint32 dword, sim; } r[512];
+};
+int gm_replay_write(struct gm_replay* r, const struct gm_scope* s, uint32 dword, uint32 v,
+	uint32 old);
+
+#endif	/* RDCN_GATE_MODESET_H */

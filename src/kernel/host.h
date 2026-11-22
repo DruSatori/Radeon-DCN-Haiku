@@ -34,6 +34,7 @@ enum {
 	GATE_DDC,	/* P1c.3 detection: DC_I2C engine and DDC pads only */
 	GATE_PLAN,	/* P1d.1 modeset plan: every write dropped and recorded (old, new) */
 	GATE_COMMIT,	/* P1d.2 seamless commit: lit path by class (trace.c commit_class) */
+	GATE_MODESET,	/* P2b.3b full modeset of one head (gate_modeset.c), any refusal aborts */
 };
 
 struct host {
@@ -86,6 +87,13 @@ void host_revert_wr32(uint32 dword, uint32 v);
 /* writes [from, to) classified as GATE_COMMIT would (GATE_PLAN entries: simulated);
  * true when nothing would be or was refused on the lit path */
 bool trace_commit_report(uint32 from, uint32 to, const char* s);
+/* P2b.3b: GATE_MODESET (and a GATE_PLAN dry plan) for the scope's head; resets as
+ * trace_commit_begin. Clean: nothing refused, no abort, no DMUB command refused */
+struct gm_scope;
+void trace_modeset_begin(const struct gm_scope* s);
+bool trace_modeset_clean(void);
+/* a dry plan's writes [from, to) classified as GATE_MODESET would (simulated old values) */
+bool trace_modeset_report(uint32 from, uint32 to, const char* s);
 /* dcn_host_ops.dmub_cmd: the commit's DMUB command allowlist */
 void host_dmub_cmd(void* h, const uint32* cmd);
 

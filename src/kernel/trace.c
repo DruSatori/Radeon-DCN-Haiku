@@ -8,6 +8,7 @@
  * reaches the hardware; it returns as if done and is counted.
  */
 #include "host.h"
+#include "gate_modeset.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -199,24 +200,6 @@ static const uint32 kPlaneBudget[] = {
 	0x1411c,	/* OTG0_OTG_VUPDATE_PARAM */
 	0x14120,	/* OTG0_OTG_VREADY_PARAM */
 };
-/*
- * Plane-stage SMU allowlist (plan 6.1; ids from dcn314_smu.c): the six
- * messages the plan's plane add sent, parameter in MHz (clocks: ceil of kHz)
- * within [lo, hi]. lo is the adopted mode's requirement, so
- * optimize_bandwidth (not observed, plan 8a) may repeat but never lower it:
- * dispclk and dppclk the pixel clock plus DML's 0.5 % downspread (floor MHz),
- * deep sleep DML's 1.15 x pixel clock / 16 (V: 10233 kHz at 142 380, 10673
- * at 148 500); lo 0 below means derived from the clock (smu_plane_ok).
- * 0x12/0x15 only with 0 (mission mode, Z-states disallowed).
- */
-static const struct { uint32 msg, lo, hi; } kSmuPlane[] = {
-	{ 0x04, 0, 600 },	/* SetDispclkFreq */
-	{ 0x06, 0, 600 },	/* SetDppclkFreq */
-	{ 0x07, 200, 800 },	/* SetHardMinDcfclkByFreq */
-	{ 0x08, 0, 400 },	/* SetMinDeepSleepDcfclk */
-	{ 0x12, 0, 0 },		/* SetDisplayIdleOptimizations */
-	{ 0x15, 0, 0 },		/* AllowZstatesEntry (0 = disallow) */
-};
 /* allowed first: a class >= C_SMU is refused */
 enum { C_OPEN, C_SAME, C_TRIGGER, C_FE, C_BUDGET, C_PLANE, C_DMUB, C_SMUOK, C_SMU, C_REFUSED,
 	C_HARD, C_COUNT };
@@ -230,6 +213,8 @@ static uint32 sFePre, sDmubSent, sDmubRefused, sSmu91;
 static uint32 sLitClk;	/* the adopted mode's pixel clock, kHz (trace_commit_begin) */
 static uint32 sPlaneFrom = ~0u;	/* write seq at DCN_STAGE_PLANE; ~0: not reached */
 static uint32 sSeq;	/* writes attempted since load (the trace ring index) */
+static struct gm_scope sGm;	/* GATE_MODESET's head (trace_modeset_begin) */
+static bool sGmActive;		/* a modeset stage: its DMUB commands follow sGm, dry ones too */
 
 static const char* denied(uint32 dword);
 
@@ -239,19 +224,6 @@ drr_off(void)
 {
 	return gHost.mmio[0x13fc0 / 4] == 0 && gHost.mmio[0x13fc4 / 4] == 0
 		&& gHost.mmio[0x13fcc / 4] == 0;
-}
-
-static bool
-smu_plane_ok(uint32 msg, uint32 param, uint32 clk)
-{
-	for (size_t i = 0; i < sizeof(kSmuPlane) / sizeof(kSmuPlane[0]); i++) {
-		if (kSmuPlane[i].msg != msg)
-			continue;
-		uint32 lo = msg == 0x04 || msg == 0x06 ? (uint32)(clk * 1005ull / 1000000)
-			: msg == 0x08 ? (clk * 23 / 320 + 999) / 1000 : kSmuPlane[i].lo;
-		return param >= lo && param <= kSmuPlane[i].hi;
-	}
-	return false;
 }
 
 /*
@@ -264,7 +236,7 @@ commit_class(uint32 dword, uint32 old, uint32 v, uint32 pre, bool plane, uint32 
 	if (dword == C2PMSG_83 || dword == C2PMSG_91)	/* closed before the plane: 91 keeps "done" */
 		return plane ? C_SMUOK : C_SMU;
 	if (dword == C2PMSG_67)
-		return plane && smu_plane_ok(v, param, sLitClk) ? C_SMUOK : C_SMU;
+		return plane && gm_smu_ok(v, param, sLitClk) ? C_SMUOK : C_SMU;
 	if (dword >= DMCUB_FIRST && dword <= DMCUB_LAST)
 		return dword == DMCUB_INBOX1_WPTR || (dword == DMCUB_GPINT_DATAIN1
 			&& v == GPINT_NOTIFY_OTG0) ? C_DMUB : C_REFUSED;
@@ -309,6 +281,21 @@ trace_commit_begin(uint32 clock_khz)
 	sDmubSent = sDmubRefused = 0;
 	sPlaneFrom = ~0u;
 	sLitClk = clock_khz;
+	sGmActive = false;
+}
+
+void
+trace_modeset_begin(const struct gm_scope* s)
+{
+	trace_commit_begin(s->other_khz);
+	sGm = *s;
+	sGmActive = true;
+}
+
+bool
+trace_modeset_clean(void)
+{
+	return !sCommitAbort && sDmubRefused == 0;
 }
 
 uint32
@@ -349,36 +336,29 @@ trace_commit_abort(const char* why)
  * DMCUB run the refused commands first (plan P2b 1.2).
  */
 static bool
-notify_clocks_ok(const uint32* c, uint32 clk)
-{
-	static const uint32 kMsg[4] = { 0x04, 0x06, 0x07, 0x08 };
-	if ((c[0] & 0xffff) != 73)
-		return false;
-	for (int i = 0; i < 4; i++)
-		if (!smu_plane_ok(kMsg[i], (c[1 + i] + 999) / 1000, clk))
-			return false;
-	return true;
-}
-
-static bool
 dmub_ok(const uint32* c, uint32 dig, uint32 clk, bool plane)
 {
-	return ((c[0] & 0x3f00ffff) == (12u << 24 | 128) && c[1] == (0x04020f00 | dig)
-		&& c[2] == clk / 10 && c[3] == 0) || (plane && notify_clocks_ok(c, clk));
+	return gm_stream_setup_ok(c, dig, clk) || (plane && gm_notify_ok(c, clk));
 }
 
 void
 host_dmub_cmd(void* hp, const uint32* c)
 {
 	struct host* h = hp;
-	if (h->gate != GATE_COMMIT && h->gate != GATE_PLAN)
+	bool gm = sGmActive && (h->gate == GATE_MODESET || h->gate == GATE_PLAN);
+	if (h->gate != GATE_COMMIT && h->gate != GATE_PLAN && h->gate != GATE_MODESET)
 		return;
-	bool ok = !sDmubVeto && dmub_ok(c, sLitDig, sLitClk, sSeq >= sPlaneFrom);
+	/* after an abort the publish (DMCUB_INBOX1_WPTR) is refused: the command is stale too */
+	bool ok = !sDmubVeto && !sCommitAbort
+		&& (gm ? gm_dmub_ok(&sGm, c) : dmub_ok(c, sLitDig, sLitClk, sSeq >= sPlaneFrom));
 	sDmubVeto |= !ok;
-	sDmubStale |= !ok && h->gate == GATE_COMMIT;
+	sDmubStale |= !ok && h->gate != GATE_PLAN;
 	*(ok ? &sDmubSent : &sDmubRefused) += 1;
+	if (!ok && h->gate == GATE_MODESET)
+		trace_commit_abort("DMUB command refused");
 	report("dmub gate%s: cmd type %u sub_type %u %08x %08x %08x -> %s\n",
-		h->gate == GATE_PLAN ? " (as GATE_COMMIT)" : "", c[0] & 0xff, (c[0] >> 8) & 0xff, c[1],
+		h->gate != GATE_PLAN ? "" : gm ? " (as GATE_MODESET)" : " (as GATE_COMMIT)", c[0] & 0xff,
+		(c[0] >> 8) & 0xff, c[1],
 		c[2], c[3], ok ? "allowed" : sDmubStale ? "REFUSED (inbox closed until reboot)"
 			: "REFUSED (inbox closed for the rest of the stage)");
 }
@@ -580,6 +560,27 @@ allowed(struct host* h, uint32 dword, uint32 v)
 			if (c == C_HARD || (c == C_REFUSED && denied(dword) != NULL))
 				trace_commit_abort("lit-path write refused");
 			return c < C_SMU;
+		}
+		case GATE_MODESET:
+		{
+			if (sCommitAbort)
+				return false;
+			uint32 old = read_sensitive(dword) ? ~v : h->mmio[dword];	/* never "same" */
+			int c = dword == DMCUB_INBOX1_WPTR && sDmubVeto ? GM_REFUSED
+				: gm_reg_class(&sGm, dword, old, v, sSmuParam);
+			if (dword == C2PMSG_91 && c == GM_SMU)
+				sSmu91 = old;
+			if (c != GM_REFUSED)
+				return true;
+			report("modeset: head %d [0x%05x] 0x%08x -> 0x%08x REFUSED (GATE_MODESET)\n", sGm.head,
+				dword * 4, old, v);
+			if (dword == C2PMSG_67) {	/* DC reads the last response, not 2 s of 0 */
+				host_revert_wr32(C2PMSG_91, sSmu91);
+				report("modeset: SMU message 0x%02x param %u refused; C2PMSG_91 put back to"
+					" 0x%08x\n", v, sSmuParam, sSmu91);
+			}
+			trace_commit_abort("a write outside GATE_MODESET");
+			return false;
 		}
 		case GATE_OPEN:
 		{
@@ -815,6 +816,37 @@ trace_commit_report(uint32 from, uint32 to, const char* s)
 	report("%s: DMUB commands since the stage began: allowed %u, refused %u\n", s, sDmubSent,
 		sDmubRefused);
 	return n[C_REFUSED] == 0 && n[C_HARD] == 0 && n[C_SMU] == 0 && !sCommitAbort;
+}
+
+/*
+ * A dry plan's writes [from, to) through GATE_MODESET for sGm (as the host
+ * replay of docs/trace/p2b3-head*-plan.txt): one line per write that is not
+ * open or same value, then the totals.
+ */
+bool
+trace_modeset_report(uint32 from, uint32 to, const char* s)
+{
+	static struct gm_replay r;
+	memset(&r, 0, sizeof(r));
+	if (sTrace == NULL)
+		return true;
+	if (to - from > TRACE_ENTRIES)
+		from = to - TRACE_ENTRIES;
+	for (uint32 q = from; q != to; q++) {
+		const struct trace_entry* e = &sTrace[q % TRACE_ENTRIES];
+		uint32 old = e->noread ? ~e->value : e->old;
+		int c = gm_replay_write(&r, &sGm, e->dword, e->value, old);
+		if (c > GM_SAME)
+			report("%s: seq %u [0x%05x] -> 0x%08x %s\n", s, e->seq, e->dword * 4, e->value,
+				gm_class_name[c]);
+	}
+	report("%s as GATE_MODESET (head %d, link %u, %u kHz; other head %u kHz): %u writes, %u"
+		" registers: open %u, same %u, trigger %u, lit budget %u, shared %u, SMU %u, DMUB %u,"
+		" REFUSED %u; DMUB commands allowed %u, refused %u\n", s, sGm.head, sGm.link[sGm.head],
+		sGm.khz, sGm.other_khz, to - from, r.n, r.count[GM_OPEN], r.count[GM_SAME],
+		r.count[GM_TRIGGER], r.count[GM_BUDGET], r.count[GM_SHARED], r.count[GM_SMU],
+		r.count[GM_DMUB], r.count[GM_REFUSED], sDmubSent, sDmubRefused);
+	return r.count[GM_REFUSED] == 0 && sDmubRefused == 0;
 }
 
 /*

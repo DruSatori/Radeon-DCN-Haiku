@@ -5,8 +5,11 @@
  * the EDID mode lists of the three fixtures, the pattern generator against a
  * reference decoder (also after a nearest-neighbour rescale to 1280x720), the
  * modeset machine and the slot allocator (rdcn_ms_selftest, the same code the
- * kernel's selftest command runs). Built and run by tools/check_build.sh:
+ * kernel's selftest command runs), and (P2b.3b) the P2b.3 dry plans replayed
+ * through GATE_MODESET with mutated writes and DMUB commands. Built and run by
+ * tools/check_build.sh:
  *   cc -Iinclude -Isrc/kernel tests/host_selftest.c src/kernel/modeset.c
+ *     src/kernel/gate_modeset.c
  *   ./a.out docs/trace
  */
 #include <stdarg.h>
@@ -16,6 +19,7 @@
 
 #include "rdcn_edid.h"
 #include "rdcn_pattern.h"
+#include "gate_modeset.h"
 #include "modeset.h"
 
 static int sBad;
@@ -171,6 +175,165 @@ pattern_cases(void)
 	free(small);
 }
 
+/*
+ * P2b.3b replay: a recorded dry plan (docs/trace/p2b3-head*-plan.txt) through GATE_MODESET.
+ * Returns the refused writes (~0u: no fixture); with show, one line per refusal.
+ */
+static uint32
+replay(const char* dir, int h, const struct gm_scope* s, bool show, struct gm_replay* r,
+	uint32* dmubBad, uint32* dmubN)
+{
+	char path[512], line[256];
+	snprintf(path, sizeof(path), "%s/p2b3-head%d-plan.txt", dir, h);
+	FILE* f = fopen(path, "r");
+	memset(r, 0, sizeof(*r));
+	*dmubBad = *dmubN = 0;
+	if (f == NULL)
+		return ~0u;
+	while (fgets(line, sizeof(line), f) != NULL) {
+		unsigned seq, b, v, o, type, sub, pay, c[5];
+		if (sscanf(line, "dmub %u %u %u %x %x %x %x", &type, &sub, &pay, &c[1], &c[2], &c[3], &c[4])
+			== 7) {
+			c[0] = type | sub << 8 | pay << 24;
+			bool ok = gm_dmub_ok(s, c);
+			*dmubBad += !ok;
+			(*dmubN)++;
+			if (show && !ok)
+				printf("     dmub %u/%u %08x %08x %08x REFUSED\n", type, sub, c[1], c[2], c[3]);
+		} else if (sscanf(line, "%u g6 R 0x%x new 0x%x old 0x%x", &seq, &b, &v, &o) == 4
+			&& gm_replay_write(r, s, b / 4, v, o) == GM_REFUSED && show)
+			printf("     seq %u [0x%05x] 0x%08x -> 0x%08x REFUSED\n", seq, b, o, v);
+	}
+	fclose(f);
+	return r->count[GM_REFUSED];
+}
+
+/* one changed write after the recorded plan (a register it wrote keeps its simulated value) */
+static int
+mutate(const struct gm_replay* r, const struct gm_scope* s, uint32 b, uint32 v)
+{
+	static struct gm_replay copy;
+	uint32 old = v ^ 1;
+	copy = *r;
+	for (uint32 i = 0; i < copy.n; i++)
+		if (copy.r[i].dword == b / 4 && copy.r[i].sim != v)
+			old = copy.r[i].sim;
+	return gm_replay_write(&copy, s, b / 4, v, old);
+}
+
+static void
+gate_cases(const char* dir)
+{
+	static struct gm_replay r, copy;
+	char what[400];
+	uint32 bad, n;
+	/* haiku780: Samsung on link 0 (lit, 148.5 MHz), Kiwi on link 1 */
+	const struct gm_scope dark = { 1, { 0, 1 }, 74250, 148500 };
+	const struct gm_scope off = { 1, { 0, 1 }, 0, 148500 };
+	const struct gm_scope lit = { 0, { 0, 1 }, 148500, 0 };
+	printf("     head-1 plan 1280x720@60 in the head-1 scope, refusals:\n");
+	uint32 ref = replay(dir, 1, &dark, true, &r, &bad, &n);
+	snprintf(what, sizeof(what), "replay head-1 plan 1280x720@60 in the head-1 scope: %u"
+		" registers; writes: open %u, same %u, trigger %u, lit budget %u, shared %u, SMU %u, DMUB %u,"
+		" refused %u; DMUB commands %u, refused %u", r.n, r.count[GM_OPEN], r.count[GM_SAME],
+		r.count[GM_TRIGGER], r.count[GM_BUDGET], r.count[GM_SHARED], r.count[GM_SMU],
+		r.count[GM_DMUB], ref, n, bad);
+	check(ref == 0 && bad == 0 && n == 6 && r.n == 285, what);
+	/* mutations: one write after the recorded plan, head-1 scope */
+	static const struct { uint32 b, v; const char* what; } kMut[] = {
+		{ 0x13fa8, 0x00000897, "OTG0_OTG_H_TOTAL (lit timing)" },
+		{ 0x14004, 0x00000000, "OTG0_OTG_CONTROL (lit OTG off)" },
+		{ 0x0eb28, 0x00800000, "HUBPREQ0 surface address (lit)" },
+		{ 0x0eacc, 0x000f0009, "HUBP0_DCHUBP_CNTL blank (lit)" },
+		{ 0x1552c, 0x00000001, "DIG0_DIG_FE_CNTL (lit)" },
+		{ 0x155c8, 0x00000000, "DIG0_DIG_BE_EN_CNTL (lit)" },
+		{ 0x174b4, 0x00000000, "UNIPHYA_LINK_CNTL (lit PHY)" },
+		{ 0x00500, 0x00000000, "OTG0_PIXEL_RATE_CNTL (lit DCCG)" },
+		{ 0x00564, 0x00ff0080, "DPPCLK0_DTO_PARAM (lit DPP clock)" },
+		{ 0x005d8, 0x00000010, "DPPCLK_DTO_CTRL clearing DPPCLK0_DTO_ENABLE" },
+		{ 0x24000, 0x0000000f, "MPCC0_MPCC_TOP_SEL (lit blend tree)" },
+		{ 0x143a8, 0x00000671, "OTG2_OTG_H_TOTAL (wrong pipe)" },
+		{ 0x0056c, 0x00ff0080, "DPPCLK2_DTO_PARAM (wrong pipe: DC's first pipe write)" },
+		{ 0x15d2c, 0x00000001, "DIG2_DIG_FE_CNTL (wrong encoder)" },
+		{ 0x14f70, 0x00000010, "HPD1 (reads only)" },
+		{ 0x0d5ac, 0x00000001, "DOMAIN4_PG_CONFIG (not recorded)" },
+		{ 0x0dae0, 0x10080002, "GPINT stream mask without the lit OTG0" },
+		{ 0x0da5c, 0x00000000, "DMCUB_INBOX1_RPTR" },
+	};
+	for (size_t i = 0; i < sizeof(kMut) / sizeof(kMut[0]); i++) {
+		snprintf(what, sizeof(what), "head-1 scope refuses [0x%05x] <- 0x%08x: %s", kMut[i].b,
+			kMut[i].v, kMut[i].what);
+		check(mutate(&r, &dark, kMut[i].b, kMut[i].v) == GM_REFUSED, what);
+	}
+	/* SMU: the message id in C2PMSG_67 with the last C2PMSG_83 as the parameter */
+	static const struct { uint32 msg, param; bool ok; const char* what; } kSmuMut[] = {
+		{ 0x04, 900, false, "dispclk 900 MHz" }, { 0x04, 148, false, "dispclk 148 < lit 149" },
+		{ 0x08, 10, false, "deep sleep 10 < lit 11" }, { 0x07, 199, false, "dcfclk 199 < 200" },
+		{ 0x15, 0x700, false, "AllowZstatesEntry 0x700" }, { 0x02, 0, false, "GetSmuVersion" },
+		{ 0x08, 14, true, "deep sleep 14, as recorded" }, { 0x04, 153, true, "dispclk 153" },
+	};
+	for (size_t i = 0; i < sizeof(kSmuMut) / sizeof(kSmuMut[0]); i++) {
+		copy = r;
+		copy.param = kSmuMut[i].param;
+		snprintf(what, sizeof(what), "head-1 scope SMU 0x%02x param %u (%s): %s", kSmuMut[i].msg,
+			kSmuMut[i].param, kSmuMut[i].what, kSmuMut[i].ok ? "allowed" : "refused");
+		check((gm_replay_write(&copy, &dark, 0x58a0c / 4, kSmuMut[i].msg, 0) == GM_SMU)
+			== kSmuMut[i].ok, what);
+	}
+	/* DMUB: the recorded words, mutated copies, the derived stream-off forms */
+	static const struct { uint32 c[5]; int s; bool ok; const char* what; } kCmd[] = {
+		{ { 16u << 24 | 2 << 8 | 128, 0x000b5464, 0x00021e15, 1, 0 }, 0, true,
+			"SET_PIXEL_CLOCK as recorded" },
+		{ { 16u << 24 | 2 << 8 | 128, 0x001e8480, 0x00021e15, 1, 0 }, 0, false,
+			"SET_PIXEL_CLOCK 200 MHz" },
+		{ { 16u << 24 | 2 << 8 | 128, 0x000b5464, 0x00021e14, 1, 0 }, 0, false,
+			"SET_PIXEL_CLOCK on PLL0, the lit head's" },
+		{ { 16u << 24 | 2 << 8 | 128, 0x000b5464, 0x00021e15, 0, 0 }, 0, false,
+			"SET_PIXEL_CLOCK for CRTC 0" },
+		{ { 12u << 24 | 128, 0x04020f01, 0x00001d01, 0, 0 }, 0, true, "STREAM_SETUP as recorded" },
+		{ { 12u << 24 | 128, 0x04020f01, 20000, 0, 0 }, 0, false, "STREAM_SETUP 200 MHz" },
+		{ { 12u << 24 | 128, 0x04020f00, 0x00001d01, 0, 0 }, 0, false,
+			"STREAM_SETUP from the wrong engine (DIG0)" },
+		{ { 12u << 24 | 128, 0x04020f01, 0x00003a02, 0, 0 }, 0, false,
+			"STREAM_SETUP at the lit clock, not the request" },
+		{ { 60u << 24 | 1 << 8 | 128, 0x04020101, 0x00001d01, 0xf6000002, 0 }, 0, true,
+			"TRANSMITTER enable as recorded" },
+		{ { 60u << 24 | 1 << 8 | 128, 0x04020100, 0x00001d01, 0xf6000001, 0 }, 0, false,
+			"TRANSMITTER enable on UNIPHYA, the lit PHY" },
+		{ { 60u << 24 | 1 << 8 | 128, 0x00020001, 0, 0xf6000002, 0 }, 0, false,
+			"TRANSMITTER disable during a modeset" },
+		{ { 4u << 24 | 3 << 8 | 128, 0, 0, 0, 0 }, 0, false, "ENABLE_DISP_POWER_GATING (golden init)" },
+		{ { 73, 0x0002533c, 0x000186a0, 0, 0 }, 0, false,
+			"NOTIFY_CLOCKS dppclk 100 MHz, dcfclk 0: below the lit head" },
+		{ { 60u << 24 | 1 << 8 | 128, 0x00020001, 0, 0xf6000002, 0 }, 1, true,
+			"stream-off: TRANSMITTER disable (derived)" },
+		{ { 16u << 24 | 2 << 8 | 128, 0, 0x01000015, 0xff, 0 }, 1, true,
+			"stream-off: SET_PIXEL_CLOCK PLL1 off (derived)" },
+		{ { 16u << 24 | 2 << 8 | 128, 0, 0x01000014, 0xff, 0 }, 1, false,
+			"stream-off: SET_PIXEL_CLOCK PLL0 off, the lit head's" },
+		{ { 12u << 24 | 128, 0x04020f01, 0x00001d01, 0, 0 }, 1, false, "stream-off: STREAM_SETUP" },
+	};
+	for (size_t i = 0; i < sizeof(kCmd) / sizeof(kCmd[0]); i++) {
+		snprintf(what, sizeof(what), "DMUB %u/%u %08x %08x %08x in the head-1 %s scope (%s): %s",
+			kCmd[i].c[0] & 0xff, kCmd[i].c[0] >> 8 & 0xff, kCmd[i].c[1], kCmd[i].c[2], kCmd[i].c[3],
+			kCmd[i].s ? "stream-off" : "modeset", kCmd[i].what, kCmd[i].ok ? "allowed" : "refused");
+		check(gm_dmub_ok(kCmd[i].s ? &off : &dark, kCmd[i].c) == kCmd[i].ok, what);
+	}
+	/* the head-1 plan is no head-0 one: its pipe-1 writes are refused in the head-0 scope */
+	ref = replay(dir, 1, &lit, false, &r, &bad, &n);
+	snprintf(what, sizeof(what), "replay head-1 plan in the head-0 scope: refused %u writes, DMUB"
+		" %u of %u", ref, bad, n);
+	check(ref != ~0u && ref > 100 && bad >= 3, what);
+	/* head 0 native in the lit scope: classified only, real head-0 modesets are P2b.6 */
+	printf("     head-0 plan native in the head-0 scope (head 1 off), refusals:\n");
+	ref = replay(dir, 0, &lit, true, &r, &bad, &n);
+	snprintf(what, sizeof(what), "replay head-0 plan native in the head-0 scope: %u registers;"
+		" writes: open %u, same %u, trigger %u, shared %u, SMU %u, DMUB %u, refused %u (seq 853:"
+		" AllowZstatesEntry 0x700); DMUB commands %u, refused %u", r.n, r.count[GM_OPEN], r.count[GM_SAME], r.count[GM_TRIGGER],
+		r.count[GM_SHARED], r.count[GM_SMU], r.count[GM_DMUB], ref, n, bad);
+	check(ref == 1 && bad == 0 && n == 4 && r.n == 192, what);
+}
+
 int
 main(int argc, char** argv)
 {
@@ -206,6 +369,7 @@ main(int argc, char** argv)
 	check(len == 256 && rdcn_edid_list(junk, len, RDCN_LIST_EDID, &k, m, 4) == 4 && k.blocks == 1
 		&& k.tmds_khz == 0, "bad CTA checksum: base block only, list capped at max");
 	pattern_cases();
+	gate_cases(dir);
 	check(rdcn_ms_selftest(say), "modeset machine and slots");
 	printf("host selftest: %s (%d failed)\n", sBad == 0 ? "PASS" : "FAIL", sBad);
 	return sBad != 0;

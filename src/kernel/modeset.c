@@ -3,14 +3,16 @@
  *
  * rdcn_modeset (docs/AMDGPU-P2B-PLAN.md 2.3): one machine for both heads.
  *   1 UP, not DEGRADED (decision 15) or DEAD, head not stuck; real modesets
- *     only when allowed and no dry plan ran this boot; one caller at a time
+ *     only for the allowed heads and no dry plan ran this boot; one caller
+ *     at a time
  *   2 sanity and a surface (2.2)         3 validate (DC + DML, no write)
  *   4 the head runs the mode already: done (unless FORCE)
  *   5 fill the slot (VRAM only)          6 commit (new stream; m NULL: stream-off)
  *   7 verify                             8 publish (head 0)
  *   9 on a commit or verify failure, revert once: head 0 a full modeset to
  *     native on the GOP surface, head 1 stream-off; if that fails too head 0
- *     is DEAD (sticky) and head 1 stuck. Returns the original error.
+ *     is DEAD (sticky) and head 1 stuck; head 1 is stuck too when a step saw
+ *     the lit head disturbed (lit_changed). Returns the original error.
  * A dry run (RDCN_MS_DRY) stops after 6, logs a read-only verify of the
  * unchanged hardware and marks the boot planned.
  */
@@ -70,11 +72,13 @@ revert(struct rdcn_ms* ms, int head)
 		h->live = false;
 	else if (head == 0)
 		ms->state = RDCN_MS_DEAD;
-	else
+	if (head == 1 && (!ok || ms->lit_changed))
 		h->stuck = true;
 	o->log("modeset: head %d revert (%s) %s\n", head, head == 0 ? "native on the GOP surface"
 		: "stream-off", ok ? "done" : head == 0 ? "FAILED: DEAD, no more DC calls; reboot"
 		: "FAILED: head 1 stuck, no more head-1 calls");
+	if (ok && h->stuck)
+		o->log("modeset: head 1 stuck: the lit head was disturbed; no more head-1 calls\n");
 }
 
 static status_t
@@ -90,7 +94,7 @@ run(struct rdcn_ms* ms, int head, const dcn_mode* m, uint32 flags)
 	if (ms->state != RDCN_MS_UP || h->stuck)
 		return B_NOT_ALLOWED;
 	/* a dry commit leaves DC's state and the DMUB write pointer ahead of the hardware */
-	if (!dry && (!ms->real || ms->planned))
+	if (!dry && (!(ms->real >> head & 1) || ms->planned))
 		return B_NOT_ALLOWED;
 	if (m == NULL) {
 		/* shortcut: the lit head has no off state until DPMS (P2b.11) */
@@ -158,7 +162,7 @@ static struct {
 	struct rdcn_ms* ms;
 	char seq[32];
 	uint32 n, failMask;
-	bool reenter;
+	bool reenter, litHit;
 	status_t inner;
 } sFake;
 
@@ -190,6 +194,10 @@ fake_fill(void* c, int head, const dcn_mode* m, const dcn_surface* s)
 static status_t
 fake_commit(void* c, int head, const dcn_mode* m, const dcn_surface* s, uint32 f)
 {
+	if (head == 1 && sFake.litHit && !(f & RDCN_STEP_REVERT)) {	/* as host.c's lit check */
+		sFake.ms->lit_changed = true;
+		return fake('C', RDCN_STEP_FAIL);
+	}
 	return fake(f & RDCN_STEP_REVERT ? 'R' : f & RDCN_STEP_DRY ? 'D' : m != NULL ? 'C' : 'c', f);
 }
 
@@ -222,7 +230,7 @@ fake_reset(struct rdcn_ms* ms, bool real)
 	memset(ms, 0, sizeof(*ms));
 	ms->ops = &kFake;
 	ms->state = RDCN_MS_UP;
-	ms->real = real;
+	ms->real = real ? 3 : 0;
 	ms->native = kNative;
 	ms->gop = (dcn_surface){ 0, 7680, 1920, 1080, DCN_FMT_ARGB8888 };
 	ms->head[0].live = true;
@@ -269,8 +277,19 @@ rdcn_ms_selftest(void (*log)(const char* fmt, ...))
 	sFake.reenter = true;
 	CASE(fake_case(&ms, 1, &kX, RDCN_MS_DRY, 0, B_OK, "VFDE", RDCN_MS_UP) && ms.planned
 		&& sFake.inner == B_BUSY);
-	ms.real = true;	/* a dry plan ran: real refused for the rest of the boot */
+	ms.real = 3;	/* a dry plan ran: real refused for the rest of the boot */
 	CASE(fake_case(&ms, 1, &kX, 0, 0, B_NOT_ALLOWED, "", RDCN_MS_UP));
+	fake_reset(&ms, true);	/* this build: head 1 only */
+	ms.real = 1u << 1;
+	CASE(fake_case(&ms, 0, &kX, 0, 0, B_NOT_ALLOWED, "", RDCN_MS_UP));
+	CASE(fake_case(&ms, 1, &kX, 0, 0, B_OK, "VFCY", RDCN_MS_UP) && ms.head[1].live);
+	/* the lit head disturbed by a head-1 commit: stream-off, then stuck */
+	fake_reset(&ms, true);
+	sFake.litHit = true;
+	CASE(fake_case(&ms, 1, &kX, 0, 0, B_ERROR, "VFCRr", RDCN_MS_UP) && !ms.head[1].live
+		&& ms.head[1].stuck);
+	sFake.litHit = false;
+	CASE(fake_case(&ms, 1, NULL, 0, 0, B_NOT_ALLOWED, "", RDCN_MS_UP));
 	/* real path, head 0: success, failure injected at each step, double failures */
 	fake_reset(&ms, true);
 	CASE(fake_case(&ms, 0, &kX, 0, 0, B_OK, "VFCYP", RDCN_MS_UP)

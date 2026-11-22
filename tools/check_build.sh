@@ -83,10 +83,10 @@ missing=$(comm -23 "$T/acc.undef" "$T/rexp")
 [ -z "$missing" ] && ok "undefined radeon_dcn.accelerant: $(wc -l < "$T/acc.undef") symbols, all libroot.so exports" \
 	|| bad "undefined radeon_dcn.accelerant not exported by libroot.so: $missing"
 
-echo "== host selftest (P2b.0: EDID lists, test pattern, modeset machine, slots)"
+echo "== host selftest (P2b.0: EDID lists, test pattern, modeset machine, slots; P2b.3b: GATE_MODESET replay)"
 ${HOSTCC:-cc} -std=gnu11 -O2 -Wall -Wextra -Wno-unused-parameter -Wno-missing-field-initializers \
 	-Wno-sign-compare -Werror -Iinclude -Isrc/kernel tests/host_selftest.c src/kernel/modeset.c \
-	-o "$T/host_selftest" > "$T/hst" 2>&1 && "$T/host_selftest" docs/trace >> "$T/hst" 2>&1
+	src/kernel/gate_modeset.c -o "$T/host_selftest" > "$T/hst" 2>&1 && "$T/host_selftest" docs/trace >> "$T/hst" 2>&1
 r=$?
 grep -E '^(FAIL|     want)|error' "$T/hst"
 [ $r -eq 0 ] && ok "$(tail -n 1 "$T/hst")" || bad "host selftest: $(tail -n 1 "$T/hst")"

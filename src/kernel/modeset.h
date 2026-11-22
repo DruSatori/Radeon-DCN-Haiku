@@ -52,8 +52,9 @@ struct rdcn_ms {
 	void* ctx;
 	int32 busy;
 	int32 state;		/* RDCN_MS_*: DEGRADED = decision 15, DEAD = head 0 revert failed */
-	bool real;		/* real (non-dry) modesets allowed: needs GATE_MODESET (P2b.3b) */
+	uint32 real;		/* bit n: real (non-dry) modesets of head n allowed (GATE_MODESET) */
 	bool planned;		/* a dry commit ran: DC's state and DMUB pointer are ahead of the hardware */
+	bool lit_changed;	/* set by the steps: a head-1 call disturbed the lit head; stuck */
 	uint32 fail[RDCN_HEADS];	/* RDCN_FAIL_* */
 	dcn_mode native;	/* head 0's adopted mode, scanned from the GOP surface */
 	dcn_surface gop;

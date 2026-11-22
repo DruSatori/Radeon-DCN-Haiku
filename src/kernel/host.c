@@ -71,8 +71,10 @@
  * here if app_server has not): validate <head> (the EDID list through DC +
  * DML, no write), plan-modeset <head> <native|off|WxH@Hz> (the head's slot
  * filled with the test pattern, then the full modeset or stream-off under
- * GATE_PLAN). modeset and stream-off are REFUSED in this build: a real
- * modeset needs GATE_MODESET (P2b.3b).
+ * GATE_PLAN). P2b.3b, head 1 only (head 0 real modesets are P2b.6):
+ * modeset 1 <native|WxH@Hz> <s> (1..600) under GATE_MODESET, then a thread
+ * steps the pattern's motion bar and turns head 1 off after <s> s (the
+ * dead-man); stream-off 1.
  * After each: the write trace (refused writes per register) and the state.
  * /dev/misc/radeon_dcn_trace reads back every kept write (trace_read).
  *
@@ -103,6 +105,7 @@ typedef enum bios_type_enum bios_type_enum;
 #include <unistd.h>
 
 #include "../../driver/p1a/p1a_gate.h"
+#include "gate_modeset.h"
 #include "modeset.h"
 #include "rdcn_edid.h"
 #include "rdcn_ioctl.h"
@@ -1847,6 +1850,7 @@ cmd_adopt(int seconds)
  */
 static int32 sRetraceSem = -1;	/* sem_id */
 static int64 sPollNominal;	/* ns; 0: the bring-up's mode. Set by a head-0 modeset (P2b plan 2.3 step 8) */
+static int32 sPollMissed;	/* frames the poller missed since it started (a head-1 commit checks it) */
 static thread_id sVblankThread = -1;
 static int32 sVblankStop;
 
@@ -1950,6 +1954,8 @@ vblank_poller(void* unused)
 			vstats_reset(&w);
 		}
 		bigtime_t wake = next_wake(prevRead, nominal);
+		if (((f - last) & 0xffffff) > 1)
+			atomic_add(&sPollMissed, (int32)(((f - last) & 0xffffff) - 1));
 		prevRead = t;
 		last = f;
 		edge = t;
@@ -2100,8 +2106,11 @@ retrace_selftest(void)
  * link index (shortcut: true on haiku780, plan 1.2; read DC's encoder if a
  * board differs). Byte strides (dcn_3_1_4_offset.h): OTG 0x200, HUBP/HUBPREQ
  * 0x370, ODM 0x40, DIG 0x400, HPD 0x20.
- * shortcut: real modesets are refused in this build (sMs.real false, and
- * ms_commit refuses anything but GATE_PLAN): they need GATE_MODESET (P2b.3b).
+ * Real commits run under GATE_MODESET for the head (gate_modeset.c), head 1
+ * only (sMs.real; ms_commit refuses head 0 too). A pipe other than the head's
+ * is refused at its first write (P2b.3: DPPCLKn_DTO_PARAM, before any DMUB
+ * command), so DC's choice is caught before that pipe is touched; R5 in the
+ * backend then fails the step and the machine turns head 1 off.
  */
 static uint32 sHeadConn[RDCN_HEADS] = { ~0u, ~0u };
 static area_id sSlotArea = -1;
@@ -2149,35 +2158,82 @@ ms_fill(void* c, int head, const dcn_mode* m, const dcn_surface* s)
 	return bad == 0 ? B_OK : B_IO_ERROR;
 }
 
+/* the lit head against its load-time snapshot (DIG FE bit 8 masked, as the samplers) and surface */
+static uint32
+lit_differ(void)
+{
+	uint32 differ = 0;
+	uint64 gop = (uint64)(rd(HUBP0_ADDRESS_HIGH) & 0xffff) << 32 | rd(HUBP0_ADDRESS);
+	for (size_t r = 0; r < sizeof(sSnapRegs) / sizeof(sSnapRegs[0]); r++)
+		differ += ((rd(sSnapRegs[r]) ^ sSnap[r]) & (r == SNAP_FE ? ~FE_STEREOSYNC : ~0u)) != 0;
+	return differ + (gop != gHost.fb_mc_base + sMs.head[0].surf.carve_offset);
+}
+
+/* the lit pipe's sticky underflow flags: OPTC0 bit 10 (bit 0 here), HUBP0 bits 30:28 */
+static uint32
+lit_underflow(void)
+{
+	return (rd(OPTC0_INPUT_GLOBAL_CONTROL) >> 10 & 1) | (rd(HUBP0_DCHUBP_CNTL) >> 28 & 7) << 1;
+}
+
+/*
+ * 2.3 step 6. Dry: GATE_PLAN, classified as GATE_MODESET would. Real (head 1):
+ * GATE_MODESET, then the lit head checked whatever DC returned, also for a
+ * stream-off and the revert: its snapshot, OTG0 frames over the commit at its
+ * rate, no new poller miss, no new underflow. A difference sets lit_changed
+ * and fails the step, so the machine turns head 1 off and marks it stuck.
+ */
 static status_t
 ms_commit(void* c, int head, const dcn_mode* m, const dcn_surface* s, uint32 f)
 {
 	const char* what = m != NULL ? "modeset" : "stream-off";
-	if (!(f & RDCN_STEP_DRY)) {
-		report("modeset: head %d real %s REFUSED: no GATE_MODESET in this build\n", head, what);
+	bool dry = (f & RDCN_STEP_DRY) != 0;
+	const struct rdcn_ms_head* o = &sMs.head[!head];
+	struct gm_scope sc = { head, { sHeadConn[0], sHeadConn[1] }, m != NULL ? m->clock_khz : 0,
+		o->live ? o->mode.clock_khz : 0 };
+	if (!dry && head != 1) {	/* sMs.real has head 1 only; this is the second lock */
+		report("modeset: head %d real %s REFUSED: head 0 is P2b.6\n", head, what);
 		return B_NOT_ALLOWED;
 	}
-	uint32 seq = trace_seq();
-	trace_commit_begin(m != NULL ? m->clock_khz : sLive.m.clock_khz);	/* labels the DMUB words */
-	report("--- plan-modeset head %d %s from write seq %u: gate %d (every write dropped and"
-		" recorded)\n", head, what, seq, GATE_PLAN);
-	gHost.gate = GATE_PLAN;
+	uint32 seq = trace_seq(), f0 = rd(OTG0_FRAME_COUNT) & 0xffffff;
+	uint32 miss0 = atomic_get(&sPollMissed), uf0 = lit_underflow();
+	trace_modeset_begin(&sc);
+	report("--- %s head %d %s from write seq %u: gate %d (%s)\n", dry ? "plan-modeset" : "modeset",
+		head, what, seq, dry ? GATE_PLAN : GATE_MODESET, dry ? "every write dropped and recorded"
+			: "any refusal aborts");
+	if (!dry)
+		sCommitted = true;
+	gHost.gate = dry ? GATE_PLAN : GATE_MODESET;
 	bigtime_t t0 = system_time();
 	status_t st = m != NULL
 		? kBackends[0]->set_mode(sBackend, sHeadConn[head], m, s, DCN_SETMODE_NO_CRC)
 		: kBackends[0]->set_dpms(sBackend, sHeadConn[head], DCN_DPMS_OFF);
 	gHost.gate = GATE_CLOSED;
+	bigtime_t dt = system_time() - t0;
 	uint32 end = trace_seq();
-	report("plan-modeset: head %d %s -> %s after %lld us; writes seq %u..%u in /dev/" TRACE_DEVICE
-		"\n", head, what, strerror(st), (long long)(system_time() - t0), seq, end);
-	if (m != NULL && sPlaneSeq > seq) {
-		sModesetClean = trace_commit_report(seq, sPlaneSeq, "plan-modeset commit part");
-		sModesetClean = trace_commit_report(sPlaneSeq, end, "plan-modeset plane part")
-			&& sModesetClean;
-	} else
-		sModesetClean = trace_commit_report(seq, end, "plan-modeset");
+	report("%s: head %d %s -> %s after %lld us; writes seq %u..%u in /dev/" TRACE_DEVICE "\n",
+		dry ? "plan-modeset" : "modeset", head, what, strerror(st), (long long)dt, seq, end);
+	sModesetClean = dry ? trace_modeset_report(seq, end, "plan-modeset") : trace_modeset_clean();
 	trace_report(seq, false);
-	return st;
+	if (m == NULL && st == B_NO_INIT)
+		st = B_OK;	/* the backend has no stream for the head: off already (a revert) */
+	if (dry)
+		return st;
+	const dcn_mode* l = &sMs.native;
+	uint64 period = (uint64)l->htotal * l->vtotal * 1000 / l->clock_khz;	/* us */
+	uint32 frames = ((rd(OTG0_FRAME_COUNT) & 0xffffff) - f0) & 0xffffff;
+	uint32 want = (uint32)(dt / period), differ = lit_differ(), uf = lit_underflow();
+	uint32 missed = (uint32)(atomic_get(&sPollMissed) - miss0);
+	bool lit = differ == 0 && frames + 1 >= want && frames <= want + 1 && missed == 0
+		&& (uf & ~uf0) == 0;
+	report("modeset: lit head after the head-%d %s: snapshot differs %u, OTG0 %u frames in %lld us"
+		" (want %u +- 1), poller missed %u%s, underflow 0x%x (before 0x%x), gate %s: %s\n", head,
+		what, differ, frames, (long long)dt, want, missed, sVblankThread >= 0 ? ""
+			: " (poller not running)", uf, uf0, sModesetClean ? "clean" : "REFUSED",
+		lit ? "unchanged" : "DISTURBED");
+	if (!lit)
+		sMs.lit_changed = true;
+	return st != B_OK ? st : sModesetClean && lit ? B_OK : B_ERROR;
 }
 
 /* OTGn's timing as optc1_get_hw_timing reads it (dcb_adopt_boot, any OTG) */
@@ -2221,10 +2277,13 @@ ms_verify(void* c, int head, const dcn_mode* m, const dcn_surface* s, uint32 f)
 	uint32 dig = sHeadConn[head] * 0x400, hpd = sHeadConn[head] * 0x20;
 	uint32 ctl = rd(0x14004 + otg), be = rd(0x155c8 + dig);
 	bool ok;
+	uint32 differ = head == 1 ? lit_differ() : 0;
+	if (differ != 0)
+		sMs.lit_changed = true;
 	if (m == NULL) {
-		ok = !(ctl & 1) && !(be & 1);
-		report("verify: head %d off: OTG%d ctl 0x%08x, DIG BE_EN 0x%08x: %s\n", head, head, ctl, be,
-			ok ? "PASS" : "FAIL");
+		ok = !(ctl & 1) && !(be & 1) && differ == 0;
+		report("verify: head %d off: OTG%d ctl 0x%08x, DIG BE_EN 0x%08x, lit snapshot differs %u:"
+			" %s\n", head, head, ctl, be, differ, ok ? "PASS" : "FAIL");
 		return ok ? B_OK : B_ERROR;
 	}
 	dcn_mode hw;
@@ -2240,13 +2299,6 @@ ms_verify(void* c, int head, const dcn_mode* m, const dcn_surface* s, uint32 f)
 	bool rate = (ctl & 1) && rate_ok(otg, m, &frames);
 	/* the gate result means nothing for a dry plan: nothing reached the hardware */
 	bool gate = (f & RDCN_STEP_DRY) || (sModesetClean && trace_dmub_refused() == 0);
-	uint32 differ = 0;
-	if (head == 1) {	/* the lit head as at load (DIG FE bit 8 masked, as the samplers) */
-		uint64 gop = (uint64)(rd(HUBP0_ADDRESS_HIGH) & 0xffff) << 32 | rd(HUBP0_ADDRESS);
-		for (size_t r = 0; r < sizeof(sSnapRegs) / sizeof(sSnapRegs[0]); r++)
-			differ += ((rd(sSnapRegs[r]) ^ sSnap[r]) & (r == SNAP_FE ? ~FE_STEREOSYNC : ~0u)) != 0;
-		differ += gop != gHost.fb_mc_base + sMs.head[0].surf.carve_offset;
-	}
 	ok = timing && rate && addr == mc && inuse == mc && (be & 1) && sense && under == 0 && gate
 		&& differ == 0 && !(f & RDCN_STEP_FAIL);
 	report("verify: head %d: OTG%d %ux%u total %ux%u %s, %u frames in 4.5 periods %s, HUBP%d 0x%llx"
@@ -2284,7 +2336,7 @@ static void
 ms_up(void)
 {
 	sMs.ops = &kMsOps;
-	sMs.real = false;	/* P2b.3b: true once GATE_MODESET exists */
+	sMs.real = 1u << 1;	/* head 1 only: real head-0 modesets are P2b.6 */
 	sMs.native = sLive.m;
 	sMs.gop = sLive.gop;
 	sMs.head[0].live = true;
@@ -2389,18 +2441,101 @@ cmd_validate(int head, const uint8* e, size_t len)
 	return B_OK;
 }
 
-/* validate <head> | plan-modeset <head> <native|off|WxH@Hz> */
+/*
+ * P2b.4 head-1 watch (plan 2.6 L5, 2.10): while head 1 scans the test
+ * pattern, its motion bar moves W/64 px every 100 ms (ping-pong; only the
+ * old and new bar columns of the band are redrawn, about 2 x W/32 x H/8
+ * pixels) for the capture's motion check; at the deadline, stream-off.
+ */
+static thread_id sWatchThread = -1;
+static int32 sWatchStop, sWatchRunning;
+static bigtime_t sWatchDeadline;
+
+static int32
+head1_watch(void* unused)
+{
+	const struct rdcn_ms_head* h = &sMs.head[1];
+	uint32 w = h->surf.width, ht = h->surf.height, pitch = h->surf.pitch_bytes / 4, bw = w / 32;
+	uint32 id = rdcn_pattern_id(w, ht, rdcn_hz(&h->mode)), lo = 8, span = w - 16 - bw, bar = lo;
+	uint32* d = (uint32*)(sSlots + (h->surf.carve_offset - RDCN_SLOT_A));
+	report("head-1 watch: bar %u px every 100 ms; stream-off in %lld s\n", w / 64,
+		(long long)((sWatchDeadline - system_time()) / 1000000));
+	for (uint32 k = 1; atomic_get(&sWatchStop) == 0 && h->live; k++) {
+		if (system_time() >= sWatchDeadline) {
+			status_t st = rdcn_modeset(&sMs, 1, NULL, 0);
+			if (st != B_BUSY) {
+				report("head-1 watch: dead-man stream-off -> %s\n", strerror(st));
+				break;
+			}
+		} else {
+			uint32 x = k * (w / 64) % (2 * span), nb = lo + (x > span ? 2 * span - x : x);
+			for (uint32 y = 13 * ht / 16; y < 15 * ht / 16; y++)
+				for (uint32 i = 0; i < bw; i++) {
+					d[(size_t)y * pitch + bar + i] = rdcn_pattern_px(bar + i, y, w, ht, id, nb);
+					d[(size_t)y * pitch + nb + i] = rdcn_pattern_px(nb + i, y, w, ht, id, nb);
+				}
+			bar = nb;
+		}
+		snooze(100000);
+	}
+	atomic_set(&sWatchRunning, 0);
+	return 0;
+}
+
+/* after a real head-1 modeset: the watch; without it head 1 goes off now */
+static status_t
+watch_start(uint32 seconds)
+{
+	sWatchDeadline = system_time() + seconds * 1000000LL;
+	atomic_set(&sWatchRunning, 1);
+	thread_id t = spawn_kernel_thread(head1_watch, DRIVER_NAME " head1 watch", B_NORMAL_PRIORITY,
+		NULL);
+	status_t st = t < 0 ? t : resume_thread(t);
+	if (st == B_OK) {
+		sWatchThread = t;
+		return B_OK;
+	}
+	atomic_set(&sWatchRunning, 0);
+	report("head-1 watch: not started (%s); stream-off now -> %s\n", strerror(st),
+		strerror(rdcn_modeset(&sMs, 1, NULL, 0)));
+	return st;
+}
+
+/*
+ * validate <head> | plan-modeset <head> <native|off|WxH@Hz>
+ * | modeset 1 <native|WxH@Hz> <s> | stream-off 1
+ */
 static status_t
 cmd_head(const char* cmd)
 {
 	static uint8 e[2048];
 	size_t len = sizeof(e);
-	bool plan = cmd[0] == 'p';
+	bool plan = cmd[0] == 'p', real = cmd[0] == 'm', off = cmd[0] == 's';
 	const char* a = strchr(cmd, ' ') + 1;
 	int head = a[0] - '0';
+	char arg[24];
+	uint32 seconds = 0;
 	dcn_mode m;
-	if ((head != 0 && head != 1) || a[1] != (plan ? ' ' : '\0'))
+	if ((head != 0 && head != 1) || a[1] != (plan || real ? ' ' : '\0'))
 		return B_BAD_VALUE;
+	if (real) {	/* "<mode> <s>": the dead-man turns head 1 off after s seconds */
+		const char* sp = strchr(a + 2, ' ');
+		const char* p = sp != NULL ? sp + 1 : "";
+		seconds = parse_num(&p);
+		if (sp == NULL || sp - (a + 2) >= (int)sizeof(arg) || *p != '\0' || seconds < 1
+			|| seconds > 600)
+			return B_BAD_VALUE;
+		strlcpy(arg, a + 2, sp - (a + 2) + 1);
+	} else
+		strlcpy(arg, off ? "off" : a + 2, sizeof(arg));
+	if ((real || off) && head != 1) {
+		report("%s: REFUSED: real modesets are head 1 only in this build (head 0: P2b.6)\n", cmd);
+		return B_NOT_ALLOWED;
+	}
+	if (real && atomic_get(&sWatchRunning) != 0) {
+		report("%s: refused: head 1 is on with its dead-man armed; stream-off 1 first\n", cmd);
+		return B_BUSY;
+	}
 	if (!sReady) {
 		report("%s: refused: load-time checks failed\n", cmd);
 		return B_NOT_ALLOWED;
@@ -2415,23 +2550,32 @@ cmd_head(const char* cmd)
 		report("%s: head %d has no link with a sink EDID\n", cmd, head);
 		return B_NO_INIT;
 	}
-	if (!plan)
+	if (!plan && !real && !off)
 		return cmd_validate(head, e, len);
-	bool off = strcmp(a + 2, "off") == 0;
-	if (!off && !parse_mode(head, a + 2, e, len, &m)) {
-		report("%s: not a mode (native, off or WxH@Hz in the EDID list or the tables)\n", cmd);
+	off = strcmp(arg, "off") == 0;
+	if ((!off && !parse_mode(head, arg, e, len, &m)) || (real && off)) {
+		report("%s: not a mode (native, off (plan only) or WxH@Hz in the EDID list or the"
+			" tables)\n", cmd);
 		return B_BAD_VALUE;
 	}
-	status_t st = rdcn_modeset(&sMs, head, off ? NULL : &m, RDCN_MS_DRY | RDCN_MS_FORCE);
-	report("plan-modeset: head %d %s -> %s%s\n", head, a + 2, strerror(st), sMs.planned
+	const char* s = plan ? "plan-modeset" : real ? "modeset" : "stream-off";
+	status_t st = rdcn_modeset(&sMs, head, off ? NULL : &m, plan ? RDCN_MS_DRY | RDCN_MS_FORCE : 0);
+	report("%s: head %d %s -> %s%s\n", s, head, arg, strerror(st), plan && sMs.planned
 		? "; DC's state is now ahead of the hardware: real modesets refused until reboot" : "");
-	report_state("plan-modeset");
+	if (real && st == B_OK && sMs.head[1].live)
+		st = watch_start(seconds);
+	report_state(s);
 	return st;
 }
 
 EXPORT void
 uninit_driver(void)
 {
+	if (sWatchThread >= 0) {	/* the head-1 watch's code is in this add-on */
+		status_t r;
+		atomic_set(&sWatchStop, 1);
+		wait_for_thread(sWatchThread, &r);
+	}
 	if (sVblankThread >= 0) {	/* the poller's code is in this add-on */
 		status_t r;
 		atomic_set(&sVblankStop, 1);
@@ -2570,14 +2714,8 @@ rdcn_write(void* cookie, off_t pos, const void* buf, size_t* len)
 		rdcn_ms_selftest(report);
 		return B_OK;
 	}
-	if (strncmp(cmd, "modeset ", 8) == 0 || strncmp(cmd, "stream-off ", 11) == 0) {
-		/* shortcut: no GATE_MODESET before P2b.3b; refused here, in sMs (real false) and ms_commit */
-		report("%s: REFUSED: a real modeset needs GATE_MODESET (P2b.3b); this build only plans"
-			" (plan-modeset)\n", cmd);
-		*len = 0;
-		return B_NOT_ALLOWED;
-	}
-	if (strncmp(cmd, "validate ", 9) == 0 || strncmp(cmd, "plan-modeset ", 13) == 0) {
+	if (strncmp(cmd, "validate ", 9) == 0 || strncmp(cmd, "plan-modeset ", 13) == 0
+		|| strncmp(cmd, "modeset ", 8) == 0 || strncmp(cmd, "stream-off ", 11) == 0) {
 		status_t st = cmd_head(cmd);
 		if (st != B_OK)
 			*len = 0;

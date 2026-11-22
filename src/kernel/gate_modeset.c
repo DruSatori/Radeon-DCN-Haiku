@@ -10,6 +10,7 @@
  *     triggers, or its DLG/TTU/DET/global-sync budget (DC re-budgets a live
  *     pipe when a second one joins: P2b.3 head 1, seq 900-948)
  *   any other instance, HPD (reads only)           same value only
+ *   frontend (head 0 native): its own link and OTG timing  same value only
  *   the shared registers both plans wrote          allowed (DPPCLK_DTO_CTRL:
  *     the other head's bits pinned)
  *   SMU mailbox, DMCUB inbox/GPINT                 the allowlists below
@@ -108,7 +109,10 @@ gm_reg_class(const struct gm_scope* s, uint32 dword, uint32 old, uint32 v, uint3
 		if (b0 > kInst[k].last)
 			continue;	/* between two instances */
 		int owner = kInst[k].kind == K_PIPE ? (int)i : i == s->link[0] ? 0 : i == s->link[1] ? 1 : -1;
-		if (owner == s->head && kInst[k].kind != K_HPD)
+		/* frontend: DIG/PHY/PLL/DIO_LINK, OTG H/V timing and OTG_CONTROL (not 0x13fe8, the trigger) */
+		bool fixed = s->frontend && (kInst[k].kind == K_LINK || (b0 >= 0x13fa8 && b0 <= 0x13fe4)
+			|| b0 == 0x14004);
+		if (owner == s->head && kInst[k].kind != K_HPD && !fixed)
 			return GM_OPEN;
 		/* MPC_OUTn_CSC_MODE bits 8:7 read the current mode */
 		if (((v ^ old) & (b0 == 0x25684 ? 3u : ~0u)) == 0)
@@ -196,6 +200,8 @@ gm_dmub_ok(const struct gm_scope* s, const uint32* c)
 {
 	uint32 hdr = c[0] & 0x3f00ffff, link = s->link[s->head], pll = 0x14 + link;
 	bool on = s->khz != 0;
+	if (s->frontend && (c[0] & 0xff) == 128)
+		return false;
 	if (hdr == (12u << 24 | 128))
 		return on && gm_stream_setup_ok(c, link, s->khz);
 	if (hdr == (16u << 24 | 2 << 8 | 128))

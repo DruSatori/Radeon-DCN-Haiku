@@ -318,6 +318,7 @@ gate_cases(const char* dir)
 	const struct gm_scope dark = { 1, { 0, 1 }, 74250, 148500 };
 	const struct gm_scope off = { 1, { 0, 1 }, 0, 148500 };
 	const struct gm_scope lit = { 0, { 0, 1 }, 148500, 0 };
+	const struct gm_scope fe = { 0, { 0, 1 }, 148500, 0, true };	/* P2b.6: head 0 native */
 	printf("     head-1 plan 1280x720@60 in the head-1 scope, refusals:\n");
 	uint32 ref = replay(dir, 1, &dark, true, &r, &bad, &n);
 	snprintf(what, sizeof(what), "replay head-1 plan 1280x720@60 in the head-1 scope: %u"
@@ -431,7 +432,11 @@ gate_cases(const char* dir)
 	snprintf(what, sizeof(what), "replay head-1 plan in the head-0 scope: refused %u writes, DMUB"
 		" %u of %u", ref, bad, n);
 	check(ref != ~0u && ref > 100 && bad >= 3, what);
-	/* head 0 native in the lit scope: classified only, real head-0 modesets are P2b.6 */
+	/*
+	 * head 0 native in the lit scope. The recorded fixture (0.1.0-4) still holds DC's
+	 * AllowZstatesEntry 0x700 (seq 853), which the gate must keep refusing; 0.1.0-10 keeps DC
+	 * from sending it (dc_backend.c set_mode), and a fresh dry plan becomes the fixture
+	 */
 	printf("     head-0 plan native in the head-0 scope (head 1 off), refusals:\n");
 	ref = replay(dir, 0, &lit, true, &r, &bad, &n);
 	snprintf(what, sizeof(what), "replay head-0 plan native in the head-0 scope: %u registers;"
@@ -439,6 +444,63 @@ gate_cases(const char* dir)
 		" AllowZstatesEntry 0x700); DMUB commands %u, refused %u", r.n, r.count[GM_OPEN], r.count[GM_SAME], r.count[GM_TRIGGER],
 		r.count[GM_SHARED], r.count[GM_SMU], r.count[GM_DMUB], ref, n, bad);
 	check(ref == 1 && bad == 0 && n == 4 && r.n == 192, what);
+	/*
+	 * P2b.6 frontend: the same plan, classified the same but for one write: the same-value
+	 * OTG0 0x13fb8 write is "same", not "open"; the 0x700 is still the one refusal
+	 */
+	static struct gm_replay rf;
+	uint32 badF, nF, refF = replay(dir, 0, &fe, true, &rf, &badF, &nF);
+	snprintf(what, sizeof(what), "replay head-0 plan native in the frontend scope: %u registers;"
+		" writes: open %u, same %u, trigger %u, shared %u, SMU %u, DMUB %u, refused %u; DMUB"
+		" commands %u, refused %u: as the head-0 scope, one open write now same", rf.n, rf.count[GM_OPEN],
+		rf.count[GM_SAME], rf.count[GM_TRIGGER], rf.count[GM_SHARED], rf.count[GM_SMU],
+		rf.count[GM_DMUB], refF, nF, badF);
+	bool sameF = rf.count[GM_SAME] == r.count[GM_SAME] + 1
+		&& rf.count[GM_OPEN] + 1 == r.count[GM_OPEN];
+	for (int c = GM_TRIGGER; c < GM_COUNT; c++)
+		sameF = sameF && rf.count[c] == r.count[c];
+	check(refF == 1 && badF == 0 && nF == 4 && rf.n == 192 && sameF, what);
+	/* frontend mutations: the lit link and OTG0 timing change -> refused; open without the flag */
+	static const struct { uint32 b, v; int want; const char* what; } kFe[] = {
+		{ 0x13fa8, 0x00000897, GM_REFUSED, "OTG0_OTG_H_TOTAL" },
+		{ 0x13fd8, 0x00000000, GM_REFUSED, "OTG0_OTG_V_BLANK_START_END" },
+		{ 0x14004, 0x00000000, GM_REFUSED, "OTG0_OTG_CONTROL (lit OTG off)" },
+		{ 0x1552c, 0x00000001, GM_REFUSED, "DIG0_DIG_FE_CNTL" },
+		{ 0x155c8, 0x00000000, GM_REFUSED, "DIG0_DIG_BE_EN_CNTL" },
+		{ 0x174b4, 0x00000000, GM_REFUSED, "UNIPHYA_LINK_CNTL" },
+		{ 0x00400, 0x00000000, GM_REFUSED, "PHYPLL0_PIXCLK_RESYNC_CNTL" },
+		{ 0x0d448, 0x00000000, GM_REFUSED, "PHYASYMCLK_CLOCK_CNTL" },
+		{ 0x14f10, 0x00000000, GM_REFUSED, "DIO_LINKA_CNTL" },
+		{ 0x13fe8, 0x00000001, GM_OPEN, "OTG0 TRIGA_MANUAL_TRIG (the trigger stays open)" },
+		{ 0x0eb28, 0x00800000, GM_OPEN, "HUBPREQ0 surface address (front end)" },
+		{ 0x24000, 0x0000000f, GM_OPEN, "MPCC0_MPCC_TOP_SEL (front end)" },
+	};
+	for (size_t i = 0; i < sizeof(kFe) / sizeof(kFe[0]); i++) {
+		snprintf(what, sizeof(what), "frontend scope [0x%05x] <- 0x%08x (%s): %s; head-0 scope:"
+			" open", kFe[i].b, kFe[i].v, kFe[i].what, gm_class_name[kFe[i].want]);
+		check(mutate(&rf, &fe, kFe[i].b, kFe[i].v) == kFe[i].want
+			&& mutate(&r, &lit, kFe[i].b, kFe[i].v) == GM_OPEN, what);
+	}
+	check(gm_reg_class(&fe, 0x13fa8 / 4, 0x897, 0x897, 0) == GM_SAME,
+		"frontend scope OTG0_OTG_H_TOTAL: the same value passes");
+	/* frontend: no DMUB VBIOS (128) command at all, the clock notify still allowed */
+	static const struct { uint32 c[5]; bool lit, ok; const char* what; } kFeCmd[] = {
+		{ { 12u << 24 | 128, 0x04020f00, 0x00003a02, 0, 0 }, true, false, "STREAM_SETUP DIG0" },
+		{ { 16u << 24 | 2 << 8 | 128, 0x0016a8c8, 0x00021e14, 0, 0 }, true, false,
+			"SET_PIXEL_CLOCK PLL0 148.5 MHz" },
+		{ { 60u << 24 | 1 << 8 | 128, 0x04020100, 0x00003a02, 0xf6000001, 0 }, true, false,
+			"TRANSMITTER enable UNIPHYA" },
+		{ { 73, 0x0002533c, 0x000247a3, 0x00030d40, 0x000029b1 }, true, true,
+			"NOTIFY_CLOCKS as recorded" },
+	};
+	for (size_t i = 0; i < sizeof(kFeCmd) / sizeof(kFeCmd[0]); i++) {
+		snprintf(what, sizeof(what), "DMUB %u/%u %08x %08x %08x (%s): head-0 scope %s, frontend"
+			" scope %s", kFeCmd[i].c[0] & 0xff, kFeCmd[i].c[0] >> 8 & 0xff, kFeCmd[i].c[1],
+			kFeCmd[i].c[2], kFeCmd[i].c[3], kFeCmd[i].what, kFeCmd[i].lit ? "allowed" : "refused",
+			kFeCmd[i].ok ? "allowed" : "refused");
+		check(gm_dmub_ok(&lit, kFeCmd[i].c) == kFeCmd[i].lit
+			&& gm_dmub_ok(&fe, kFeCmd[i].c) == kFeCmd[i].ok, what);
+	}
 }
 
 int

@@ -17,6 +17,8 @@ struct gm_scope {
 	uint32 link[2];		/* each head's link: its DIG, PHY, HPD and PLL index (haiku780) */
 	uint32 khz;		/* the requested pixel clock; 0: stream-off */
 	uint32 other_khz;	/* the other head's live pixel clock (0: off); the SMU lower bounds */
+	bool frontend;		/* P2b.6 head 0 native: own link and OTG timing same value only,
+				 * no DMUB VBIOS (128) command */
 };
 
 /* allowed first: GM_REFUSED and above abort the stage */

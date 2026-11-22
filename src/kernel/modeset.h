@@ -26,6 +26,8 @@ enum {
 	RDCN_MS_DRY = 1 << 0,	/* commit under GATE_PLAN: every write dropped and recorded */
 	RDCN_MS_FORCE = 1 << 1,	/* a full modeset even when the head already runs the mode */
 };
+/* rdcn_ms.real: head 0 may run modes other than native (P2b.7) */
+enum { RDCN_REAL_HEAD0_ANY = 1 << 2 };
 /* step flags passed to commit / verify */
 enum { RDCN_STEP_DRY = 1 << 0, RDCN_STEP_FAIL = 1 << 1, RDCN_STEP_REVERT = 1 << 2 };
 /* injected failures (settings fail_at modeset[1][-verify]) */
@@ -42,7 +44,7 @@ struct rdcn_ms_ops {
 };
 
 struct rdcn_ms_head {
-	bool live, stuck;	/* stuck: head 1's revert failed; no more calls for it */
+	bool live, stuck;	/* stuck: head 1's revert failed, or head 0 native failed; no more calls */
 	dcn_mode mode;
 	dcn_surface surf;
 };
@@ -52,7 +54,8 @@ struct rdcn_ms {
 	void* ctx;
 	int32 busy;
 	int32 state;		/* RDCN_MS_*: DEGRADED = decision 15, DEAD = head 0 revert failed */
-	uint32 real;		/* bit n: real (non-dry) modesets of head n allowed (GATE_MODESET) */
+	uint32 real;		/* bit n: real (non-dry) modesets of head n allowed (GATE_MODESET);
+				 * head 0 native only unless RDCN_REAL_HEAD0_ANY */
 	bool planned;		/* a dry commit ran: DC's state and DMUB pointer are ahead of the hardware */
 	bool lit_changed;	/* set by the steps: a head-1 call disturbed the lit head; stuck */
 	uint32 fail[RDCN_HEADS];	/* RDCN_FAIL_* */

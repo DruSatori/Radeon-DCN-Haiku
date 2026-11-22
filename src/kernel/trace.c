@@ -209,7 +209,7 @@ static const char* const kClassName[C_COUNT] = { "open (not lit path)", "same va
 static bool sCommitAbort, sDmubVeto, sFeSeen;
 /* a DMUB command was refused under GATE_COMMIT: DC's inbox pointer is ahead of the hardware's */
 static bool sDmubStale;
-static uint32 sFePre, sDmubSent, sDmubRefused, sSmu91;
+static uint32 sFePre, sDmubSent, sDmubRefused, sDmubVbios, sSmu91;
 static uint32 sLitClk;	/* the adopted mode's pixel clock, kHz (trace_commit_begin) */
 static uint32 sPlaneFrom = ~0u;	/* write seq at DCN_STAGE_PLANE; ~0: not reached */
 static uint32 sSeq;	/* writes attempted since load (the trace ring index) */
@@ -278,7 +278,7 @@ trace_commit_begin(uint32 clock_khz)
 {
 	sCommitAbort = sFeSeen = false;
 	sDmubVeto = sDmubStale;	/* never publish after a refusal: the stale commands would run */
-	sDmubSent = sDmubRefused = 0;
+	sDmubSent = sDmubRefused = sDmubVbios = 0;
 	sPlaneFrom = ~0u;
 	sLitClk = clock_khz;
 	sGmActive = false;
@@ -302,6 +302,12 @@ uint32
 trace_dmub_refused(void)
 {
 	return sDmubRefused;
+}
+
+uint32
+trace_dmub_vbios(void)
+{
+	return sDmubVbios;
 }
 
 void
@@ -354,6 +360,7 @@ host_dmub_cmd(void* hp, const uint32* c)
 	sDmubVeto |= !ok;
 	sDmubStale |= !ok && h->gate != GATE_PLAN;
 	*(ok ? &sDmubSent : &sDmubRefused) += 1;
+	sDmubVbios += (c[0] & 0xff) == 128;
 	if (!ok && h->gate == GATE_MODESET)
 		trace_commit_abort("DMUB command refused");
 	report("dmub gate%s: cmd type %u sub_type %u %08x %08x %08x -> %s\n",

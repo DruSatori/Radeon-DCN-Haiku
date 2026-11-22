@@ -77,6 +77,8 @@ void trace_commit_begin(uint32 clock_khz);
 /* DMUB commands refused since trace_commit_begin; after one under GATE_COMMIT the inbox
  * stays closed until reboot */
 uint32 trace_dmub_refused(void);
+/* DMUB VBIOS (type 128) commands since trace_commit_begin, allowed or refused */
+uint32 trace_dmub_vbios(void);
 /* the DMUB allowlist on recorded words and the lit-relative ranges (no GPU access) */
 void trace_selftest(void);
 void trace_commit_abort(const char* why);

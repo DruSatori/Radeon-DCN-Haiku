@@ -71,10 +71,10 @@
  * here if app_server has not): validate <head> (the EDID list through DC +
  * DML, no write), plan-modeset <head> <native|off|WxH@Hz> (the head's slot
  * filled with the test pattern, then the full modeset or stream-off under
- * GATE_PLAN). P2b.3b, head 1 only (head 0 real modesets are P2b.6):
- * modeset 1 <native|WxH@Hz> <s> (1..600) under GATE_MODESET, then a thread
- * steps the pattern's motion bar and turns head 1 off after <s> s (the
- * dead-man); stream-off 1.
+ * GATE_PLAN). P2b.3b: modeset 1 <native|WxH@Hz> <s> (1..600) under
+ * GATE_MODESET, then a thread steps the pattern's motion bar and turns head 1
+ * off after <s> s (the dead-man); stream-off 1. P2b.6: modeset 0 native <s>,
+ * the lit head's front-end rebuild, then <s> s of read-only sampling.
  * After each: the write trace (refused writes per register) and the state.
  * /dev/misc/radeon_dcn_trace reads back every kept write (trace_read).
  *
@@ -2117,9 +2117,9 @@ retrace_selftest(void)
  * link index (shortcut: true on haiku780, plan 1.2; read DC's encoder if a
  * board differs). Byte strides (dcn_3_1_4_offset.h): OTG 0x200, HUBP/HUBPREQ
  * 0x370, ODM 0x40, DIG 0x400, HPD 0x20.
- * Real commits run under GATE_MODESET for the head (gate_modeset.c), head 1
- * only (sMs.real; ms_commit refuses head 0 too). A pipe other than the head's
- * is refused at its first write (P2b.3: DPPCLKn_DTO_PARAM, before any DMUB
+ * Real commits run under GATE_MODESET for the head (gate_modeset.c); head 0
+ * native only (P2b.6, sMs.real), with the scope's frontend flag. A pipe other
+ * than the head's is refused at its first write (P2b.3: DPPCLKn_DTO_PARAM, before any DMUB
  * command), so DC's choice is caught before that pipe is touched; R5 in the
  * backend then fails the step and the machine turns head 1 off.
  */
@@ -2127,10 +2127,32 @@ static uint32 sHeadConn[RDCN_HEADS] = { ~0u, ~0u };
 static area_id sSlotArea = -1;
 static uint8* sSlots;		/* VRAM [8, 56) MiB write-combined, mapped at the first fill */
 static bool sModesetClean;	/* the last commit's gate report */
-/* head 1's flags after the plane add, and when DC cleared them (0: not in this commit) */
+/* the target head's flags after the plane add, and when DC cleared them (0: not in this commit) */
 static struct uflags sUfPlane;
 static uint32 sUfFrames;
 static bigtime_t sUfClearAt;
+static bool sFeFail;	/* the last head-0 native commit's front-end assertions failed */
+
+enum { FE_HOOKS = 4 };
+/*
+ * DC's hook call counts, parsed from the backend dump ("p1d: hook <name> called <n>");
+ * ~0u: not found. shortcut: text parsing of the dump, until the backend ABI exports them
+ */
+static void
+hook_counts(uint32 n[FE_HOOKS])
+{
+	static const char* const kName[FE_HOOKS] = { "enable_stream_timing",
+		"enable_tmds_link_output", "enable_stream", "enable_accelerated_mode" };
+	static char buf[8192];
+	char key[64];
+	if (kBackends[0]->dump(sBackend, buf, sizeof(buf)) != B_OK)
+		buf[0] = '\0';
+	for (int i = 0; i < FE_HOOKS; i++) {
+		snprintf(key, sizeof(key), "p1d: hook %s called ", kName[i]);
+		const char* p = strstr(buf, key);
+		n[i] = p != NULL ? (uint32)strtoul(p + strlen(key), NULL, 10) : ~0u;
+	}
+}
 
 static status_t
 ms_validate(void* c, int head, const dcn_mode* m, const dcn_surface* s)
@@ -2215,11 +2237,13 @@ lit_underflow(void)
 }
 
 /*
- * 2.3 step 6. Dry: GATE_PLAN, classified as GATE_MODESET would. Real (head 1):
+ * 2.3 step 6. Dry: GATE_PLAN, classified as GATE_MODESET would. Real:
  * GATE_MODESET, then the lit head checked whatever DC returned, also for a
  * stream-off and the revert: its snapshot, OTG0 frames over the commit at its
  * rate, no new poller miss, no new underflow. A difference sets lit_changed
  * and fails the step, so the machine turns head 1 off and marks it stuck.
+ * Head 0 native (P2b.6): the frontend scope, the same lit checks, and the
+ * front-end assertions (hook counts, DMUB VBIOS, OTG1/DIG1 off) for the verify.
  */
 static status_t
 ms_commit(void* c, int head, const dcn_mode* m, const dcn_surface* s, uint32 f)
@@ -2227,12 +2251,10 @@ ms_commit(void* c, int head, const dcn_mode* m, const dcn_surface* s, uint32 f)
 	const char* what = m != NULL ? "modeset" : "stream-off";
 	bool dry = (f & RDCN_STEP_DRY) != 0;
 	const struct rdcn_ms_head* o = &sMs.head[!head];
+	/* P2b.6: head 0 at the adopted timing is a front-end rebuild; its link and timing stay */
+	bool fe = head == 0 && m != NULL && memcmp(m, &sMs.native, sizeof(*m)) == 0;
 	struct gm_scope sc = { head, { sHeadConn[0], sHeadConn[1] }, m != NULL ? m->clock_khz : 0,
-		o->live ? o->mode.clock_khz : 0 };
-	if (!dry && head != 1) {	/* sMs.real has head 1 only; this is the second lock */
-		report("modeset: head %d real %s REFUSED: head 0 is P2b.6\n", head, what);
-		return B_NOT_ALLOWED;
-	}
+		o->live ? o->mode.clock_khz : 0, fe };
 	/* before DC: a refusal inside DC would close the DMUB inbox until reboot */
 	if (!dry && (f & RDCN_STEP_FAIL)) {
 		report("modeset: head %d %s: fail_at modeset%d (driver settings): B_ERROR before DC, no"
@@ -2240,7 +2262,9 @@ ms_commit(void* c, int head, const dcn_mode* m, const dcn_surface* s, uint32 f)
 		return B_ERROR;
 	}
 	uint32 seq = trace_seq(), f0 = rd(OTG0_FRAME_COUNT) & 0xffffff;
-	uint32 miss0 = atomic_get(&sPollMissed), uf0 = lit_underflow();
+	uint32 miss0 = atomic_get(&sPollMissed), uf0 = lit_underflow(), hk0[FE_HOOKS];
+	if (fe)
+		hook_counts(hk0);
 	trace_modeset_begin(&sc);
 	report("--- %s head %d %s from write seq %u: gate %d (%s)\n", dry ? "plan-modeset" : "modeset",
 		head, what, seq, dry ? GATE_PLAN : GATE_MODESET, dry ? "every write dropped and recorded"
@@ -2249,17 +2273,21 @@ ms_commit(void* c, int head, const dcn_mode* m, const dcn_surface* s, uint32 f)
 		sCommitted = true;
 	gHost.gate = dry ? GATE_PLAN : GATE_MODESET;
 	bigtime_t t0 = system_time();
-	/* head 1 only: the lit head's flags are never cleared; own pipe, so GM_OPEN */
-	bool clr = !dry && head == 1 && m != NULL;
+	/*
+	 * the stage's own pipe only (crtc == sc.head, GM_OPEN): head 1, or head 0 in its own real
+	 * modeset; the other head's flags are never cleared
+	 */
+	bool clr = !dry && m != NULL;
+	uint32 crtc = (uint32)sc.head, otg = crtc * 0x200;
 	sUfClearAt = 0;
 	if (clr) {	/* a flag left by an earlier run would hide whether this one underflows */
-		struct uflags u = head_flags(1);
-		report("modeset: head 1 underflow before commit: " UF_FMT "%s\n", UF_ARGS(u),
+		struct uflags u = head_flags(crtc);
+		report("modeset: head %u underflow before commit: " UF_FMT "%s\n", crtc, UF_ARGS(u),
 			UF_CODE(u) != 0 ? ", stale: DC clears it" : "");
 		if (UF_CODE(u) != 0) {
-			status_t cs = kBackends[0]->clear_underflow(sBackend, 1);
-			u = head_flags(1);
-			report("modeset: head 1 underflow clear before commit -> %s: " UF_FMT "\n",
+			status_t cs = kBackends[0]->clear_underflow(sBackend, crtc);
+			u = head_flags(crtc);
+			report("modeset: head %u underflow clear before commit -> %s: " UF_FMT "\n", crtc,
 				strerror(cs), UF_ARGS(u));
 		}
 	}
@@ -2267,16 +2295,16 @@ ms_commit(void* c, int head, const dcn_mode* m, const dcn_surface* s, uint32 f)
 		? kBackends[0]->set_mode(sBackend, sHeadConn[head], m, s, DCN_SETMODE_NO_CRC)
 		: kBackends[0]->set_dpms(sBackend, sHeadConn[head], DCN_DPMS_OFF);
 	if (clr && st == B_OK) {	/* a start-up one-shot is cleared here; the verify re-reads */
-		uint32 f0 = rd(OTG0_FRAME_COUNT + 0x200) & 0xffffff;
+		uint32 f0 = rd(OTG0_FRAME_COUNT + otg) & 0xffffff;
 		bigtime_t end = system_time() + 100000;
-		while ((sUfFrames = ((rd(OTG0_FRAME_COUNT + 0x200) & 0xffffff) - f0) & 0xffffff) < 2
+		while ((sUfFrames = ((rd(OTG0_FRAME_COUNT + otg) & 0xffffff) - f0) & 0xffffff) < 2
 			&& system_time() < end)
 			snooze(250);
-		sUfPlane = head_flags(1);
-		status_t cs = kBackends[0]->clear_underflow(sBackend, 1);
+		sUfPlane = head_flags(crtc);
+		status_t cs = kBackends[0]->clear_underflow(sBackend, crtc);
 		sUfClearAt = system_time();
-		report("modeset: head 1 underflow after plane + %u frames: " UF_FMT "; DC clear -> %s\n",
-			sUfFrames, UF_ARGS(sUfPlane), strerror(cs));
+		report("modeset: head %u underflow after plane + %u frames: " UF_FMT "; DC clear -> %s\n",
+			crtc, sUfFrames, UF_ARGS(sUfPlane), strerror(cs));
 	}
 	gHost.gate = GATE_CLOSED;
 	bigtime_t dt = system_time() - t0;
@@ -2294,6 +2322,23 @@ ms_commit(void* c, int head, const dcn_mode* m, const dcn_surface* s, uint32 f)
 	uint32 frames = ((rd(OTG0_FRAME_COUNT) & 0xffffff) - f0) & 0xffffff;
 	uint32 want = (uint32)(dt / period), differ = lit_differ(), uf = lit_underflow();
 	uint32 missed = (uint32)(atomic_get(&sPollMissed) - miss0);
+	sFeFail = false;
+	if (fe) {	/* decision 19: a front-end rebuild calls none of these; OTG1 and DIG1 stay off */
+		uint32 hk[FE_HOOKS], bad = 0, unknown = 0, dig1 = sHeadConn[1] != ~0u ? sHeadConn[1]
+			: sHeadConn[0] != 1 ? 1 : 0;
+		hook_counts(hk);
+		for (int i = 0; i < FE_HOOKS; i++) {
+			unknown += hk0[i] == ~0u || hk[i] == ~0u;
+			bad += hk[i] != hk0[i];
+		}
+		uint32 otg1 = rd(0x14004 + 0x200), be1 = rd(0x155c8 + dig1 * 0x400), vb = trace_dmub_vbios();
+		sFeFail = bad + unknown != 0 || vb != 0 || (otg1 & 1) || (be1 & 1);
+		report("modeset: head 0 front-end assertions: hook deltas enable_stream_timing %d"
+			" enable_tmds_link_output %d enable_stream %d enable_accelerated_mode %d (unknown %u),"
+			" DMUB VBIOS (128) commands %u, OTG1 ctl 0x%08x, DIG%u BE_EN 0x%08x: %s\n",
+			(int)(hk[0] - hk0[0]), (int)(hk[1] - hk0[1]), (int)(hk[2] - hk0[2]),
+			(int)(hk[3] - hk0[3]), unknown, vb, otg1, dig1, be1, sFeFail ? "FAIL" : "PASS");
+	}
 	bool lit = differ == 0 && frames + 1 >= want && frames <= want + 1 && missed == 0
 		&& (uf & ~uf0) == 0;
 	report("modeset: lit head after the head-%d %s: snapshot differs %u, OTG0 %u frames in %lld us"
@@ -2348,6 +2393,8 @@ ms_verify(void* c, int head, const dcn_mode* m, const dcn_surface* s, uint32 f)
 	uint32 ctl = rd(0x14004 + otg), be = rd(0x155c8 + dig);
 	bool ok;
 	uint32 differ = head == 1 ? lit_differ() : 0;
+	/* a native head-0 revert is this re-read alone: the assertions belong to the first verify */
+	bool fe = head == 0 && !(f & (RDCN_STEP_DRY | RDCN_STEP_REVERT)) && sFeFail;
 	if (differ != 0)
 		sMs.lit_changed = true;
 	if (m == NULL) {
@@ -2363,7 +2410,7 @@ ms_verify(void* c, int head, const dcn_mode* m, const dcn_surface* s, uint32 f)
 	uint64 inuse = (uint64)(rd(HUBP0_EARLIEST_INUSE_HIGH + hubp) & 0xffff) << 32
 		| rd(HUBP0_EARLIEST_INUSE + hubp);
 	uint32 sense = rd(0x14f50 + hpd) >> 1 & 1, frames = 0;
-	bool cleared = head == 1 && sUfClearAt != 0;
+	bool cleared = sUfClearAt != 0;	/* by this head's commit (every commit resets it) */
 	if (cleared && sUfClearAt + 100000 > system_time())
 		snooze(sUfClearAt + 100000 - system_time());
 	struct uflags u = head_flags(head);
@@ -2377,14 +2424,15 @@ ms_verify(void* c, int head, const dcn_mode* m, const dcn_surface* s, uint32 f)
 	/* the gate result means nothing for a dry plan: nothing reached the hardware */
 	bool gate = (f & RDCN_STEP_DRY) || (sModesetClean && trace_dmub_refused() == 0);
 	ok = timing && rate && addr == mc && inuse == mc && (be & 1) && sense && under == 0 && gate
-		&& differ == 0 && !(f & RDCN_STEP_FAIL);
+		&& differ == 0 && !fe && !(f & RDCN_STEP_FAIL);
 	report("verify: head %d: OTG%d %ux%u total %ux%u %s, %u frames in 4.5 periods %s, HUBP%d 0x%llx"
 		" inuse 0x%llx (want 0x%llx), DIG BE_EN 0x%08x, HPD sense %u, underflow 0x%x, gate %s, lit"
 		" snapshot differs %u, underflow %s" UF_FMT "%s: %s\n", head, head, hw.hdisplay,
 		hw.vdisplay, hw.htotal, hw.vtotal, timing ? "as requested" : "NOT the request", frames,
 		rate ? "ok" : "BAD", head, (unsigned long long)addr, (unsigned long long)inuse,
 		(unsigned long long)mc, be, sense, under, gate ? "clean" : "REFUSED", differ, ufs,
-		UF_ARGS(u), f & RDCN_STEP_FAIL ? ", fail_at modeset-verify" : "", ok ? "PASS" : "FAIL");
+		UF_ARGS(u), f & RDCN_STEP_FAIL ? ", fail_at modeset-verify" : fe
+			? ", front-end assertions FAILED" : "", ok ? "PASS" : "FAIL");
 	return ok ? B_OK : B_ERROR;
 }
 
@@ -2413,7 +2461,7 @@ static void
 ms_up(void)
 {
 	sMs.ops = &kMsOps;
-	sMs.real = 1u << 1;	/* head 1 only: real head-0 modesets are P2b.6 */
+	sMs.real = 3;	/* head 0 native only (P2b.6; other modes P2b.7), head 1 any */
 	sMs.native = sLive.m;
 	sMs.gop = sLive.gop;
 	sMs.head[0].live = true;
@@ -2657,8 +2705,28 @@ watch_start(uint32 seconds)
 }
 
 /*
+ * P2b.6 hold after a real head-0 modeset (no head-0 dead-man): the P1c.2b sampler,
+ * read-only (plane false: no flip_status, no revert), on the surface verify passed,
+ * then the lit head's underflow flags and the poller's misses over the hold. Reported only.
+ */
+static void
+head0_hold(uint32 seconds)
+{
+	uint32 miss0 = atomic_get(&sPollMissed);
+	bool ok = sample_lit_path("modeset 0 hold", (int)seconds,
+		gHost.fb_mc_base + sMs.head[0].surf.carve_offset, false);
+	struct uflags u = head_flags(0);
+	uint32 missed = (uint32)(atomic_get(&sPollMissed) - miss0);
+	report("modeset 0 hold: %u s: sampler %s, underflow " UF_FMT ", poller missed %u%s: %s\n",
+		seconds, ok ? "PASS" : "FAIL", UF_ARGS(u), missed, sVblankThread >= 0 ? ""
+			: " (poller not running)", ok && UF_CODE(u) == 0 && missed == 0 ? "PASS" : "FAIL");
+}
+
+/*
  * validate <head> | plan-modeset <head> <native|off|WxH@Hz>
- * | modeset 1 <native|WxH@Hz> <s> | stream-off 1
+ * | modeset 1 <native|WxH@Hz> <s> | modeset 0 native <s> | stream-off 1
+ * Head 0 (P2b.6): FORCE, or the live native mode is a no-op; after success the
+ * lit path is sampled for s seconds (a hold: nothing happens at its end).
  */
 static status_t
 cmd_head(const char* cmd)
@@ -2683,8 +2751,8 @@ cmd_head(const char* cmd)
 		strlcpy(arg, a + 2, sp - (a + 2) + 1);
 	} else
 		strlcpy(arg, off ? "off" : a + 2, sizeof(arg));
-	if ((real || off) && head != 1) {
-		report("%s: REFUSED: real modesets are head 1 only in this build (head 0: P2b.6)\n", cmd);
+	if (off && head != 1) {	/* the machine refuses other head-0 modes (P2b.7) */
+		report("%s: REFUSED: the lit head has no stream-off (DPMS, P2b.11)\n", cmd);
 		return B_NOT_ALLOWED;
 	}
 	if (real && atomic_get(&sWatchRunning) != 0) {
@@ -2714,11 +2782,14 @@ cmd_head(const char* cmd)
 		return B_BAD_VALUE;
 	}
 	const char* s = plan ? "plan-modeset" : real ? "modeset" : "stream-off";
-	status_t st = rdcn_modeset(&sMs, head, off ? NULL : &m, plan ? RDCN_MS_DRY | RDCN_MS_FORCE : 0);
+	status_t st = rdcn_modeset(&sMs, head, off ? NULL : &m, plan ? RDCN_MS_DRY | RDCN_MS_FORCE
+		: real && head == 0 ? RDCN_MS_FORCE : 0);
 	report("%s: head %d %s -> %s%s\n", s, head, arg, strerror(st), plan && sMs.planned
 		? "; DC's state is now ahead of the hardware: real modesets refused until reboot" : "");
-	if (real && st == B_OK && sMs.head[1].live)
+	if (real && st == B_OK && head == 1 && sMs.head[1].live)
 		st = watch_start(seconds);
+	if (real && st == B_OK && head == 0)
+		head0_hold(seconds);
 	report_state(s);
 	return st;
 }

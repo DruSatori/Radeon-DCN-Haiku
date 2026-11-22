@@ -886,6 +886,17 @@ static void do_set_mode(void *arg)
 		list[cp.stream_count++] = other->stream;
 	cp.streams = list;
 	cp.power_source = DC_POWER_SOURCE_AC;
+	/*
+	 * P2b.6 (decision 1b): this commit's no-plane context makes DC's optimize_bandwidth send
+	 * AllowZstatesEntry 0x700 (decide_zstate_support: 0 planes -> ALLOW), which the gate
+	 * refuses. "Already allowed" makes dcn314_update_clocks skip it; the plane add then sends
+	 * DISALLOW (0x15/0). shortcut: a faked DC soft state, until Z-states are supported
+	 */
+	if (h == 0 && !(c->flags & DCN_SETMODE_ADOPT) && dc->clk_mgr != NULL) {
+		sOps->log("set_mode: head 0: clk_mgr zstate %d -> ALLOW (soft state only: no"
+			" AllowZstatesEntry 0x700 from the no-plane commit)\n", dc->clk_mgr->clks.zstate_support);
+		dc->clk_mgr->clks.zstate_support = DCN_ZSTATE_SUPPORT_ALLOW;
+	}
 	t0 = sOps->now_ns();
 	sAdopting = (c->flags & DCN_SETMODE_ADOPT) != 0;
 	r = dc_commit_streams(dc, &cp);

@@ -1191,6 +1191,34 @@ static status_t dcb_set_dpms(struct dcn_backend *b, uint32 conn, uint32 mode)
 }
 
 /* later */
+/* pipe crtc: optc1_clear_optc_underflow and hubp2_clear_underflow on DCN 3.1.4 */
+static void do_clear_underflow(void *arg)
+{
+	struct mcall *c = arg;
+	const struct resource_pool *rp = c->b->dc->res_pool;
+	struct timing_generator *tg;
+	struct hubp *hubp;
+
+	c->st = B_BAD_INDEX;
+	if (c->crtc >= rp->timing_generator_count || c->crtc >= rp->pipe_count)
+		return;
+	tg = rp->timing_generators[c->crtc];
+	hubp = rp->hubps[c->crtc];
+	c->st = B_UNSUPPORTED;
+	if (tg->funcs->clear_optc_underflow == NULL || hubp->funcs->hubp_clear_underflow == NULL)
+		return;
+	tg->funcs->clear_optc_underflow(tg);
+	hubp->funcs->hubp_clear_underflow(hubp);
+	c->st = B_OK;
+}
+
+static status_t dcb_clear_underflow(struct dcn_backend *b, uint32 crtc)
+{
+	struct mcall c = { .crtc = crtc };
+
+	return on_worker(b, do_clear_underflow, &c);
+}
+
 static status_t dcb_set_backlight(struct dcn_backend *b, uint32 conn, uint32 level)
 {
 	return B_UNSUPPORTED;
@@ -1231,4 +1259,5 @@ const dcn_backend_ops dcn_backend_dc = {
 	.suspend = dcb_suspend,
 	.resume = dcb_resume,
 	.dump = dcb_dump,
+	.clear_underflow = dcb_clear_underflow,
 };

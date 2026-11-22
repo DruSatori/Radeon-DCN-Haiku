@@ -2124,6 +2124,10 @@ static uint32 sHeadConn[RDCN_HEADS] = { ~0u, ~0u };
 static area_id sSlotArea = -1;
 static uint8* sSlots;		/* VRAM [8, 56) MiB write-combined, mapped at the first fill */
 static bool sModesetClean;	/* the last commit's gate report */
+/* head 1's flags after the plane add, and when DC cleared them (0: not in this commit) */
+static struct uflags sUfPlane;
+static uint32 sUfFrames;
+static bigtime_t sUfClearAt;
 
 static status_t
 ms_validate(void* c, int head, const dcn_mode* m, const dcn_surface* s)
@@ -2177,12 +2181,28 @@ lit_differ(void)
 	return differ + (gop != gHost.fb_mc_base + sMs.head[0].surf.carve_offset);
 }
 
-/* a pipe's sticky underflow flags: OPTCn bit 10 (bit 0 here), HUBPn bits 30:28 */
+/* a pipe's sticky underflow flags: OPTCn bit 10, HUBPn bits 30:28, and the raw registers */
+struct uflags { uint32 head, optc, hubp, ro, rh; };
+#define UF_FMT		"optc %u hubp %u (raw 0x%x=0x%08x, 0x%x=0x%08x)"
+#define UF_ARGS(u)	(u).optc, (u).hubp, OPTC0_INPUT_GLOBAL_CONTROL + (u).head * 0x40, (u).ro, \
+	HUBP0_DCHUBP_CNTL + (u).head * 0x370, (u).rh
+#define UF_CODE(u)	((u).optc | (u).hubp << 1)	/* OPTC bit 0, HUBP bits 3:1 */
+
+static struct uflags
+head_flags(uint32 head)
+{
+	struct uflags u = { head, 0, 0, rd(OPTC0_INPUT_GLOBAL_CONTROL + head * 0x40),
+		rd(HUBP0_DCHUBP_CNTL + head * 0x370) };
+	u.optc = u.ro >> 10 & 1;
+	u.hubp = u.rh >> 28 & 7;
+	return u;
+}
+
 static uint32
 head_underflow(uint32 head)
 {
-	return (rd(OPTC0_INPUT_GLOBAL_CONTROL + head * 0x40) >> 10 & 1)
-		| (rd(HUBP0_DCHUBP_CNTL + head * 0x370) >> 28 & 7) << 1;
+	struct uflags u = head_flags(head);
+	return UF_CODE(u);
 }
 
 static uint32
@@ -2226,9 +2246,35 @@ ms_commit(void* c, int head, const dcn_mode* m, const dcn_surface* s, uint32 f)
 		sCommitted = true;
 	gHost.gate = dry ? GATE_PLAN : GATE_MODESET;
 	bigtime_t t0 = system_time();
+	/* head 1 only: the lit head's flags are never cleared; own pipe, so GM_OPEN */
+	bool clr = !dry && head == 1 && m != NULL;
+	sUfClearAt = 0;
+	if (clr) {	/* a flag left by an earlier run would hide whether this one underflows */
+		struct uflags u = head_flags(1);
+		report("modeset: head 1 underflow before commit: " UF_FMT "%s\n", UF_ARGS(u),
+			UF_CODE(u) != 0 ? ", stale: DC clears it" : "");
+		if (UF_CODE(u) != 0) {
+			status_t cs = kBackends[0]->clear_underflow(sBackend, 1);
+			u = head_flags(1);
+			report("modeset: head 1 underflow clear before commit -> %s: " UF_FMT "\n",
+				strerror(cs), UF_ARGS(u));
+		}
+	}
 	status_t st = m != NULL
 		? kBackends[0]->set_mode(sBackend, sHeadConn[head], m, s, DCN_SETMODE_NO_CRC)
 		: kBackends[0]->set_dpms(sBackend, sHeadConn[head], DCN_DPMS_OFF);
+	if (clr && st == B_OK) {	/* a start-up one-shot is cleared here; the verify re-reads */
+		uint32 f0 = rd(OTG0_FRAME_COUNT + 0x200) & 0xffffff;
+		bigtime_t end = system_time() + 100000;
+		while ((sUfFrames = ((rd(OTG0_FRAME_COUNT + 0x200) & 0xffffff) - f0) & 0xffffff) < 2
+			&& system_time() < end)
+			snooze(250);
+		sUfPlane = head_flags(1);
+		status_t cs = kBackends[0]->clear_underflow(sBackend, 1);
+		sUfClearAt = system_time();
+		report("modeset: head 1 underflow after plane + %u frames: " UF_FMT "; DC clear -> %s\n",
+			sUfFrames, UF_ARGS(sUfPlane), strerror(cs));
+	}
 	gHost.gate = GATE_CLOSED;
 	bigtime_t dt = system_time() - t0;
 	uint32 end = trace_seq();
@@ -2294,7 +2340,7 @@ rate_ok(uint32 otg, const dcn_mode* m, uint32* frames)
 static status_t
 ms_verify(void* c, int head, const dcn_mode* m, const dcn_surface* s, uint32 f)
 {
-	uint32 otg = head * 0x200, hubp = head * 0x370, odm = head * 0x40;
+	uint32 otg = head * 0x200, hubp = head * 0x370;
 	uint32 dig = sHeadConn[head] * 0x400, hpd = sHeadConn[head] * 0x20;
 	uint32 ctl = rd(0x14004 + otg), be = rd(0x155c8 + dig);
 	bool ok;
@@ -2314,8 +2360,15 @@ ms_verify(void* c, int head, const dcn_mode* m, const dcn_surface* s, uint32 f)
 	uint64 inuse = (uint64)(rd(HUBP0_EARLIEST_INUSE_HIGH + hubp) & 0xffff) << 32
 		| rd(HUBP0_EARLIEST_INUSE + hubp);
 	uint32 sense = rd(0x14f50 + hpd) >> 1 & 1, frames = 0;
-	uint32 under = (rd(OPTC0_INPUT_GLOBAL_CONTROL + odm) >> 10 & 1)
-		| (rd(HUBP0_DCHUBP_CNTL + hubp) >> 28 & 7);
+	bool cleared = head == 1 && sUfClearAt != 0;
+	if (cleared && sUfClearAt + 100000 > system_time())
+		snooze(sUfClearAt + 100000 - system_time());
+	struct uflags u = head_flags(head);
+	uint32 under = UF_CODE(u);
+	char ufs[128] = "";
+	if (cleared)
+		snprintf(ufs, sizeof(ufs), "after plane + %u frames " UF_FMT ", 100 ms after DC clear ",
+			sUfFrames, UF_ARGS(sUfPlane));
 	bool timing = same_geometry(&hw, m) && (hw.flags & 3) == (m->flags & 3);
 	bool rate = (ctl & 1) && rate_ok(otg, m, &frames);
 	/* the gate result means nothing for a dry plan: nothing reached the hardware */
@@ -2324,11 +2377,11 @@ ms_verify(void* c, int head, const dcn_mode* m, const dcn_surface* s, uint32 f)
 		&& differ == 0 && !(f & RDCN_STEP_FAIL);
 	report("verify: head %d: OTG%d %ux%u total %ux%u %s, %u frames in 4.5 periods %s, HUBP%d 0x%llx"
 		" inuse 0x%llx (want 0x%llx), DIG BE_EN 0x%08x, HPD sense %u, underflow 0x%x, gate %s, lit"
-		" snapshot differs %u%s: %s\n", head, head, hw.hdisplay, hw.vdisplay, hw.htotal, hw.vtotal,
-		timing ? "as requested" : "NOT the request", frames, rate ? "ok" : "BAD", head,
-		(unsigned long long)addr, (unsigned long long)inuse, (unsigned long long)mc, be, sense, under,
-		gate ? "clean" : "REFUSED", differ, f & RDCN_STEP_FAIL ? ", fail_at modeset-verify" : "",
-		ok ? "PASS" : "FAIL");
+		" snapshot differs %u, underflow %s" UF_FMT "%s: %s\n", head, head, hw.hdisplay,
+		hw.vdisplay, hw.htotal, hw.vtotal, timing ? "as requested" : "NOT the request", frames,
+		rate ? "ok" : "BAD", head, (unsigned long long)addr, (unsigned long long)inuse,
+		(unsigned long long)mc, be, sense, under, gate ? "clean" : "REFUSED", differ, ufs,
+		UF_ARGS(u), f & RDCN_STEP_FAIL ? ", fail_at modeset-verify" : "", ok ? "PASS" : "FAIL");
 	return ok ? B_OK : B_ERROR;
 }
 
@@ -2472,6 +2525,33 @@ static thread_id sWatchThread = -1;
 static int32 sWatchStop, sWatchRunning;
 static bigtime_t sWatchDeadline;
 
+/*
+ * The watch's re-arm: DC clears head 1's flags under GATE_MODESET for head 1,
+ * holding the modeset machine so no commit runs meanwhile. B_BUSY: a modeset or
+ * stream-off holds it, or head 1 went off; B_NOT_ALLOWED: the gate refused a write.
+ */
+static status_t
+watch_clear(void)
+{
+	if (__atomic_exchange_n(&sMs.busy, 1, __ATOMIC_ACQUIRE) != 0)
+		return B_BUSY;
+	if (!sMs.head[1].live) {	/* a stream-off ran since the sample */
+		__atomic_store_n(&sMs.busy, 0, __ATOMIC_RELEASE);
+		return B_BUSY;
+	}
+	const struct rdcn_ms_head* o = &sMs.head[0];
+	struct gm_scope sc = { 1, { sHeadConn[0], sHeadConn[1] }, sMs.head[1].mode.clock_khz,
+		o->live ? o->mode.clock_khz : 0 };
+	trace_modeset_begin(&sc);
+	gHost.gate = GATE_MODESET;
+	status_t st = kBackends[0]->clear_underflow(sBackend, 1);
+	gHost.gate = GATE_CLOSED;
+	if (st == B_OK && !trace_modeset_clean())
+		st = B_NOT_ALLOWED;
+	__atomic_store_n(&sMs.busy, 0, __ATOMIC_RELEASE);
+	return st;
+}
+
 /* OTG1's frame count at its next edge and when it was seen (250 us polls, up to 50 ms) */
 static uint32
 otg1_edge(bigtime_t* t)
@@ -2491,7 +2571,8 @@ head1_watch(void* unused)
 	uint32 w = h->surf.width, ht = h->surf.height, pitch = h->surf.pitch_bytes / 4, bw = w / 32;
 	uint32 id = rdcn_pattern_id(w, ht, rdcn_hz(&h->mode)), lo = 8, span = w - 16 - bw, bar = lo;
 	uint32* d = (uint32*)(sSlots + (h->surf.carve_offset - RDCN_SLOT_A));
-	uint32 nominal = rdcn_mhz(&h->mode), uf = 0, ufSamples = 0, samples = 0;
+	uint32 nominal = rdcn_mhz(&h->mode), uf = 0, ufSamples = 0, samples = 0, rearmed = 0, busy = 0;
+	status_t rearm = B_OK;	/* any other result stops the re-arms */
 	bool deadman = false;
 	report("head-1 watch: bar %u px every 100 ms; stream-off in %lld s\n", w / 64,
 		(long long)((sWatchDeadline - system_time()) / 1000000));
@@ -2505,13 +2586,23 @@ head1_watch(void* unused)
 					: "BAD", frames, (long long)(r1 - r0), nominal / 1000, nominal % 1000);
 		}
 		if (k % 10 == 0) {
-			uint32 u = head_underflow(1);
+			struct uflags u = head_flags(1);
 			samples++;
-			ufSamples += u != 0;
-			if (u & ~uf)
-				report("head-1 watch: head 1 underflow 0x%x (OPTC1 bit 0, HUBP1 3:1) at sample %u\n",
-					u, samples);
-			uf |= u;
+			if (UF_CODE(u) != 0) {
+				ufSamples++;
+				if ((UF_CODE(u) & ~uf) != 0)
+					report("head-1 watch: head 1 underflow " UF_FMT " at sample %u\n", UF_ARGS(u),
+						samples);
+				uf |= UF_CODE(u);
+				if (rearm == B_OK || rearm == B_BUSY) {
+					rearm = watch_clear();
+					rearmed += rearm == B_OK;
+					busy += rearm == B_BUSY;
+					if (rearm != B_OK && rearm != B_BUSY)
+						report("head-1 watch: DC clear at sample %u -> %s; no more re-arms\n",
+							samples, strerror(rearm));
+				}
+			}
 		}
 		if (system_time() >= sWatchDeadline) {
 			status_t st = rdcn_modeset(&sMs, 1, NULL, 0);
@@ -2533,8 +2624,10 @@ head1_watch(void* unused)
 	}
 	if (r1 == 0)
 		report("head-1 watch: head 1 rate not measured (on for less than 2 s)\n");
-	report("head-1 watch: head 1 underflow in %u of %u samples (flags 0x%x)\n", ufSamples, samples,
-		uf);
+	report("head-1 watch: head 1 underflow in %u of %u samples (flags 0x%x, OPTC1 bit 0, HUBP1 3:1);"
+		" a sample counts a fresh underflow in the second before it: DC re-cleared the flags after"
+		" each flagged sample (re-armed %u, machine busy %u%s)\n", ufSamples, samples, uf, rearmed,
+		busy, rearm == B_OK || rearm == B_BUSY ? "" : ", re-arms stopped");
 	if (deadman)	/* "stream-off 1" reports its own state */
 		report_state("head-1 watch");
 	atomic_set(&sWatchRunning, 0);

@@ -352,6 +352,23 @@ gate_cases(const char* dir)
 			kMut[i].v, kMut[i].what);
 		check(mutate(&r, &dark, kMut[i].b, kMut[i].v) == GM_REFUSED, what);
 	}
+	/*
+	 * P2b.5 underflow clears (optc1_clear_optc_underflow: OPTC_UNDERFLOW_CLEAR bit 12,
+	 * hubp2_clear_underflow: HUBP_UNDERFLOW_CLEAR bit 31) in the head-1 scope: head 1's own
+	 * pipe is open; the lit OPTC0 is refused, but the lit HUBP0 clear passes as budget
+	 * (blank/VTG bits unchanged), so only the host's crtc 1 keeps head 0's flags
+	 */
+	static const struct { uint32 b, old, v; int want; const char* what; } kClr[] = {
+		{ 0x13e68, 0x00000400, 0x00001400, GM_OPEN, "OPTC1 underflow clear (trace seq 3978)" },
+		{ 0x0ee3c, 0x100f001b, 0x900f001b, GM_OPEN, "HUBP1 underflow clear" },
+		{ 0x13e28, 0x00000400, 0x00001400, GM_REFUSED, "OPTC0 underflow clear (lit)" },
+		{ 0x0eacc, 0x000f0400, 0x800f0400, GM_BUDGET, "HUBP0 underflow clear (lit)" },
+	};
+	for (size_t i = 0; i < sizeof(kClr) / sizeof(kClr[0]); i++) {
+		snprintf(what, sizeof(what), "head-1 scope [0x%05x] 0x%08x <- 0x%08x (%s): %s",
+			kClr[i].b, kClr[i].old, kClr[i].v, kClr[i].what, gm_class_name[kClr[i].want]);
+		check(gm_reg_class(&dark, kClr[i].b / 4, kClr[i].old, kClr[i].v, 0) == kClr[i].want, what);
+	}
 	/* SMU: the message id in C2PMSG_67 with the last C2PMSG_83 as the parameter */
 	static const struct { uint32 msg, param; bool ok; const char* what; } kSmuMut[] = {
 		{ 0x04, 900, false, "dispclk 900 MHz" }, { 0x04, 148, false, "dispclk 148 < lit 149" },

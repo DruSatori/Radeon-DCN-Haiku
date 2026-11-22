@@ -44,7 +44,7 @@ typedef int64 bigtime_t;
 extern "C" {
 #endif
 
-#define DCN_BACKEND_ABI	1
+#define DCN_BACKEND_ABI	2
 
 /* ---- backend-neutral types: Haiku ints only ---- */
 enum { DCN_MODE_PHSYNC = 1 << 0, DCN_MODE_PVSYNC = 1 << 1, DCN_MODE_INTERLACE = 1 << 2 };
@@ -138,7 +138,7 @@ typedef struct dcn_host_ops {		/* host -> backend */
 	void (*dmub_cmd)(void* h, const uint32* cmd);
 } dcn_host_ops;
 
-typedef struct dcn_backend_ops {	/* core -> backend; 19 ops */
+typedef struct dcn_backend_ops {	/* core -> backend; 20 ops */
 	uint32 abi;
 	const char* name;
 	status_t (*create)(const dcn_host_ops* ops, void* host, struct dcn_backend** out);
@@ -169,6 +169,8 @@ typedef struct dcn_backend_ops {	/* core -> backend; 19 ops */
 	status_t (*suspend)(struct dcn_backend* b);
 	status_t (*resume)(struct dcn_backend* b);
 	status_t (*dump)(struct dcn_backend* b, char* buf, size_t len);	/* for dcnctl */
+	/* DC clears pipe crtc's sticky underflow flags (OPTC and HUBP); the host gates the writes */
+	status_t (*clear_underflow)(struct dcn_backend* b, uint32 crtc);
 } dcn_backend_ops;
 
 /* backend #1: Linux DC (backend/dc) */

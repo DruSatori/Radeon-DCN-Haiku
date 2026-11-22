@@ -1,5 +1,5 @@
 name			radeon_dcn
-version			0.1.0-4
+version			0.1.0-5
 architecture		x86_64
 summary			"Display driver for the AMD Radeon 780M (DCN 3.1.4)"
 description		"Kernel driver and accelerant for the display engine of the AMD Phoenix integrated GPU (DCN 3.1.4), ported from the Linux amdgpu display code. The firmware is in radeon_dcn_firmware."

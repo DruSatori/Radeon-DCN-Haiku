@@ -1819,8 +1819,8 @@ cmd_adopt(int seconds)
  * thread watches OTG0's frame counter and, on each new frame, wakes the
  * semaphore's waiters (intel_extreme release_vblank_sem: only a negative
  * count, so it never accumulates). Register reads only. After an edge it
- * sleeps 85 % of the nominal frame, then polls every 250 us (10 ms when the
- * counter stalls). Logs the period, frame rate, missed frames, underflow
+ * sleeps until 200 us before the earliest possible next edge (next_wake),
+ * then polls every 250 us (10 ms when the counter stalls). Logs the period, frame rate, missed frames, underflow
  * status and its own CPU time every 60 s for 10 min, then every 10 min.
  */
 static int32 sRetraceSem = -1;	/* sem_id */
@@ -1876,6 +1876,19 @@ period_ok(uint64 mean, uint64 nominal)
 	return mean + 300000 >= nominal && mean <= nominal + 300000;
 }
 
+/*
+ * When to wake for the next edge: the edge just seen came after prevRead (the
+ * last read that still showed the old count), so the next one comes after
+ * prevRead + one period. Wake 200 us before that, then poll every 250 us.
+ * shortcut: assumes the real period is within 200 us of nominal (it is the
+ * mode's own timing); a shorter one would drift into late detection.
+ */
+static bigtime_t
+next_wake(bigtime_t prevRead, uint64 nominal)
+{
+	return prevRead + (bigtime_t)(nominal / 1000) - 200;
+}
+
 static bigtime_t
 thread_cpu_us(void)
 {
@@ -1894,7 +1907,7 @@ vblank_poller(void* unused)
 	memset(&all, 0, sizeof(all));
 	uint32 last = rd(OTG0_FRAME_COUNT) & 0xffffff, windows = 0, badWindows = 0, wakeups = 0;
 	bigtime_t start = system_time(), edge = start, logAt = start + 60000000, wall0 = start;
-	bigtime_t cpu0 = thread_cpu_us();
+	bigtime_t cpu0 = thread_cpu_us(), prevRead = start;
 	report("%s: started; nominal period %llu ns; a line every 60 s for 10 min, then every 10 min;"
 		" verdict per window: period %llu +- 300000 ns, CPU < 1 %%, underflow 0\n", s,
 		(unsigned long long)nominal, (unsigned long long)nominal);
@@ -1902,9 +1915,12 @@ vblank_poller(void* unused)
 		bigtime_t t = system_time();
 		uint32 f = rd(OTG0_FRAME_COUNT) & 0xffffff;
 		if (f == last) {
+			prevRead = t;
 			snooze(t - edge > 100000 ? 10000 : 250);
 			continue;
 		}
+		bigtime_t wake = next_wake(prevRead, nominal);
+		prevRead = t;
 		last = f;
 		edge = t;
 		vstats_edge(&w, t, f);
@@ -1939,7 +1955,7 @@ vblank_poller(void* unused)
 			wall0 = t;
 			logAt = t + (windows < 10 ? 60000000LL : 600000000LL);
 		}
-		snooze_until(t + (bigtime_t)(nominal * 85 / 100000), B_SYSTEM_TIMEBASE);
+		snooze_until(wake, B_SYSTEM_TIMEBASE);
 	}
 	report("%s: stopped (unload)\n", s);
 	return 0;
@@ -1973,8 +1989,9 @@ retrace_sem(sem_id* out)
 			strerror(st));
 	}
 	if (st == B_OK && sVblankThread < 0) {
+		/* real-time: at 20 a 16 yes + 4 dd load woke it up to 16 ms late (32.6 ms edge gap) */
 		thread_id t = spawn_kernel_thread(vblank_poller, DRIVER_NAME " vblank",
-			B_URGENT_DISPLAY_PRIORITY, NULL);
+			B_REAL_TIME_DISPLAY_PRIORITY, NULL);
 		st = t < 0 ? t : resume_thread(t);
 		sVblankThread = t;
 		if (st != B_OK)
@@ -2011,6 +2028,33 @@ retrace_selftest(void)
 	report("selftest: retrace period statistics (600 synthetic edges, 24-bit wrap, a missed frame,"
 		" +- 200 us jitter, window reset): mean %llu ns; limits %s: %s\n", (unsigned long long)mean,
 		limits ? "ok" : "WRONG", ok && limits ? "PASS" : "FAIL");
+
+	/* the poller's wake schedule against edges every 16667 us, wakes 0..150 us late */
+	bigtime_t base = 1000000, now = base + 30, prev = base - 100;
+	uint32 last = 0, reads = 0, missed = 0, frames = 0, late = 0, i = 0;
+	bool woke = true;
+	while (frames < 600) {
+		uint32 fc = (uint32)((now - base) / 16667);
+		reads++;
+		if (fc == last) {
+			prev = now;
+			now += 250 + (i++ * 37) % 151;
+			woke = false;
+			continue;
+		}
+		late += woke && frames > 0;	/* the first read after the long sleep already past the edge */
+		missed += fc - last - 1;
+		frames += fc - last;
+		last = fc;
+		bigtime_t wake = next_wake(prev, 16666666);
+		prev = now;
+		now = wake + (i++ * 37) % 151;
+		now = now < prev ? prev : now;
+		woke = true;
+	}
+	report("selftest: retrace wake schedule (600 frames, 0..150 us wake latency): missed %u, late %u,"
+		" %u reads per 100 frames: %s\n", missed, late, reads * 100 / frames,
+		missed == 0 && late == 0 && reads <= frames * 4 ? "PASS" : "FAIL");
 }
 
 EXPORT void

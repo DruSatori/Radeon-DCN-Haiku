@@ -395,7 +395,7 @@ static void* sFb;		/* the kernel mapping of the GOP surface (sFbArea) */
 /* P2b.0: the modeset machine (modeset.c); its steps are below rdcn_bringup */
 static struct rdcn_ms sMs;
 static const char* const kModes[] = { "native", "edid", "standard" };
-static int sModes = RDCN_LIST_NATIVE;	/* setting modes: the policy of the accelerant's list */
+static int sModes = RDCN_LIST_DEFAULT;	/* setting modes: the policy of the accelerant's list */
 /*
  * P2b.9: the command lock of the head commands, RDCN_GET_MODES and RDCN_SET_MODE (their statics
  * and sMs's hold/return sequences). Not blocking: a dev hold runs up to 600 s, and app_server
@@ -2399,7 +2399,9 @@ ms_commit(void* c, int head, const dcn_mode* m, const dcn_surface* s, uint32 f)
 		sModesetClean = trace_modeset_clean();
 		return B_ERROR;
 	}
+	/* the lit frame check's window: f0 and tf0 together, frames and tf1 together (P2b.10) */
 	uint32 seq = trace_seq(), f0 = rd(OTG0_FRAME_COUNT) & 0xffffff;
+	bigtime_t tf0 = system_time();
 	uint32 miss0 = atomic_get(&sPollMissed), uf0 = lit_underflow(), hk0[FE_HOOKS];
 	if (head == 0 && m != NULL)
 		hook_counts(hk0);
@@ -2462,7 +2464,8 @@ ms_commit(void* c, int head, const dcn_mode* m, const dcn_surface* s, uint32 f)
 	const dcn_mode* l = &sMs.head[0].mode;	/* the lit head's live mode */
 	uint64 period = (uint64)l->htotal * l->vtotal * 1000 / l->clock_khz;	/* us */
 	uint32 frames = ((rd(OTG0_FRAME_COUNT) & 0xffffff) - f0) & 0xffffff;
-	uint32 want = (uint32)(dt / period), differ = lit_differ(), uf = lit_underflow();
+	bigtime_t tf1 = system_time();
+	uint32 want = (uint32)((tf1 - tf0) / period), differ = lit_differ(), uf = lit_underflow();
 	uint32 missed = (uint32)(atomic_get(&sPollMissed) - miss0);
 	sFeFail = false;
 	if (head == 0 && m != NULL) {
@@ -2493,9 +2496,10 @@ ms_commit(void* c, int head, const dcn_mode* m, const dcn_surface* s, uint32 f)
 	/* B5: the target head's timing, counter and surface change by design; verify checks it */
 	bool lit = target || (differ == 0 && frames + 1 >= want && frames <= want + 1 && missed == 0
 		&& (uf & ~uf0) == 0);
-	report("modeset: lit head after the head-%d %s: snapshot differs %u, OTG0 %u frames in %lld us"
-		" (want %u +- 1), poller missed %u%s, underflow 0x%x (before 0x%x), gate %s: %s\n", head,
-		what, differ, frames, (long long)dt, want, missed, sVblankThread >= 0 ? ""
+	report("modeset: lit head after the head-%d %s: snapshot differs %u, OTG0 %u frames in a %lld us"
+		" window (DC call %lld us) (want %u +- 1), poller missed %u%s, underflow 0x%x (before 0x%x),"
+		" gate %s: %s\n", head, what, differ, frames, (long long)(tf1 - tf0), (long long)dt, want,
+		missed, sVblankThread >= 0 ? ""
 			: " (poller not running)", uf, uf0, sModesetClean ? "clean" : "REFUSED",
 		target ? "not checked (the target: a new timing)" : lit ? "unchanged" : "DISTURBED");
 	if (!lit)

@@ -893,7 +893,11 @@ accel_cases(const char* dir)
 	check(rdcn_ms_list(&ms, l, &m, RDCN_LIST_MAX) == B_OK && m == RDCN_LIST_MAX
 		&& memcmp(&l[0], &nat, sizeof(nat)) == 0 && l[1].hdisplay == 640,
 		"list without native (full): native inserted first");
-	/* modes native (the default): one mode */
+	/* the default policy (no modes line, P2b.10) is edid: all 17 */
+	m = rdcn_edid_list(e, len, RDCN_LIST_DEFAULT, &k, l, RDCN_LIST_MAX);
+	check((int)RDCN_LIST_DEFAULT == (int)RDCN_LIST_EDID && m == 17,
+		"modes default: edid, 17 Samsung modes");
+	/* modes native: one mode */
 	m = rdcn_edid_list(e, len, RDCN_LIST_NATIVE, &k, l, RDCN_LIST_MAX);
 	ms_samsung(&ms, &nat, 3);
 	check(rdcn_ms_list(&ms, l, &m, RDCN_LIST_MAX) == B_OK && m == 1

@@ -24,6 +24,8 @@
 #include "rdcn_modes.h"
 
 enum { RDCN_LIST_NATIVE, RDCN_LIST_EDID, RDCN_LIST_STANDARD };
+/* the setting modes when absent: edid from P2b.10 (decision 24 f, plan 2.8) */
+enum { RDCN_LIST_DEFAULT = RDCN_LIST_EDID };
 #define RDCN_LIST_MAX	64
 #define RDCN_CLOCK_MIN	25000
 #define RDCN_CLOCK_MAX	165000

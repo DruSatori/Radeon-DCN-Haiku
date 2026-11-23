@@ -2203,7 +2203,7 @@ retrace_selftest(void)
  * board differs). Byte strides (dcn_3_1_4_offset.h): OTG 0x200, HUBP/HUBPREQ
  * 0x370, ODM 0x40, DIG 0x400, HPD 0x20.
  * Real commits run under GATE_MODESET for the head (gate_modeset.c); head 0
- * the native geometry only (P2b.7, sMs.real), scope frontend or reprogram. A pipe other
+ * any geometry (P2b.9b, sMs.real), scope frontend or reprogram. A pipe other
  * than the head's is refused at its first write (P2b.3: DPPCLKn_DTO_PARAM, before any DMUB
  * command), so DC's choice is caught before that pipe is touched; R5 in the
  * backend then fails the step and the machine turns head 1 off.
@@ -2584,7 +2584,7 @@ static void
 ms_up(void)
 {
 	sMs.ops = &kMsOps;
-	sMs.real = 3;	/* head 0 the native geometry only (P2b.7; others P2b.8), head 1 any */
+	sMs.real = 3 | RDCN_REAL_HEAD0_ANY;	/* P2b.9b: head 0 any geometry, on the GOP surface */
 	sMs.native = sLive.m;
 	sMs.gop = sLive.gop;
 	sMs.head[0].live = true;

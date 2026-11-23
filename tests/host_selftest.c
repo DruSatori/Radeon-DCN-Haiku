@@ -379,6 +379,46 @@ reprogram_cases(const char* dir, const struct gm_scope* lit, const struct gm_sco
 			kPlan[i].old == 1 ? "lit" : "frontend", ref, badO, nO);
 		check(ref == kPlan[i].oldRef && badO == kPlan[i].oldBad && nO == kPlan[i].cmds, what);
 	}
+	/* P2b.9b B1 (0.1.0-15, one boot): one plan per clock class and its stacked return, each in
+	 * the reprogram scope at its own clock, classified exactly as the box */
+	static const struct { const char* name; uint32 khz, n, shared, smu; } k9b[] = {
+		{ "p2b9b-head0-720p60-plan.txt", 74250, 445, 118, 21 },
+		{ "p2b9b-head0-720p60-return-plan.txt", 148500, 444, 114, 24 },
+		{ "p2b9b-head0-768p60-plan.txt", 65000, 445, 118, 21 },
+		{ "p2b9b-head0-768p60-return-plan.txt", 148500, 444, 114, 24 },
+		{ "p2b9b-head0-600p60-plan.txt", 40000, 449, 122, 21 },
+		{ "p2b9b-head0-600p60-return-plan.txt", 148500, 444, 114, 24 },
+		{ "p2b9b-head0-480p60-plan.txt", 25175, 449, 122, 21 },
+		{ "p2b9b-head0-480p60-return-plan.txt", 148500, 444, 114, 24 },
+		{ "p2b9b-head0-1050p60-plan.txt", 147100, 456, 126, 24 },
+		{ "p2b9b-head0-1050p60-return-plan.txt", 148500, 447, 114, 27 },
+		{ "p2b9b-head0-576p50-plan.txt", 27000, 449, 122, 21 },
+		{ "p2b9b-head0-576p50-return-plan.txt", 148500, 444, 114, 24 },
+	};
+	static struct gm_replay r9;
+	for (size_t i = 0; i < sizeof(k9b) / sizeof(k9b[0]); i++) {
+		const struct gm_scope sc = { 0, { 0, 1 }, k9b[i].khz, 0, false, true };
+		uint32 bad, n, writes = 0;
+		uint32 ref = replay(dir, k9b[i].name, &sc, true, &r9, &bad, &n);
+		for (int c = 0; c < GM_COUNT; c++)
+			writes += r9.count[c];
+		snprintf(what, sizeof(what), "replay %s at %u kHz in the reprogram scope: %u writes, %u"
+			" registers; open %u, same %u, trigger %u, budget %u, shared %u, SMU %u, DMUB %u, refused"
+			" %u; DMUB commands %u, refused %u", k9b[i].name, k9b[i].khz, writes, r9.n,
+			r9.count[GM_OPEN], r9.count[GM_SAME], r9.count[GM_TRIGGER], r9.count[GM_BUDGET],
+			r9.count[GM_SHARED], r9.count[GM_SMU], r9.count[GM_DMUB], ref, n, bad);
+		check(ref == 0 && bad == 0 && writes == k9b[i].n && r9.n == 220 && r9.count[GM_OPEN] == 296
+			&& r9.count[GM_SAME] == 0 && r9.count[GM_TRIGGER] == 1 && r9.count[GM_BUDGET] == 0
+			&& r9.count[GM_SHARED] == k9b[i].shared && r9.count[GM_SMU] == k9b[i].smu
+			&& r9.count[GM_DMUB] == 9 && n == 9, what);
+		/* the same plan at another clock: its clock-bearing DMUB forms are refused */
+		const struct gm_scope wrong = { 0, { 0, 1 }, k9b[i].khz == 148500 ? 74250 : 148500, 0,
+			false, true };
+		replay(dir, k9b[i].name, &wrong, false, &r9, &bad, &n);
+		snprintf(what, sizeof(what), "replay %s in the reprogram scope at %u kHz (not its clock):"
+			" DMUB refused %u of %u (the 3 clock-bearing forms)", k9b[i].name, wrong.khz, bad, n);
+		check(bad == 3 && n == 9, what);
+	}
 	/* the reprogram scope opens head 0's own instances only; r: the 0.1.0-11 return plan's */
 	static const struct { uint32 b, v; int want; const char* what; } kReg[] = {
 		{ 0x13fa8, 0x00000a4f, GM_OPEN, "OTG0_OTG_H_TOTAL (own timing)" },
@@ -764,6 +804,65 @@ accel_cases(const char* dir)
 	check(st == B_OK && m == 17 && memcmp(&l[0], &nat, sizeof(nat)) == 0 && l[1].hdisplay == 640
 		&& l[16].hdisplay == 1920 && rdcn_hz(&l[16]) == 50 && sCalls == 16,
 		"list, lock lifted: 17, native first, 16 validated");
+	/* P2b.9b D1: every listed geometry on the GOP surface (VRAM 0, pitch 7680, the mode's size) */
+	uint32 gop = 0, ran = 0;
+	for (uint32 i = 0; i < n; i++) {
+		dcn_surface s;
+		gop += rdcn_slot_pick(&ms, 0, &all[i], &s) && s.carve_offset == 0 && s.pitch_bytes == 7680
+			&& s.width == all[i].hdisplay && s.height == all[i].vdisplay
+			&& s.format == DCN_FMT_ARGB8888;
+	}
+	check(gop == n, "slot_pick head 0: all 17 listed modes on the GOP surface at their own size");
+	/* P2b.9b, lock lifted: SET of each listed mode from native runs (validate only for native) on
+	 * the GOP surface and the head ends on that listed entry */
+	for (uint32 i = 0; i < n; i++) {
+		bool nm = memcmp(&all[i], &nat, sizeof(nat)) == 0;
+		ms_samsung(&ms, &nat, 3 | RDCN_REAL_HEAD0_ANY);
+		ran += rdcn_ms_set(&ms, &k, all, n, &all[i]) == B_OK && sCalls == (nm ? 1u : 5u)
+			&& memcmp(&ms.head[0].mode, &all[i], sizeof(nat)) == 0
+			&& ms.head[0].surf.carve_offset == 0 && ms.head[0].surf.width == all[i].hdisplay
+			&& !ms.head[0].stuck;
+	}
+	snprintf(what, sizeof(what), "SET, lock lifted: %u of %u listed modes run from native on the GOP"
+		" surface", ran, n);
+	check(ran == n, what);
+	/*
+	 * P2b.9b: the derived DMUB VBIOS forms for every listed clock in head 0's reprogram scope
+	 * (link 0, PLL 0x14): the on forms and the recorded off forms allowed; 100 Hz or 10 kHz off,
+	 * the other PLL, crtc 1, DIG1, UNIPHYB, the native 148.5 MHz forms (another clock) and the
+	 * frontend scope refused
+	 */
+	for (uint32 i = 0; i < n; i++) {
+		uint32 f = all[i].clock_khz, ok = 0, no = 0;
+		const struct gm_scope sc = { 0, { 0, 1 }, f, 0, false, true };
+		const struct gm_scope scf = { 0, { 0, 1 }, f, 0, true };
+		const uint32 kOn[5][5] = {
+			{ 16u << 24 | 2 << 8 | 128, f * 10, 0x00021e14, 0, 0 },
+			{ 12u << 24 | 128, 0x04020f00, f / 10, 0, 0 },
+			{ 60u << 24 | 1 << 8 | 128, 0x04020100, f / 10, 0xf6000001, 0 },
+			{ 60u << 24 | 1 << 8 | 128, 0x00020000, 0, 0xf60c0001, 0 },
+			{ 16u << 24 | 2 << 8 | 128, 0, 0x010f0014, 0xff, 0 },
+		};
+		const uint32 kNo[8][5] = {
+			{ 16u << 24 | 2 << 8 | 128, f * 10 + 1, 0x00021e14, 0, 0 },
+			{ 16u << 24 | 2 << 8 | 128, f * 10, 0x00021e15, 0, 0 },
+			{ 16u << 24 | 2 << 8 | 128, f * 10, 0x00021e14, 1, 0 },
+			{ 12u << 24 | 128, 0x04020f01, f / 10, 0, 0 },
+			{ 12u << 24 | 128, 0x04020f00, f / 10 + 1, 0, 0 },
+			{ 60u << 24 | 1 << 8 | 128, 0x04020101, f / 10, 0xf6000002, 0 },
+			{ 16u << 24 | 2 << 8 | 128, 1485000, 0x00021e14, 0, 0 },
+			{ 12u << 24 | 128, 0x04020f00, 14850, 0, 0 },
+		};
+		uint32 nNo = f == 148500 ? 6 : 8;	/* the 148.5 MHz forms are this clock's own */
+		for (int j = 0; j < 5; j++)
+			ok += gm_dmub_ok(&sc, kOn[j]) && !gm_dmub_ok(&scf, kOn[j]);
+		for (uint32 j = 0; j < nNo; j++)
+			no += !gm_dmub_ok(&sc, kNo[j]);
+		snprintf(what, sizeof(what), "DMUB %ux%u@%u %u kHz in the reprogram scope: on/off forms"
+			" allowed %u of 5 (frontend refused), mutations refused %u of %u", all[i].hdisplay,
+			all[i].vdisplay, rdcn_hz(&all[i]), f, ok, no, nNo);
+		check(ok == 5 && no == nNo, what);
+	}
 	/* head 0 stuck: native only; machine busy: B_BUSY, list untouched */
 	memcpy(l, all, sizeof(l));
 	m = n;

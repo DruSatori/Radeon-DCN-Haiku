@@ -13,7 +13,8 @@
  * P2b.9: the mode list is the driver's (RDCN_GET_MODES: the sink's modes the
  * machine runs now, native first; the live mode alone if that fails), a SET
  * of another timing is RDCN_SET_MODE (the frame buffer stays the GOP surface
- * at its pitch), the pixel-clock limits are the sink's range for the totals.
+ * at its pitch; P2b.9a: listed modes only, run as listed), the pixel-clock
+ * limits span the size's listed refresh rates at the caller's totals.
  */
 #include <Accelerant.h>
 #include <OS.h>
@@ -179,6 +180,13 @@ rdcn_set_display_mode(display_mode* mode)
 	dcn_mode m;
 	if (mode == NULL || !rdcn_from_display(mode, &m))
 		return B_BAD_VALUE;
+	if (sInfo.modes.count != 0) {	/* 9a: only a listed mode, and exactly its timing (saved) */
+		const dcn_mode* e = rdcn_list_match(sInfo.modes.modes, sInfo.modes.count, &m);
+		if (e == NULL)
+			return B_BAD_VALUE;
+		m = *e;
+		mode->timing = rdcn_timing(e);
+	}
 	/* the live timing needs no call (also while head 0 is stuck: app_server's fallback) */
 	if (!is_live(&m) && ioctl(sInfo.device, RDCN_SET_MODE, &m, sizeof(m)) != 0)
 		return errno;	/* the driver's status (Haiku's errno is the status_t) */
@@ -205,8 +213,9 @@ rdcn_get_frame_buffer_config(frame_buffer_config* config)
 	return B_OK;
 }
 
-/* a listed size: the clocks the sink's range admits for mode's totals (F5: Screen preferences
- * synthesizes the refresh from them); without a list, the live timing only */
+/* a listed size: its lowest to highest listed refresh at mode's totals (F5: Screen preferences
+ * derives its refresh menu from them; SET enforces the list and TMDS); without a list, the live
+ * timing only */
 static status_t
 rdcn_get_pixel_clock_limits(display_mode* mode, uint32* low, uint32* high)
 {
@@ -220,13 +229,9 @@ rdcn_get_pixel_clock_limits(display_mode* mode, uint32* low, uint32* high)
 		*low = *high = t->pixel_clock;
 		return B_OK;
 	}
-	for (uint32 i = 0; i < sInfo.modes.count; i++) {
-		const dcn_mode* m = &sInfo.modes.modes[i];
-		if (m->hdisplay == mode->timing.h_display && m->vdisplay == mode->timing.v_display)
-			return rdcn_clock_limits(&sInfo.modes.sink, mode->timing.h_total, mode->timing.v_total,
-				low, high) ? B_OK : B_BAD_VALUE;
-	}
-	return B_BAD_VALUE;
+	return rdcn_list_limits(sInfo.modes.modes, sInfo.modes.count, mode->timing.h_display,
+		mode->timing.v_display, mode->timing.h_total, mode->timing.v_total, low, high)
+		? B_OK : B_BAD_VALUE;
 }
 
 static status_t

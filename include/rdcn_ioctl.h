@@ -19,16 +19,17 @@ enum {
 	RDCN_GET_RETRACE_SEM = B_DEVICE_OP_CODES_END + 0x100,
 	/* out: struct rdcn_modes, head 0's list (P2b.9); B_BUSY while a head command runs */
 	RDCN_GET_MODES,
-	/* in: dcn_mode; head 0 to that mode (P2b.9): B_BAD_VALUE outside the sink's range or refused
-	 * by DC (nothing changed), B_NOT_ALLOWED when the machine refuses (head 0 stuck, the geometry
-	 * lock), B_BUSY, or a failed step's error after the revert to the previous mode */
+	/* in: dcn_mode; head 0 to the listed mode it matches (P2b.9a): B_BAD_VALUE unlisted, outside
+	 * the sink's range or refused by DC (nothing changed), B_NOT_ALLOWED when the machine
+	 * refuses (head 0 stuck, the geometry lock), B_BUSY, or a failed step's error after the
+	 * revert to the previous mode */
 	RDCN_SET_MODE,
 };
 
 #define RDCN_MODES_VERSION	1
 struct rdcn_modes {
 	uint32 version, count;
-	struct rdcn_sink sink;	/* the range RDCN_SET_MODE enforces; the pixel-clock limits */
+	struct rdcn_sink sink;	/* the range RDCN_SET_MODE enforces too */
 	dcn_mode modes[RDCN_LIST_MAX];	/* native first */
 };
 

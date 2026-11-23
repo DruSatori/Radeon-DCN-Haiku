@@ -139,6 +139,57 @@ rdcn_dmt_find(uint32 w, uint32 h, uint32 hz)
 	return NULL;
 }
 
+/*
+ * P2b.9a LIST-MATCH: the entry of l[0..n) m names (same size, totals, sync, flags; clock within
+ * 0.6 %, Screen preferences' own refresh tolerance), NULL: unlisted. SET runs the entry, not m
+ */
+static inline const dcn_mode*
+rdcn_list_match(const dcn_mode* l, uint32 n, const dcn_mode* m)
+{
+	for (uint32 i = 0; i < n; i++) {
+		const dcn_mode* e = &l[i];
+		uint32 d = e->clock_khz > m->clock_khz ? e->clock_khz - m->clock_khz
+			: m->clock_khz - e->clock_khz;
+		if (e->hdisplay == m->hdisplay && e->vdisplay == m->vdisplay && e->htotal == m->htotal
+			&& e->vtotal == m->vtotal && e->hsync_start == m->hsync_start
+			&& e->hsync_end == m->hsync_end && e->vsync_start == m->vsync_start
+			&& e->vsync_end == m->vsync_end && e->flags == m->flags
+			&& (uint64)d * 1000 <= (uint64)e->clock_khz * 6)
+			return e;
+	}
+	return NULL;
+}
+
+/*
+ * GET_PIXEL_CLOCK_LIMITS for a w x h of l at totals ht x vt (P2b.9a): the lowest listed refresh
+ * rounded down to the highest rounded up, so every listed rate of the size fits (the SET match
+ * is the gate, not this); false: the size is unlisted or ht x vt is 0
+ */
+static inline bool
+rdcn_list_limits(const dcn_mode* l, uint32 n, uint32 w, uint32 h, uint32 ht, uint32 vt,
+	uint32* lo, uint32* hi)
+{
+	const dcn_mode *a = NULL, *b = NULL;
+	uint64 f = (uint64)ht * vt;
+	for (uint32 i = 0; i < n; i++)
+		if (l[i].hdisplay == w && l[i].vdisplay == h && l[i].htotal != 0 && l[i].vtotal != 0) {
+			if (a == NULL || rdcn_mhz(&l[i]) < rdcn_mhz(a))
+				a = &l[i];
+			if (b == NULL || rdcn_mhz(&l[i]) > rdcn_mhz(b))
+				b = &l[i];
+		}
+	if (a == NULL || f == 0)
+		return false;
+	uint64 fa = (uint64)a->htotal * a->vtotal, fb = (uint64)b->htotal * b->vtotal;
+	*lo = (uint32)(a->clock_khz * f / fa);
+	*hi = (uint32)((b->clock_khz * f + fb - 1) / fb);
+	if (*lo == *hi) {	/* one listed rate: Screen takes lo == hi as fixed-rate (VESA); widen +-0.5 % */
+		*lo -= *lo / 200;
+		*hi += *hi / 200 + 1;
+	}
+	return true;
+}
+
 /* the validate negatives of P2b.3: refused by DC, DML or the list filters */
 static inline const dcn_mode*
 rdcn_neg(uint32* count)

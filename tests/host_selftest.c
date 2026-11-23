@@ -785,27 +785,87 @@ accel_cases(const char* dir)
 	ms_samsung(&ms, &nat, 3);
 	check(rdcn_ms_list(&ms, l, &m, RDCN_LIST_MAX) == B_OK && m == 1
 		&& memcmp(&l[0], &nat, sizeof(nat)) == 0, "list, modes native: 1");
-	/* SET: 1080p30 (VIC 34) is under the range's vmin -> B_BAD_VALUE, no step, not stuck (also
-	 * with the lock lifted); 1080p50 runs, a second SET of it is a no-op (validate only) */
+	/* SET (9a LIST-MATCH) against the 9a list (1080p60 native, 1080p50); 1080p30 (VIC 34) is
+	 * unlisted -> B_BAD_VALUE, no step, not stuck; without a list (n 0) the range still refuses
+	 * it (under vmin); 1080p50 runs, a second SET of it is a no-op (validate only) */
+	static dcn_mode l9[RDCN_LIST_MAX];
+	uint32 n9 = n;
+	memcpy(l9, all, sizeof(l9));
+	ms_samsung(&ms, &nat, 3);
+	rdcn_ms_list(&ms, l9, &n9, RDCN_LIST_MAX);
 	const dcn_mode* p30 = rdcn_vic(34);
 	ms_samsung(&ms, &nat, 3);
-	check(p30 != NULL && rdcn_hz(p30) == 30 && rdcn_ms_set(&ms, &k, p30) == B_BAD_VALUE
-		&& sCalls == 0 && !ms.head[0].stuck, "SET 1080p30: outside the range, B_BAD_VALUE, no step");
+	check(n9 == 2 && p30 != NULL && rdcn_hz(p30) == 30
+		&& rdcn_ms_set(&ms, &k, l9, n9, p30) == B_BAD_VALUE && sCalls == 0 && !ms.head[0].stuck,
+		"SET 1080p30: unlisted, B_BAD_VALUE, no step");
 	ms.real |= RDCN_REAL_HEAD0_ANY;
-	check(rdcn_ms_set(&ms, &k, p30) == B_BAD_VALUE && sCalls == 0,
-		"SET 1080p30, lock lifted: B_BAD_VALUE, no step");
+	check(rdcn_ms_set(&ms, &k, all, n, p30) == B_BAD_VALUE
+		&& rdcn_ms_set(&ms, &k, NULL, 0, p30) == B_BAD_VALUE && sCalls == 0,
+		"SET 1080p30, lock lifted: unlisted in all 17, and outside the range without a list");
 	ms.real = 3;
-	const dcn_mode* p50 = &all[15];
-	st = rdcn_ms_set(&ms, &k, p50);
+	const dcn_mode* p50 = &l9[1];
+	st = rdcn_ms_set(&ms, &k, l9, n9, p50);
 	uint32 c1 = sCalls;
-	status_t st2 = rdcn_ms_set(&ms, &k, p50);
+	status_t st2 = rdcn_ms_set(&ms, &k, l9, n9, p50);
 	snprintf(what, sizeof(what), "SET 1080p50: %d after %u steps; again: %d after %u (validate only)",
 		st, c1, st2, sCalls - c1);
 	check(rdcn_hz(p50) == 50 && st == B_OK && c1 == 5 && st2 == B_OK && sCalls - c1 == 1
 		&& memcmp(&ms.head[0].mode, p50, sizeof(*p50)) == 0, what);
+	/* listed 60 back from 50: runs, the head on the listed entry */
+	c1 = sCalls;
+	check(rdcn_ms_set(&ms, &k, l9, n9, &nat) == B_OK && sCalls - c1 == 5
+		&& memcmp(&ms.head[0].mode, &nat, sizeof(nat)) == 0, "SET listed 1080p60 after 50: runs");
+	/* a clock 0.5 % off the listed 1080p50 matches; the listed entry runs, not the request;
+	 * 0.7 % off is unlisted */
+	dcn_mode off = *p50;
+	off.clock_khz = 148500 + 742;
+	ms_samsung(&ms, &nat, 3);
+	st = rdcn_ms_set(&ms, &k, l9, n9, &off);
+	check(st == B_OK && sCalls == 5 && memcmp(&ms.head[0].mode, p50, sizeof(*p50)) == 0,
+		"SET 1080p50 at 149242 kHz (+0.5 %): runs the listed 148500 kHz entry");
+	off.clock_khz = 148500 + 1040;
+	ms_samsung(&ms, &nat, 3);
+	check(rdcn_ms_set(&ms, &k, l9, n9, &off) == B_BAD_VALUE && sCalls == 0,
+		"SET 1080p50 at +0.7 %: unlisted, B_BAD_VALUE, no step");
+	/* A1's Screen GTF modes (55 and 57 Hz): in the range (they ran on 0.1.0-13), unlisted now ->
+	 * B_BAD_VALUE, no step, head 0 not stuck and still on its mode */
+	static const dcn_mode kGtf[2] = {
+		{ 156991, 1920, 2040, 2248, 2560, 1080, 1081, 1084, 1115, DCN_MODE_PVSYNC },
+		{ 163864, 1920, 2040, 2248, 2576, 1080, 1081, 1084, 1116, DCN_MODE_PVSYNC },
+	};
+	for (int i = 0; i < 2; i++) {
+		ms_samsung(&ms, &nat, 3);
+		st = rdcn_ms_set(&ms, &k, l9, n9, &kGtf[i]);
+		snprintf(what, sizeof(what), "SET GTF %ux%u@%u.%03u %u kHz total %ux%u: in range %d, %d"
+			" after %u steps, stuck %d", kGtf[i].hdisplay, kGtf[i].vdisplay, rdcn_mhz(&kGtf[i]) / 1000,
+			rdcn_mhz(&kGtf[i]) % 1000, kGtf[i].clock_khz, kGtf[i].htotal, kGtf[i].vtotal,
+			rdcn_mode_fits(&k, &kGtf[i]), st, sCalls, ms.head[0].stuck);
+		check(rdcn_mode_fits(&k, &kGtf[i]) && st == B_BAD_VALUE && sCalls == 0 && !ms.head[0].stuck
+			&& memcmp(&ms.head[0].mode, &nat, sizeof(nat)) == 0, what);
+	}
+	ms_samsung(&ms, &nat, 3);
 	check(rdcn_hz(&all[9]) == 60 && all[9].hdisplay == 1280
-		&& rdcn_ms_set(&ms, &k, &all[9]) == B_NOT_ALLOWED && !ms.head[0].stuck,
-		"SET 1280x720@60 under the 9a lock: B_NOT_ALLOWED, not stuck");
+		&& rdcn_ms_set(&ms, &k, all, n, &all[9]) == B_NOT_ALLOWED && !ms.head[0].stuck,
+		"SET 1280x720@60 (listed in all 17) under the 9a lock: B_NOT_ALLOWED, not stuck");
+	/* 9a pixel-clock limits from the list: 50..60 Hz at every totals Screen sends (2200x1125 60,
+	 * 2640x1125 50, 2560x1115 GTF 55), lo < hi; one listed rate widened; unlisted size refused */
+	static const uint32 kTot[3][2] = { { 2200, 1125 }, { 2640, 1125 }, { 2560, 1115 } };
+	for (int i = 0; i < 3; i++) {
+		uint32 lo9 = 0, hi9 = 0;
+		uint64 f = (uint64)kTot[i][0] * kTot[i][1];
+		bool ok = rdcn_list_limits(l9, n9, 1920, 1080, kTot[i][0], kTot[i][1], &lo9, &hi9);
+		snprintf(what, sizeof(what), "list limits 1920x1080 at %ux%u: %u-%u kHz = %u-%u mHz, cover 50-60"
+			" Hz", kTot[i][0], kTot[i][1], lo9, hi9, (uint32)(lo9 * 1000000ull / f),
+			(uint32)(hi9 * 1000000ull / f));
+		check(ok && lo9 < hi9 && lo9 * 1000000ull <= 50000 * f && hi9 * 1000000ull >= 60000 * f
+			&& lo9 * 1000000ull > 49000 * f && hi9 * 1000000ull < 61000 * f, what);
+	}
+	uint32 lo1, hi1;
+	check(rdcn_list_limits(&nat, 1, 1920, 1080, 2640, 1125, &lo1, &hi1) && lo1 < hi1
+		&& lo1 * 1000000ull <= 60000ull * 2970000 && hi1 * 1000000ull >= 60000ull * 2970000
+		&& !rdcn_list_limits(l9, n9, 1280, 720, 1650, 750, &lo1, &hi1)
+		&& !rdcn_list_limits(l9, n9, 1920, 1080, 0, 1125, &lo1, &hi1),
+		"list limits: one rate widened (lo < hi), unlisted size and zero totals refused");
 	/* display_mode round trip for every listed mode; refusals */
 	bool rt = true;
 	for (uint32 i = 0; i < n; i++) {

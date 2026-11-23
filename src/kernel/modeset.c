@@ -212,8 +212,11 @@ rdcn_ms_list(struct rdcn_ms* ms, dcn_mode* l, uint32* n, uint32 max)
 }
 
 status_t
-rdcn_ms_set(struct rdcn_ms* ms, const struct rdcn_sink* k, const dcn_mode* m)
+rdcn_ms_set(struct rdcn_ms* ms, const struct rdcn_sink* k, const dcn_mode* l, uint32 n,
+	const dcn_mode* m)
 {
+	if (n != 0 && (m = rdcn_list_match(l, n, m)) == NULL)
+		return B_BAD_VALUE;
 	return rdcn_mode_fits(k, m) ? rdcn_modeset(ms, 0, m, 0) : B_BAD_VALUE;
 }
 

@@ -3111,7 +3111,7 @@ rdcn_control(void* cookie, uint32 op, void* arg, size_t len)
 				return B_BUSY;
 			status_t st = modes_build();
 			if (st == B_OK)
-				st = rdcn_ms_set(&sMs, &sModeList.sink, &m);
+				st = rdcn_ms_set(&sMs, &sModeList.sink, sModeList.modes, sModeList.count, &m);
 			cmd_unlock();
 			report("set-mode: head 0 %ux%u@%u.%03u %u kHz total %ux%u -> %s\n", m.hdisplay,
 				m.vdisplay, rdcn_mhz(&m) / 1000, rdcn_mhz(&m) % 1000, m.clock_khz, m.htotal, m.vtotal,

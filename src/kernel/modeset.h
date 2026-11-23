@@ -79,9 +79,11 @@ status_t rdcn_modeset(struct rdcn_ms* ms, int head, const dcn_mode* m, uint32 fl
  * missing; capacity max). B_BUSY for a second caller */
 status_t rdcn_ms_list(struct rdcn_ms* ms, dcn_mode* l, uint32* n, uint32 max);
 struct rdcn_sink;
-/* RDCN_SET_MODE (P2b.9 D2, D5): outside the sink's range B_BAD_VALUE (head not stuck), else
- * rdcn_modeset(head 0, m, 0): the live mode is a no-op */
-status_t rdcn_ms_set(struct rdcn_ms* ms, const struct rdcn_sink* k, const dcn_mode* m);
+/* RDCN_SET_MODE (P2b.9 D2, D5, 9a LIST-MATCH): m not in l[0..n) (n 0: no list, m itself) or
+ * outside the sink's range B_BAD_VALUE (no step, head not stuck), else rdcn_modeset(head 0, the
+ * listed entry, 0): the live mode is a no-op */
+status_t rdcn_ms_set(struct rdcn_ms* ms, const struct rdcn_sink* k, const dcn_mode* l, uint32 n,
+	const dcn_mode* m);
 /* the machine with fake steps and the slot allocator (no GPU access); true: pass */
 bool rdcn_ms_selftest(void (*log)(const char* fmt, ...));
 

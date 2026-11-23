@@ -65,6 +65,25 @@ rdcn_slot_pick(const struct rdcn_ms* ms, int head, const dcn_mode* m, dcn_surfac
 	return (uint64)s->pitch_bytes * s->height <= RDCN_SLOT_BYTES;
 }
 
+int
+rdcn_gop_plan(const dcn_mode* m, const dcn_surface* gop, uint32 fbw, uint32 fbh, uint32 fbpitch,
+	dcn_surface* out)
+{
+	*out = *gop;
+	if (gop->carve_offset != 0 || (gop->format != DCN_FMT_ARGB8888
+			&& gop->format != DCN_FMT_XRGB8888) || m->hdisplay == 0 || m->vdisplay == 0)
+		return RDCN_GOP_FAIL;
+	if (gop->pitch_bytes >= (uint32)m->hdisplay * 4)
+		return RDCN_GOP_ADOPT;
+	/* the loader's buffer, as Haiku's boot info and HUBP0 both describe it, inside the timing */
+	if (fbw == 0 || fbh == 0 || fbw > m->hdisplay || fbh > m->vdisplay || fbpitch != gop->pitch_bytes
+		|| fbpitch < fbw * 4)
+		return RDCN_GOP_FAIL;
+	*out = (dcn_surface){ 0, ((uint32)m->hdisplay * 4 + 255) & ~255u, m->hdisplay, m->vdisplay,
+		DCN_FMT_ARGB8888 };
+	return RDCN_GOP_REBUILD;
+}
+
 /* step 9: the original error stays the result. reread: verify only, no rebuild of the lit pipe.
  * Head 0 is stuck for the boot after any revert (decision 4: no second try) */
 static void

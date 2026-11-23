@@ -180,8 +180,8 @@ rdcn_set_display_mode(display_mode* mode)
 	dcn_mode m;
 	if (mode == NULL || !rdcn_from_display(mode, &m))
 		return B_BAD_VALUE;
-	if (sInfo.modes.count != 0) {	/* 9a: only a listed mode, and exactly its timing (saved) */
-		const dcn_mode* e = rdcn_list_match(sInfo.modes.modes, sInfo.modes.count, &m);
+	if (sInfo.modes.count != 0) {	/* 9a/9b: only a listed timing (saved); fix A: nearest at the size */
+		const dcn_mode* e = rdcn_list_pick(sInfo.modes.modes, sInfo.modes.count, &m);
 		if (e == NULL)
 			return B_BAD_VALUE;
 		m = *e;

@@ -84,6 +84,15 @@ struct rdcn_sink;
  * listed entry, 0): the live mode is a no-op */
 status_t rdcn_ms_set(struct rdcn_ms* ms, const struct rdcn_sink* k, const dcn_mode* l, uint32 n,
 	const dcn_mode* m);
+/* P2b.9b fix B: the bring-up's head-0 surface for the GOP's scanout gop (offset, pitch, format
+ * read from HUBP0, size from the timing m) and Haiku's boot frame buffer fbw x fbh at fbpitch.
+ * ADOPT: plane on gop as before (*out = *gop). REBUILD: the GOP buffer is smaller than the
+ * timing (the loader's mode, scaled): adopt the stream without a plane, then the native
+ * front-end rebuild onto *out (VRAM 0, the native size, pitch w x 4 aligned to 256). FAIL:
+ * any other shape (offset not 0, not 32 bit, a buffer larger than the timing) */
+enum { RDCN_GOP_ADOPT, RDCN_GOP_REBUILD, RDCN_GOP_FAIL };
+int rdcn_gop_plan(const dcn_mode* m, const dcn_surface* gop, uint32 fbw, uint32 fbh,
+	uint32 fbpitch, dcn_surface* out);
 /* the machine with fake steps and the slot allocator (no GPU access); true: pass */
 bool rdcn_ms_selftest(void (*log)(const char* fmt, ...));
 

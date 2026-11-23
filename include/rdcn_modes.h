@@ -161,6 +161,40 @@ rdcn_list_match(const dcn_mode* l, uint32 n, const dcn_mode* m)
 }
 
 /*
+ * P2b.9b fix A (amends decision 25's matching, not its boundary): the entry of m's size and
+ * interlace whose refresh is nearest m's, if within 1 Hz; NULL otherwise. Screen preferences
+ * keeps the last refresh (60.3 after 800x600@60.316) and sends a GTF timing when no entry is
+ * within its 0.6 %; the caller runs the entry's timing, never m's
+ */
+static inline const dcn_mode*
+rdcn_list_nearest(const dcn_mode* l, uint32 n, const dcn_mode* m)
+{
+	const dcn_mode* best = NULL;
+	uint32 r = rdcn_mhz(m), bd = 0;
+	if (r == 0)
+		return NULL;
+	for (uint32 i = 0; i < n; i++) {
+		const dcn_mode* e = &l[i];
+		uint32 x = rdcn_mhz(e), d = x > r ? x - r : r - x;
+		if (e->hdisplay == m->hdisplay && e->vdisplay == m->vdisplay
+			&& (e->flags & DCN_MODE_INTERLACE) == (m->flags & DCN_MODE_INTERLACE)
+			&& (best == NULL || d < bd)) {
+			best = e;
+			bd = d;
+		}
+	}
+	return best != NULL && bd <= 1000 ? best : NULL;
+}
+
+/* the accelerant's SET decision (9a list-match, then fix A); the kernel stays list-match */
+static inline const dcn_mode*
+rdcn_list_pick(const dcn_mode* l, uint32 n, const dcn_mode* m)
+{
+	const dcn_mode* e = rdcn_list_match(l, n, m);
+	return e != NULL ? e : rdcn_list_nearest(l, n, m);
+}
+
+/*
  * GET_PIXEL_CLOCK_LIMITS for a w x h of l at totals ht x vt (P2b.9a): the lowest listed refresh
  * rounded down to the highest rounded up, so every listed rate of the size fits (the SET match
  * is the gate, not this); false: the size is unlisted or ht x vt is 0

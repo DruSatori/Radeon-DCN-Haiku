@@ -164,6 +164,7 @@ static uint64 sVramSize;	/* the carve-out (MMHUB FB aperture), for the device in
 #define GUARD_AREA	DRIVER_NAME " up"	/* outlives a reload of the add-on (plan 2.1) */
 static char sGfxName[B_OS_NAME_LENGTH];
 static uint64 sFbPhys;		/* Haiku's boot frame buffer (frame_buffer_boot_info) */
+static uint32 sFbW, sFbH, sFbBpr;	/* its size and bytes per row (P2b.9b fix B) */
 static uint32 sStageSeq;
 /* P1d.0: what the GOP left lit, read at load (adopt_boot on a PROBE backend) */
 static dcn_mode sBootMode;
@@ -664,6 +665,11 @@ init_driver(void)
 
 	struct frame_buffer_boot_info* fb = get_boot_item(FRAME_BUFFER_BOOT_INFO, NULL);
 	sFbPhys = fb != NULL ? fb->physical_frame_buffer : 0;
+	if (fb != NULL) {
+		sFbW = fb->width;
+		sFbH = fb->height;
+		sFbBpr = fb->bytes_per_row;
+	}
 	sHaikuOff = p1a_haiku_vram_offset(rd, report, sBar0, sBar0Size,
 		fb != NULL ? fb->physical_frame_buffer : 0);
 	struct p1a_gate g;
@@ -1576,6 +1582,8 @@ static struct {
 	dcn_surface gop;
 	uint32 conn;
 	bool hw;
+	bool rebuild;		/* fix B: the GOP buffer is smaller than the timing; gop is the native
+				 * surface, the commit adopts without a plane, then the front-end rebuild */
 	const uint8* edid;	/* the sink's, from detect */
 } sLive;
 
@@ -1613,6 +1621,23 @@ bringup_adopt(const char* s)
 			(unsigned long long)gopMc, (long long)sHaikuOff, scanout_valid(gop));
 		return B_BAD_VALUE;
 	}
+	dcn_surface std;
+	int plan = rdcn_gop_plan(&sLive.m, gop, sFbW, sFbH, sFbBpr, &std);
+	if (plan == RDCN_GOP_FAIL) {
+		report("%s: GOP surface offset 0x%llx pitch %u format %u, boot frame buffer %ux%u pitch %u:"
+			" not adoptable on the %ux%u timing\n", s, (unsigned long long)gop->carve_offset,
+			gop->pitch_bytes, gop->format, sFbW, sFbH, sFbBpr, sLive.m.hdisplay, sLive.m.vdisplay);
+		return B_BAD_VALUE;
+	}
+	sLive.rebuild = plan == RDCN_GOP_REBUILD;
+	if (sLive.rebuild) {
+		report("%s: GOP buffer %ux%u pitch %u is smaller than the %ux%u timing (the loader's mode,"
+			" scaled): adopt the stream without a plane, then the native front-end rebuild onto"
+			" VRAM 0 pitch %u (fix B)\n", s, sFbW, sFbH, sFbBpr, sLive.m.hdisplay, sLive.m.vdisplay,
+			std.pitch_bytes);
+		*gop = std;
+		scanout_adopt(gop);	/* the surface head 0 scans from now on */
+	}
 	return B_OK;
 }
 
@@ -1635,6 +1660,14 @@ bringup_commit(const char* s, bool fail)
 		report("%s: frame buffer area %s, shared area %s\n", s, strerror(sFbArea < 0 ? sFbArea : 0),
 			strerror(sSharedArea < 0 ? sSharedArea : 0));
 		return sFbArea < 0 ? sFbArea : sSharedArea;
+	}
+	if (sLive.rebuild) {	/* fix B: the loader's picture at its own pitch would show as garbage */
+		uint32* p = sFb;
+		for (size_t i = 0; i < (size_t)gop->pitch_bytes / 4 * gop->height; i++)
+			p[i] = 0xff000000;
+		__asm__ __volatile__("sfence" ::: "memory");
+		report("%s: native surface VRAM 0 %ux%u pitch %u cleared to black\n", s, gop->width,
+			gop->height, gop->pitch_bytes);
 	}
 	/* what framebuffer_init fills (framebuffer.cpp): the accelerant builds its one mode from it */
 	memset(sShared, 0, sizeof(*sShared));
@@ -1665,11 +1698,12 @@ bringup_commit(const char* s, bool fail)
 	gHost.gate = GATE_COMMIT;
 	sCommitted = true;
 	bigtime_t t0 = system_time();
-	status_t st = kBackends[0]->set_mode(sBackend, sLive.conn, &sLive.m, gop,
-		DCN_SETMODE_ADOPT | DCN_SETMODE_NO_CRC);
+	status_t st = kBackends[0]->set_mode(sBackend, sLive.conn, &sLive.m,
+		sLive.rebuild ? NULL : gop, DCN_SETMODE_ADOPT | DCN_SETMODE_NO_CRC);
 	gHost.gate = GATE_CLOSED;
 	uint32 end = trace_seq();
-	report("%s: set_mode(ADOPT | NO_CRC, plane on the adopted surface) -> %s after %lld us\n", s,
+	report("%s: set_mode(ADOPT | NO_CRC, %s) -> %s after %lld us\n", s, sLive.rebuild
+		? "no plane: the front-end rebuild adds it" : "plane on the adopted surface",
 		strerror(st), (long long)(system_time() - t0));
 	bool clean;
 	if (sPlaneSeq > cseq) {
@@ -1757,14 +1791,24 @@ rdcn_bringup(struct bringup* b)
 	bigtime_t t0 = system_time();
 	bool first = atomic_get(&b->state) == BU_IDLE;
 	status_t st = bringup_run(b);
+	if (first && st == B_OK) {
+		ms_up();
+		if (sLive.rebuild) {	/* fix B: the P2b.6 native front-end rebuild, under GATE_MODESET */
+			st = rdcn_modeset(&sMs, 0, &sMs.native, RDCN_MS_FORCE);
+			report("%s: native front-end rebuild onto VRAM 0 pitch %u -> %s\n", b->name,
+				sLive.gop.pitch_bytes, strerror(st));
+			if (st != B_OK) {
+				b->result = st;
+				atomic_set(&b->state, BU_FAILED);
+			}
+		}
+	}
 	if (first && st != B_BUSY)
 		report("%s: %s (%s) after %lld us; worker stack high water %u; writes done %u"
 			" refused %u; DMUB commands refused %u\n", b->name, st != B_OK
 				? "FAILED, sticky until reboot" : sDmubRefused != 0 ? "UP-DEGRADED" : "UP",
 			strerror(st), (long long)(system_time() - t0), worker_stack_high_water(),
 			gHost.writes_done, gHost.writes_dropped, sDmubRefused);
-	if (first && st == B_OK)
-		ms_up();
 	return st;
 }
 

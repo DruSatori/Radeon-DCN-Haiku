@@ -773,6 +773,20 @@ ms_samsung(struct rdcn_ms* ms, const dcn_mode* native, uint32 real)
 	sCalls = 0;
 }
 
+/* Screen preferences' get_refresh_rate (to 0.1 Hz) and an absolute value, without libm */
+static double
+scr_rate(const display_mode* d)
+{
+	double v = 10.0 * d->timing.pixel_clock * 1000.0 / ((double)d->timing.h_total * d->timing.v_total);
+	return (double)(long long)(v + 0.5) / 10.0;
+}
+
+static double
+dabs(double v)
+{
+	return v < 0 ? -v : v;
+}
+
 /* P2b.9: the accelerant's list, the SET policy, the display_mode conversion, pixel-clock limits */
 static void
 accel_cases(const char* dir)
@@ -942,6 +956,115 @@ accel_cases(const char* dir)
 		check(rdcn_mode_fits(&k, &kGtf[i]) && st == B_BAD_VALUE && sCalls == 0 && !ms.head[0].stuck
 			&& memcmp(&ms.head[0].mode, &nat, sizeof(nat)) == 0, what);
 	}
+	/*
+	 * P2b.9b fix A, the accelerant's pick (rdcn_list_pick): an exact entry picks itself; a GTF
+	 * timing (other totals) of a listed size within 1 Hz of that size's nearest listed refresh
+	 * picks the entry; else NULL. B3: 640x480 and 720x480 at Screen's carried-over 60.3 Hz
+	 */
+	uint32 self = 0;
+	for (uint32 i = 0; i < n; i++)
+		self += rdcn_list_pick(all, n, &all[i]) == &all[i];
+	check(self == n, "pick: every listed entry picks itself");
+	static const struct { uint32 w, h, mhz, want_khz; const char* what; } kPick[] = {
+		{ 640, 480, 60300, 25175, "640x480 GTF at 60.3 Hz -> listed 59.94" },
+		{ 720, 480, 60300, 27000, "720x480 GTF at 60.3 Hz -> listed 59.94" },
+		{ 720, 576, 50400, 27000, "720x576 GTF at 50.4 Hz -> listed 50" },
+		{ 720, 576, 60000, 0, "720x576 GTF at 60 Hz: refused" },
+		{ 1920, 1080, 55000, 0, "1920x1080 GTF at 55 Hz: refused (9a)" },
+		{ 1920, 1080, 57000, 0, "1920x1080 GTF at 57 Hz: refused (9a)" },
+		{ 1920, 1080, 59100, 148500, "1920x1080 GTF at 59.1 Hz -> listed 60" },
+		{ 1920, 1080, 58900, 0, "1920x1080 GTF at 58.9 Hz: refused (1.1 Hz off)" },
+		{ 1024, 600, 60000, 0, "1024x600 (unlisted size): refused" },
+	};
+	for (size_t i = 0; i < sizeof(kPick) / sizeof(kPick[0]); i++) {
+		/* a GTF-shaped request: totals and sync no entry has, clock for the refresh */
+		dcn_mode g = { 0, (uint16)kPick[i].w, (uint16)(kPick[i].w + 16), (uint16)(kPick[i].w + 80),
+			(uint16)(kPick[i].w * 5 / 4 + 8), (uint16)kPick[i].h, (uint16)(kPick[i].h + 1),
+			(uint16)(kPick[i].h + 4), (uint16)(kPick[i].h * 21 / 20 + 3), DCN_MODE_PVSYNC };
+		g.clock_khz = (uint32)((uint64)g.htotal * g.vtotal * kPick[i].mhz / 1000000);
+		const dcn_mode* e = rdcn_list_pick(all, n, &g);
+		snprintf(what, sizeof(what), "pick %s: %u kHz total %ux%u -> %s %u kHz", kPick[i].what,
+			g.clock_khz, g.htotal, g.vtotal, e != NULL ? "entry" : "NULL", e != NULL ? e->clock_khz : 0);
+		check(kPick[i].want_khz == 0 ? e == NULL : e != NULL && e->clock_khz == kPick[i].want_khz
+			&& e->hdisplay == kPick[i].w && e->vdisplay == kPick[i].h && rdcn_list_match(all, n, e) == e,
+			what);
+	}
+	/* the kernel stays strict: the same 640x480 GTF request is unlisted to rdcn_ms_set */
+	{
+		dcn_mode g = all[0].hdisplay == 640 ? all[0] : all[1];
+		g.htotal += 16;
+		g.clock_khz = (uint32)((uint64)g.htotal * g.vtotal * 60300 / 1000000);
+		ms_samsung(&ms, &nat, 3 | RDCN_REAL_HEAD0_ANY);
+		check(g.hdisplay == 640 && rdcn_ms_set(&ms, &k, all, n, &g) == B_BAD_VALUE && sCalls == 0,
+			"kernel SET of a 640x480 GTF timing: B_BAD_VALUE (list-match strict)");
+	}
+	/*
+	 * Screen preferences' request flow (ScreenMode::_GetDisplayMode): the entry of the size within
+	 * 0.6 % of the selected refresh R with its clock recomputed for R, else a GTF timing of the
+	 * size at R. For every listed mode at its own rounded refresh, and B3's carried-over rates
+	 * 60.0 / 60.3 / 59.9: the accelerant's pick is a listed entry of that size, whose refresh is
+	 * within 1 Hz of R; 720x576 (50 Hz only) is refused at 60.x by design
+	 */
+	uint32 flows = 0, setn = 0, want = 0;
+	static const float kR[] = { 0, 60.0f, 60.3f, 59.9f };
+	for (uint32 i = 0; i < n; i++)
+		for (int r = 0; r < 4; r++) {
+			display_mode d0 = rdcn_display_mode(&all[i]);
+			float rr = (float)scr_rate(&d0);
+			float R = r == 0 ? rr : kR[r];
+			display_mode q;
+			bool listed = false;
+			for (uint32 j = 0; j < n && !listed; j++) {
+				display_mode x = rdcn_display_mode(&all[j]);
+				float xr = (float)scr_rate(&x);
+				if (x.virtual_width != all[i].hdisplay || x.virtual_height != all[i].vdisplay
+					|| dabs(xr - R) >= 0.006f * R)
+					continue;
+				q = x;
+				q.timing.pixel_clock = (uint32)((q.timing.h_total * q.timing.v_total * R) / 1000.0
+					+ 0.5);
+				listed = true;
+			}
+			if (!listed) {	/* GTF-shaped: totals no entry has */
+				q = d0;
+				q.timing.h_total += 16;
+				q.timing.pixel_clock = (uint32)(q.timing.h_total * q.timing.v_total * R / 1000.0);
+			}
+			dcn_mode m;
+			const dcn_mode* e = rdcn_from_display(&q, &m) ? rdcn_list_pick(all, n, &m) : NULL;
+			bool near = false;	/* some entry of the size within 1 Hz of R */
+			for (uint32 j = 0; j < n; j++)
+				near |= all[j].hdisplay == all[i].hdisplay && all[j].vdisplay == all[i].vdisplay
+					&& dabs(rdcn_mhz(&all[j]) / 1000.0 - R) <= 1.0;
+			flows++;
+			want += near;
+			setn += e != NULL;
+			if ((e != NULL) != near || (e != NULL && (e->hdisplay != all[i].hdisplay
+				|| e->vdisplay != all[i].vdisplay || dabs(rdcn_mhz(e) / 1000.0 - R) > 1.0)))
+				printf("     flow %ux%u@%.1f R %.1f: %s\n", all[i].hdisplay, all[i].vdisplay, rr, R,
+					e != NULL ? "picked off-size or off-rate" : "refused");
+			else
+				continue;
+			flows += 1000;	/* mark the failure */
+		}
+	snprintf(what, sizeof(what), "Screen flow: %u of %u requests SET (%u expected: an entry of the"
+		" size within 1 Hz of R), every own-refresh request of the 17 among them", setn, flows % 1000,
+		want);
+	check(flows < 1000 && setn == want, what);
+	{	/* each listed mode at its own rounded refresh (Screen's menu or 'Other...') is SET */
+		uint32 own = 0;
+		for (uint32 i = 0; i < n; i++) {
+			display_mode q = rdcn_display_mode(&all[i]);
+			float R = (float)scr_rate(&q);
+			q.timing.pixel_clock = (uint32)((q.timing.h_total * q.timing.v_total * R) / 1000.0 + 0.5);
+			dcn_mode m;
+			const dcn_mode* e = rdcn_from_display(&q, &m) ? rdcn_list_pick(all, n, &m) : NULL;
+			own += e == &all[i];
+		}
+		snprintf(what, sizeof(what), "Screen flow: %u of %u listed modes at their own refresh SET as"
+			" that entry", own, n);
+		check(own == n, what);
+	}
 	ms_samsung(&ms, &nat, 3);
 	check(rdcn_hz(&all[9]) == 60 && all[9].hdisplay == 1280
 		&& rdcn_ms_set(&ms, &k, all, n, &all[9]) == B_NOT_ALLOWED && !ms.head[0].stuck,
@@ -1003,6 +1126,45 @@ accel_cases(const char* dir)
 	check(a.clock_khz == 148500 && rdcn_mode_fits(&k, &a), "Screen preferences' 1080p50 clock fits");
 }
 
+/* P2b.9b fix B: the bring-up's choice for the GOP surface it finds (rdcn_gop_plan) */
+static void
+gop_cases(void)
+{
+	static const dcn_mode nat = { 148500, 1920, 2008, 2052, 2200, 1080, 1084, 1089, 1125, 3 };
+	static const struct { dcn_surface g; uint32 w, h, bpr; int want; const char* what; } k[] = {
+		{ { 0, 7680, 1920, 1080, DCN_FMT_ARGB8888 }, 1920, 1080, 7680, RDCN_GOP_ADOPT,
+			"native GOP (1920x1080 pitch 7680): plain adopt" },
+		{ { 0, 3328, 1920, 1080, DCN_FMT_ARGB8888 }, 800, 600, 3328, RDCN_GOP_REBUILD,
+			"800x600 GOP pitch 3328 on 1080p (B3 reboot): rebuild" },
+		{ { 0, 2560, 1920, 1080, DCN_FMT_ARGB8888 }, 640, 480, 2560, RDCN_GOP_REBUILD,
+			"640x480 GOP pitch 2560 on 1080p: rebuild" },
+		{ { 0, 3328, 1920, 1080, 0 }, 800, 600, 3328, RDCN_GOP_FAIL, "800x600 GOP, not 32 bit: fail" },
+		{ { 1 << 20, 3328, 1920, 1080, DCN_FMT_ARGB8888 }, 800, 600, 3328, RDCN_GOP_FAIL,
+			"800x600 GOP at offset 1 MiB: fail" },
+		{ { 0, 3328, 1920, 1080, DCN_FMT_ARGB8888 }, 800, 600, 3200, RDCN_GOP_FAIL,
+			"boot info pitch differs from HUBP0: fail" },
+		{ { 0, 3328, 1920, 1080, DCN_FMT_ARGB8888 }, 2560, 600, 3328, RDCN_GOP_FAIL,
+			"buffer wider than the timing: fail" },
+		{ { 0, 3328, 1920, 1080, DCN_FMT_ARGB8888 }, 800, 1200, 3328, RDCN_GOP_FAIL,
+			"buffer taller than the timing: fail" },
+		{ { 0, 3328, 1920, 1080, DCN_FMT_ARGB8888 }, 0, 0, 0, RDCN_GOP_FAIL,
+			"no boot frame buffer info: fail" },
+		{ { 0, 3328, 1920, 1080, DCN_FMT_ARGB8888 }, 1000, 600, 3328, RDCN_GOP_FAIL,
+			"pitch below the buffer width: fail" },
+	};
+	for (size_t i = 0; i < sizeof(k) / sizeof(k[0]); i++) {
+		dcn_surface o;
+		int r = rdcn_gop_plan(&nat, &k[i].g, k[i].w, k[i].h, k[i].bpr, &o);
+		bool surf = r == RDCN_GOP_REBUILD ? o.carve_offset == 0 && o.pitch_bytes == 7680
+			&& o.width == 1920 && o.height == 1080 && o.format == DCN_FMT_ARGB8888
+			: memcmp(&o, &k[i].g, sizeof(o)) == 0;
+		char what[256];
+		snprintf(what, sizeof(what), "gop plan %s (got %d, surface %ux%u pitch %u)", k[i].what, r,
+			o.width, o.height, o.pitch_bytes);
+		check(r == k[i].want && surf, what);
+	}
+}
+
 int
 main(int argc, char** argv)
 {
@@ -1043,6 +1205,7 @@ main(int argc, char** argv)
 	rate_cases();
 	check(rdcn_ms_selftest(say), "modeset machine and slots");
 	accel_cases(dir);
+	gop_cases();
 	printf("host selftest: %s (%d failed)\n", sBad == 0 ? "PASS" : "FAIL", sBad);
 	return sBad != 0;
 }

@@ -2,7 +2,7 @@
  * Copyright 2026 Druware. Distributed under the terms of the MIT License.
  *
  * EDID 1.3 + CTA-861 mode list (docs/AMDGPU-P2B-PLAN.md 2.1), shared by the
- * kernel dev commands, the accelerant (P2b.9) and the host tests. Raw EDID
+ * kernel dev commands, the kernel's accelerant list (P2b.9) and the host tests. Raw EDID
  * bytes in, a sorted dcn_mode list out:
  *   edid      every progressive timing the EDID endorses: base and CTA DTDs,
  *             then CTA VICs (rdcn_vic), then established and standard timings
@@ -104,6 +104,34 @@ rdcn_mode_fits(const struct rdcn_sink* k, const dcn_mode* m)
 		&& (k->pref.clock_khz == 0
 			|| (m->hdisplay <= k->pref.hdisplay && m->vdisplay <= k->pref.vdisplay))
 		&& (uint64)rdcn_pitch(m->hdisplay) * m->vdisplay <= RDCN_SLOT_SIZE;
+}
+
+/*
+ * GET_PIXEL_CLOCK_LIMITS for totals ht x vt (P2b.9): the clocks rdcn_mode_fits admits (refresh
+ * vmin..vmax, line rate hmin..hmax kHz, the range's max clock, TMDS, 25-165 MHz), each bound
+ * rounded inward so both ends fit; false: none
+ */
+static inline bool
+rdcn_clock_limits(const struct rdcn_sink* k, uint32 ht, uint32 vt, uint32* lo, uint32* hi)
+{
+	uint64 f = (uint64)ht * vt, l = RDCN_CLOCK_MIN, h = RDCN_CLOCK_MAX, v;
+	if (f == 0)
+		return false;
+	if (k->range) {
+		v = (k->vmin * f + 999) / 1000;
+		l = v > l ? v : l;
+		v = (uint64)k->hmin * ht;
+		l = v > l ? v : l;
+		v = k->vmax * f / 1000;
+		h = v < h ? v : h;
+		v = (uint64)k->hmax * ht;
+		h = v < h ? v : h;
+		h = k->max_khz != 0 && k->max_khz < h ? k->max_khz : h;
+	}
+	h = k->tmds_khz != 0 && k->tmds_khz < h ? k->tmds_khz : h;
+	*lo = (uint32)l;
+	*hi = (uint32)h;
+	return l <= h;
 }
 
 static inline void

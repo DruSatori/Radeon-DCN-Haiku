@@ -6,7 +6,9 @@
  * reference decoder (also after a nearest-neighbour rescale to 1280x720), the
  * modeset machine and the slot allocator (rdcn_ms_selftest, the same code the
  * kernel's selftest command runs), and (P2b.3b) the P2b.3 dry plans replayed
- * through GATE_MODESET with mutated writes and DMUB commands. Built and run by
+ * through GATE_MODESET with mutated writes and DMUB commands; (P2b.9) the
+ * accelerant's list, SET policy, display_mode conversion and pixel-clock
+ * limits on the Samsung fixture. Built and run by
  * tools/check_build.sh:
  *   cc -Iinclude -Isrc/kernel tests/host_selftest.c src/kernel/modeset.c
  *     src/kernel/gate_modeset.c
@@ -23,6 +25,23 @@
 #include "modeset.h"
 #define P1A_HOST_TYPES
 #include "../driver/p1a/p1a_gate.h"
+
+/* the Accelerant.h types and flags rdcn_dmode.h (the accelerant's conversion) uses */
+typedef struct {
+	uint32 pixel_clock;
+	uint16 h_display, h_sync_start, h_sync_end, h_total, v_display, v_sync_start, v_sync_end,
+		v_total;
+	uint32 flags;
+} display_timing;
+typedef struct {
+	display_timing timing;
+	uint32 space;
+	uint16 virtual_width, virtual_height, h_display_start, v_display_start;
+	uint32 flags;
+} display_mode;
+enum { B_TIMING_INTERLACED = 1 << 28, B_POSITIVE_HSYNC = 1 << 29, B_POSITIVE_VSYNC = 1 << 30 };
+enum { B_RGB32 = 0x0008 };
+#include "rdcn_dmode.h"
 
 static int sBad;
 
@@ -673,6 +692,158 @@ gate_cases(const char* dir)
 	reprogram_cases(dir, &lit, &fe, &rp);
 }
 
+/* P2b.9 steps: every call succeeds and is counted */
+static uint32 sCalls;
+
+static status_t
+ok_step(void* c, int head, const dcn_mode* m, const dcn_surface* s)
+{
+	sCalls++;
+	return B_OK;
+}
+
+static status_t
+ok_step_f(void* c, int head, const dcn_mode* m, const dcn_surface* s, uint32 f)
+{
+	sCalls++;
+	return B_OK;
+}
+
+static void
+ok_publish(void* c, int head, const dcn_mode* m, const dcn_surface* s)
+{
+	sCalls++;
+}
+
+static const struct rdcn_ms_ops kOk = { ok_step, ok_step, ok_step_f, ok_step_f, ok_publish, quiet };
+
+/* the machine on the Samsung's adopted mode (its EDID DTD), head 0 live */
+static void
+ms_samsung(struct rdcn_ms* ms, const dcn_mode* native, uint32 real)
+{
+	memset(ms, 0, sizeof(*ms));
+	ms->ops = &kOk;
+	ms->state = RDCN_MS_UP;
+	ms->real = real;
+	ms->native = *native;
+	ms->gop = (dcn_surface){ 0, 7680, 1920, 1080, DCN_FMT_ARGB8888 };
+	ms->head[0].live = true;
+	ms->head[0].mode = ms->head[0].dc_mode = *native;
+	ms->head[0].surf = ms->gop;
+	sCalls = 0;
+}
+
+/* P2b.9: the accelerant's list, the SET policy, the display_mode conversion, pixel-clock limits */
+static void
+accel_cases(const char* dir)
+{
+	static uint8 e[2048];
+	static dcn_mode l[RDCN_LIST_MAX], all[RDCN_LIST_MAX];
+	struct rdcn_sink k;
+	struct rdcn_ms ms;
+	char what[512];
+	size_t len = load(dir, "samsung-c27f591", e, sizeof(e));
+	uint32 n = rdcn_edid_list(e, len, RDCN_LIST_EDID, &k, all, RDCN_LIST_MAX), m;
+	dcn_mode nat = k.pref;
+	check(n == 17 && nat.clock_khz == 148500 && nat.htotal == 2200, "Samsung: 17 modes, DTD 1080p60");
+	/* the 9a lock (real 3): the native geometry only -> 1080p60 (native, first) and 1080p50 */
+	memcpy(l, all, sizeof(l));
+	m = n;
+	ms_samsung(&ms, &nat, 3);
+	status_t st = rdcn_ms_list(&ms, l, &m, RDCN_LIST_MAX);
+	snprintf(what, sizeof(what), "list under the 9a lock: %u modes, [0] %ux%u@%u, [1] %ux%u@%u,"
+		" DC validated %u", m, l[0].hdisplay, l[0].vdisplay, rdcn_hz(&l[0]), l[1].hdisplay,
+		l[1].vdisplay, rdcn_hz(&l[1]), sCalls);
+	check(st == B_OK && m == 2 && memcmp(&l[0], &nat, sizeof(nat)) == 0 && l[1].hdisplay == 1920
+		&& l[1].vdisplay == 1080 && rdcn_hz(&l[1]) == 50 && sCalls == 1 && ms.busy == 0, what);
+	/* the lock lifted (9b): all 17, native first, then the sorted rest */
+	memcpy(l, all, sizeof(l));
+	m = n;
+	ms_samsung(&ms, &nat, 3 | RDCN_REAL_HEAD0_ANY);
+	st = rdcn_ms_list(&ms, l, &m, RDCN_LIST_MAX);
+	check(st == B_OK && m == 17 && memcmp(&l[0], &nat, sizeof(nat)) == 0 && l[1].hdisplay == 640
+		&& l[16].hdisplay == 1920 && rdcn_hz(&l[16]) == 50 && sCalls == 16,
+		"list, lock lifted: 17, native first, 16 validated");
+	/* head 0 stuck: native only; machine busy: B_BUSY, list untouched */
+	memcpy(l, all, sizeof(l));
+	m = n;
+	ms.head[0].stuck = true;
+	check(rdcn_ms_list(&ms, l, &m, RDCN_LIST_MAX) == B_OK && m == 1, "list, head 0 stuck: native only");
+	ms.busy = 1;
+	m = n;
+	check(rdcn_ms_list(&ms, l, &m, RDCN_LIST_MAX) == B_BUSY && m == n, "list, machine busy: B_BUSY");
+	/* native missing from a full list: inserted at 0, the last entry dropped */
+	for (uint32 i = 0; i < RDCN_LIST_MAX; i++)
+		l[i] = all[0];
+	m = RDCN_LIST_MAX;
+	ms_samsung(&ms, &nat, 3 | RDCN_REAL_HEAD0_ANY);
+	check(rdcn_ms_list(&ms, l, &m, RDCN_LIST_MAX) == B_OK && m == RDCN_LIST_MAX
+		&& memcmp(&l[0], &nat, sizeof(nat)) == 0 && l[1].hdisplay == 640,
+		"list without native (full): native inserted first");
+	/* modes native (the default): one mode */
+	m = rdcn_edid_list(e, len, RDCN_LIST_NATIVE, &k, l, RDCN_LIST_MAX);
+	ms_samsung(&ms, &nat, 3);
+	check(rdcn_ms_list(&ms, l, &m, RDCN_LIST_MAX) == B_OK && m == 1
+		&& memcmp(&l[0], &nat, sizeof(nat)) == 0, "list, modes native: 1");
+	/* SET: 1080p30 (VIC 34) is under the range's vmin -> B_BAD_VALUE, no step, not stuck (also
+	 * with the lock lifted); 1080p50 runs, a second SET of it is a no-op (validate only) */
+	const dcn_mode* p30 = rdcn_vic(34);
+	ms_samsung(&ms, &nat, 3);
+	check(p30 != NULL && rdcn_hz(p30) == 30 && rdcn_ms_set(&ms, &k, p30) == B_BAD_VALUE
+		&& sCalls == 0 && !ms.head[0].stuck, "SET 1080p30: outside the range, B_BAD_VALUE, no step");
+	ms.real |= RDCN_REAL_HEAD0_ANY;
+	check(rdcn_ms_set(&ms, &k, p30) == B_BAD_VALUE && sCalls == 0,
+		"SET 1080p30, lock lifted: B_BAD_VALUE, no step");
+	ms.real = 3;
+	const dcn_mode* p50 = &all[15];
+	st = rdcn_ms_set(&ms, &k, p50);
+	uint32 c1 = sCalls;
+	status_t st2 = rdcn_ms_set(&ms, &k, p50);
+	snprintf(what, sizeof(what), "SET 1080p50: %d after %u steps; again: %d after %u (validate only)",
+		st, c1, st2, sCalls - c1);
+	check(rdcn_hz(p50) == 50 && st == B_OK && c1 == 5 && st2 == B_OK && sCalls - c1 == 1
+		&& memcmp(&ms.head[0].mode, p50, sizeof(*p50)) == 0, what);
+	check(rdcn_hz(&all[9]) == 60 && all[9].hdisplay == 1280
+		&& rdcn_ms_set(&ms, &k, &all[9]) == B_NOT_ALLOWED && !ms.head[0].stuck,
+		"SET 1280x720@60 under the 9a lock: B_NOT_ALLOWED, not stuck");
+	/* display_mode round trip for every listed mode; refusals */
+	bool rt = true;
+	for (uint32 i = 0; i < n; i++) {
+		display_mode d = rdcn_display_mode(&all[i]);
+		dcn_mode b;
+		rt = rt && rdcn_from_display(&d, &b) && memcmp(&b, &all[i], sizeof(b)) == 0
+			&& d.space == B_RGB32 && d.virtual_width == all[i].hdisplay && d.flags == 0;
+	}
+	display_mode d = rdcn_display_mode(&nat), v = d, sp = d, pn = d;
+	dcn_mode b;
+	v.virtual_width = 3840;
+	sp.space = 0x0005;	/* B_RGB16 */
+	pn.h_display_start = 8;
+	check(rt && d.timing.flags == (B_POSITIVE_HSYNC | B_POSITIVE_VSYNC) && !rdcn_from_display(&v, &b)
+		&& !rdcn_from_display(&sp, &b) && !rdcn_from_display(&pn, &b),
+		"display_mode round trip (17 modes, polarity); virtual desktop, 16 bit, panning refused");
+	/* pixel-clock limits for the 1080p60 porches: the clocks the range admits, both ends fit */
+	uint32 lo, hi;
+	bool lim = rdcn_clock_limits(&k, 2200, 1125, &lo, &hi);
+	dcn_mode a = nat, z = nat;
+	a.clock_khz = lo;
+	z.clock_khz = hi;
+	snprintf(what, sizeof(what), "pixel-clock limits 2200x1125 (range %u-%u Hz %u-%u kHz max %u kHz,"
+		" TMDS %u): %u-%u kHz = %u.%03u-%u.%03u Hz, both ends fit", k.vmin, k.vmax, k.hmin, k.hmax,
+		k.max_khz, k.tmds_khz, lo, hi, rdcn_mhz(&a) / 1000, rdcn_mhz(&a) % 1000, rdcn_mhz(&z) / 1000,
+		rdcn_mhz(&z) % 1000);
+	check(lim && lo == (k.vmin * 2475000u + 999) / 1000 && hi <= 165000 && rdcn_mode_fits(&k, &a)
+		&& rdcn_mode_fits(&k, &z) && lo > p30->clock_khz && lo <= 148500 && hi >= 148500, what);
+	struct rdcn_sink none;
+	memset(&none, 0, sizeof(none));
+	check(rdcn_clock_limits(&none, 2200, 1125, &lo, &hi) && lo == 25000 && hi == 165000
+		&& !rdcn_clock_limits(&none, 0, 1125, &lo, &hi), "pixel-clock limits without a range: 25-165 MHz");
+	/* F5: Screen preferences' clock for 1080p50 (h_total x v_total x Hz / 1000 + 0.5) fits */
+	a = *p50;
+	a.clock_khz = (uint32)((uint64)a.htotal * a.vtotal * 50 / 1000.0 + 0.5);
+	check(a.clock_khz == 148500 && rdcn_mode_fits(&k, &a), "Screen preferences' 1080p50 clock fits");
+}
+
 int
 main(int argc, char** argv)
 {
@@ -712,6 +883,7 @@ main(int argc, char** argv)
 	scanout_cases();
 	rate_cases();
 	check(rdcn_ms_selftest(say), "modeset machine and slots");
+	accel_cases(dir);
 	printf("host selftest: %s (%d failed)\n", sBad == 0 ? "PASS" : "FAIL", sBad);
 	return sBad != 0;
 }

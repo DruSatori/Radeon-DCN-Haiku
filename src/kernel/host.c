@@ -77,6 +77,11 @@
  * the lit head's front-end rebuild, then <s> s of read-only sampling. P2b.7:
  * modeset 0 WxH@Hz <s> (the native geometry), the lit link reprogrammed, the
  * hold, then the return to native and a 5 s hold, in one command.
+ * P2b.9 (accelerant): RDCN_GET_MODES (head 0's list, built once: the sink's
+ * EDID list of the modes setting, cut to what the machine runs now, native
+ * first) and RDCN_SET_MODE (the sink's range, then rdcn_modeset head 0, no
+ * hold, no return); both and the head commands share one command lock
+ * (B_BUSY to the loser).
  * After each: the write trace (refused writes per register) and the state.
  * /dev/misc/radeon_dcn_trace reads back every kept write (trace_read).
  *
@@ -109,8 +114,8 @@ typedef enum bios_type_enum bios_type_enum;
 #include "../../driver/p1a/p1a_gate.h"
 #include "gate_modeset.h"
 #include "modeset.h"
-#include "rdcn_edid.h"
 #include "rdcn_ioctl.h"
+#include "rdcn_dmode.h"
 #include "rdcn_pattern.h"
 
 #define EXPORT		__attribute__((visibility("default")))
@@ -389,7 +394,14 @@ static void* sFb;		/* the kernel mapping of the GOP surface (sFbArea) */
 /* P2b.0: the modeset machine (modeset.c); its steps are below rdcn_bringup */
 static struct rdcn_ms sMs;
 static const char* const kModes[] = { "native", "edid", "standard" };
-static int sModes = RDCN_LIST_NATIVE;	/* setting modes; its consumer is the accelerant (P2b.9) */
+static int sModes = RDCN_LIST_NATIVE;	/* setting modes: the policy of the accelerant's list */
+/*
+ * P2b.9: the command lock of the head commands, RDCN_GET_MODES and RDCN_SET_MODE (their statics
+ * and sMs's hold/return sequences). Not blocking: a dev hold runs up to 600 s, and app_server
+ * calls SET_DISPLAY_MODE under its drawing lock, so the loser gets B_BUSY at once
+ */
+static int32 sCmdLock;
+static struct rdcn_modes sModeList;	/* head 0's, built once under the lock; version 0: not yet */
 
 static status_t
 bringup_run(struct bringup* b)
@@ -1632,10 +1644,7 @@ bringup_commit(const char* s, bool fail)
 	sShared->bytes_per_row = gop->pitch_bytes;
 	/* P2a.5 (radeon_dcn.accelerant): the live timing, the sink EDID DTD with the OTG geometry */
 	const dcn_mode* m = &sLive.m;
-	sShared->current_mode.timing = (display_timing){ m->clock_khz, m->hdisplay, m->hsync_start,
-		m->hsync_end, m->htotal, m->vdisplay, m->vsync_start, m->vsync_end, m->vtotal,
-		(m->flags & DCN_MODE_PHSYNC ? B_POSITIVE_HSYNC : 0)
-			| (m->flags & DCN_MODE_PVSYNC ? B_POSITIVE_VSYNC : 0) };
+	sShared->current_mode.timing = rdcn_timing(m);
 	strlcpy(sShared->name, "Radeon 780M (DCN 3.1.4)", sizeof(sShared->name));
 	sShared->vram_size = sVramSize > UINT32_MAX ? UINT32_MAX : (uint32)sVramSize;
 	/* the loader decoded the EDID the GOP read; no decoder here, so check it is this sink's */
@@ -2538,15 +2547,12 @@ ms_verify(void* c, int head, const dcn_mode* m, const dcn_surface* s, uint32 f)
 	return ok ? B_OK : B_ERROR;
 }
 
-/* 2.3 step 8, head 0; shortcut: the accelerant re-reads none of this before P2b.9 (fb_offset,
- * generation), which is why no head-0 slot modeset may run before then */
+/* 2.3 step 8, head 0: always the GOP surface (P2b.9 D1), so the accelerant's clone and
+ * bytes_per_row stay valid; it reads current_mode after SET returns */
 static void
 ms_publish(void* c, int head, const dcn_mode* m, const dcn_surface* s)
 {
-	sShared->current_mode.timing = (display_timing){ m->clock_khz, m->hdisplay, m->hsync_start,
-		m->hsync_end, m->htotal, m->vdisplay, m->vsync_start, m->vsync_end, m->vtotal,
-		(m->flags & DCN_MODE_PHSYNC ? B_POSITIVE_HSYNC : 0)
-			| (m->flags & DCN_MODE_PVSYNC ? B_POSITIVE_VSYNC : 0) };
+	sShared->current_mode.timing = rdcn_timing(m);
 	sShared->current_mode.virtual_width = s->width;
 	sShared->current_mode.virtual_height = s->height;
 	sShared->bytes_per_row = s->pitch_bytes;
@@ -2865,7 +2871,7 @@ head0_hold(const char* s, uint32 seconds)
  * 0 stuck (the machine), so nothing is tried again this boot.
  */
 static status_t
-cmd_head(const char* cmd)
+cmd_head_run(const char* cmd)
 {
 	static uint8 e[2048];
 	size_t len = sizeof(e);
@@ -2940,6 +2946,58 @@ cmd_head(const char* cmd)
 	}
 	report_state(s);
 	return st;
+}
+
+static bool
+cmd_lock(void)
+{
+	return __atomic_exchange_n(&sCmdLock, 1, __ATOMIC_ACQUIRE) == 0;
+}
+
+static void
+cmd_unlock(void)
+{
+	__atomic_store_n(&sCmdLock, 0, __ATOMIC_RELEASE);
+}
+
+static status_t
+cmd_head(const char* cmd)
+{
+	if (!cmd_lock()) {
+		report("%s: refused: another head command or an accelerant mode call runs\n", cmd);
+		return B_BUSY;
+	}
+	status_t st = cmd_head_run(cmd);
+	cmd_unlock();
+	return st;
+}
+
+/* P2b.9, under the command lock: head 0's list for the accelerant, once (D2, D5) */
+static status_t
+modes_build(void)
+{
+	static uint8 e[2048];
+	size_t len = sizeof(e);
+	struct rdcn_modes* l = &sModeList;
+	if (l->version != 0)
+		return B_OK;
+	if (!head_edid(0, e, &len))
+		return B_NO_INIT;
+	uint32 n = rdcn_edid_list(e, len, sModes, &l->sink, l->modes, RDCN_LIST_MAX), all = n;
+	status_t st = rdcn_ms_list(&sMs, l->modes, &n, RDCN_LIST_MAX);
+	if (st != B_OK)
+		return st;
+	l->count = n;
+	l->version = RDCN_MODES_VERSION;
+	char line[320] = "";
+	size_t o = 0;
+	for (uint32 i = 0; i < n && o < sizeof(line); i++)	/* the report truncates visibly */
+		o += snprintf(line + o, sizeof(line) - o, " %ux%u@%u.%03u", l->modes[i].hdisplay,
+			l->modes[i].vdisplay, rdcn_mhz(&l->modes[i]) / 1000, rdcn_mhz(&l->modes[i]) % 1000);
+	report("modes: head 0 %s list: %u sink modes, %u the machine runs now (head 0 %s):%s\n",
+		kModes[sModes], all, n, sMs.real & RDCN_REAL_HEAD0_ANY ? "any geometry"
+			: "the native geometry only", line);
+	return B_OK;
 }
 
 EXPORT void
@@ -3027,6 +3085,38 @@ rdcn_control(void* cookie, uint32 op, void* arg, size_t len)
 				return B_NO_INIT;
 			status_t st = retrace_sem(&sem);
 			return st != B_OK ? st : user_memcpy(arg, &sem, sizeof(sem));
+		}
+		case RDCN_GET_MODES:
+		{
+			if (atomic_get(&sBu.state) != BU_UP)
+				return B_NO_INIT;
+			if (len < sizeof(sModeList))
+				return B_BAD_VALUE;
+			if (!cmd_lock())
+				return B_BUSY;
+			status_t st = modes_build();
+			cmd_unlock();
+			return st != B_OK ? st : user_memcpy(arg, &sModeList, sizeof(sModeList));
+		}
+		case RDCN_SET_MODE:
+		{
+			dcn_mode m;
+			if (atomic_get(&sBu.state) != BU_UP)
+				return B_NO_INIT;
+			if (len < sizeof(m))
+				return B_BAD_VALUE;
+			if (user_memcpy(&m, arg, sizeof(m)) != B_OK)
+				return B_BAD_ADDRESS;
+			if (!cmd_lock())
+				return B_BUSY;
+			status_t st = modes_build();
+			if (st == B_OK)
+				st = rdcn_ms_set(&sMs, &sModeList.sink, &m);
+			cmd_unlock();
+			report("set-mode: head 0 %ux%u@%u.%03u %u kHz total %ux%u -> %s\n", m.hdisplay,
+				m.vdisplay, rdcn_mhz(&m) / 1000, rdcn_mhz(&m) % 1000, m.clock_khz, m.htotal, m.vtotal,
+				strerror(st));
+			return st;
 		}
 	}
 	return B_DEV_INVALID_IOCTL;

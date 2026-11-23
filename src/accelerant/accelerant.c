@@ -6,12 +6,14 @@
  *
  * radeon_dcn.accelerant (P2a.5, docs/AMDGPU-P2A-PLAN.md 3.1-3.2): Haiku's
  * framebuffer accelerant (accelerant.cpp, mode.cpp, hooks.cpp) in one C file,
- * for the radeon_dcn graphics node. Differences: the one mode is the live
- * timing the driver adopted (sink EDID DTD, filled into current_mode by the
- * driver), no mode-list area; a real device info; the retrace semaphore of
- * the driver's poller (RDCN_GET_RETRACE_SEM). The first VESA_GET_PRIVATE_DATA
- * runs the driver's bring-up (once per boot); any failure here makes
- * app_server fall back to the next node (framebuffer).
+ * for the radeon_dcn graphics node. Differences: a real device info; the
+ * retrace semaphore of the driver's poller (RDCN_GET_RETRACE_SEM). The first
+ * VESA_GET_PRIVATE_DATA runs the driver's bring-up (once per boot); any
+ * failure here makes app_server fall back to the next node (framebuffer).
+ * P2b.9: the mode list is the driver's (RDCN_GET_MODES: the sink's modes the
+ * machine runs now, native first; the live mode alone if that fails), a SET
+ * of another timing is RDCN_SET_MODE (the frame buffer stays the GOP surface
+ * at its pitch), the pixel-clock limits are the sink's range for the totals.
  */
 #include <Accelerant.h>
 #include <OS.h>
@@ -25,6 +27,9 @@ typedef enum bios_type_enum bios_type_enum;
 #include <unistd.h>
 
 #include "rdcn_ioctl.h"
+#include "rdcn_dmode.h"
+
+#include <errno.h>
 
 static struct {
 	int device;
@@ -33,6 +38,8 @@ static struct {
 	const struct vesa_shared_info* shared;
 	void* fb;
 	sem_id retrace;
+	struct rdcn_modes modes;	/* count 0: the live mode alone */
+	display_mode mode;	/* what SET_DISPLAY_MODE accepted (app_server compares it) */
 } sInfo = { -1, false, -1, -1, NULL, NULL, -1 };
 
 /* the primary and every clone */
@@ -52,6 +59,10 @@ init_common(int device, bool isClone)
 	/* the driver gives a new semaphore to the caller's team only when it has none alive */
 	if (ioctl(device, RDCN_GET_RETRACE_SEM, &sInfo.retrace, sizeof(sem_id)) != 0)
 		sInfo.retrace = -1;	/* app_server paces by a timer */
+	if (ioctl(device, RDCN_GET_MODES, &sInfo.modes, sizeof(sInfo.modes)) != 0
+		|| sInfo.modes.version != RDCN_MODES_VERSION)
+		sInfo.modes.count = 0;
+	sInfo.mode = sInfo.shared->current_mode;	/* also after an app_server restart */
 	return B_OK;
 }
 
@@ -141,36 +152,47 @@ rdcn_retrace_semaphore(void)
 static uint32
 rdcn_mode_count(void)
 {
-	return 1;
+	return sInfo.modes.count != 0 ? sInfo.modes.count : 1;
 }
 
 static status_t
 rdcn_get_mode_list(display_mode* modes)
 {
-	modes[0] = sInfo.shared->current_mode;
+	if (sInfo.modes.count == 0)
+		modes[0] = sInfo.shared->current_mode;
+	for (uint32 i = 0; i < sInfo.modes.count; i++)
+		modes[i] = rdcn_display_mode(&sInfo.modes.modes[i]);
 	return B_OK;
 }
 
-/* the live mode's geometry, space and display start (framebuffer's operator==) */
+/* F3: the head runs exactly m's timing (clock, totals, sync and polarity), not only its size */
 static bool
-is_live(const display_mode* m)
+is_live(const dcn_mode* m)
 {
-	const display_mode* c = &sInfo.shared->current_mode;
-	return m != NULL && m->space == c->space && m->virtual_width == c->virtual_width
-		&& m->virtual_height == c->virtual_height && m->h_display_start == c->h_display_start
-		&& m->v_display_start == c->v_display_start;
+	dcn_mode c = rdcn_from_timing(&sInfo.shared->current_mode.timing);
+	return memcmp(m, &c, sizeof(c)) == 0;
 }
 
 static status_t
 rdcn_set_display_mode(display_mode* mode)
 {
-	return is_live(mode) ? B_OK : B_BAD_VALUE;	/* nothing to program: P2b */
+	dcn_mode m;
+	if (mode == NULL || !rdcn_from_display(mode, &m))
+		return B_BAD_VALUE;
+	/* the live timing needs no call (also while head 0 is stuck: app_server's fallback) */
+	if (!is_live(&m) && ioctl(sInfo.device, RDCN_SET_MODE, &m, sizeof(m)) != 0)
+		return errno;	/* the driver's status (Haiku's errno is the status_t) */
+	sInfo.mode = *mode;
+	return B_OK;
 }
 
 static status_t
 rdcn_get_display_mode(display_mode* mode)
 {
-	*mode = sInfo.shared->current_mode;
+	dcn_mode m;
+	/* the accepted mode while the head runs it; after a dev command or a revert, the live one */
+	rdcn_from_display(&sInfo.mode, &m);
+	*mode = is_live(&m) ? sInfo.mode : sInfo.shared->current_mode;
 	return B_OK;
 }
 
@@ -183,16 +205,28 @@ rdcn_get_frame_buffer_config(frame_buffer_config* config)
 	return B_OK;
 }
 
+/* a listed size: the clocks the sink's range admits for mode's totals (F5: Screen preferences
+ * synthesizes the refresh from them); without a list, the live timing only */
 static status_t
 rdcn_get_pixel_clock_limits(display_mode* mode, uint32* low, uint32* high)
 {
 	const display_timing* t = &sInfo.shared->current_mode.timing;
-	if (mode == NULL || mode->timing.h_display != t->h_display
-		|| mode->timing.v_display != t->v_display || mode->timing.h_total != t->h_total
-		|| mode->timing.v_total != t->v_total)
+	if (mode == NULL)
 		return B_BAD_VALUE;
-	*low = *high = t->pixel_clock;
-	return B_OK;
+	if (sInfo.modes.count == 0) {
+		if (mode->timing.h_display != t->h_display || mode->timing.v_display != t->v_display
+			|| mode->timing.h_total != t->h_total || mode->timing.v_total != t->v_total)
+			return B_BAD_VALUE;
+		*low = *high = t->pixel_clock;
+		return B_OK;
+	}
+	for (uint32 i = 0; i < sInfo.modes.count; i++) {
+		const dcn_mode* m = &sInfo.modes.modes[i];
+		if (m->hdisplay == mode->timing.h_display && m->vdisplay == mode->timing.v_display)
+			return rdcn_clock_limits(&sInfo.modes.sink, mode->timing.h_total, mode->timing.v_total,
+				low, high) ? B_OK : B_BAD_VALUE;
+	}
+	return B_BAD_VALUE;
 }
 
 static status_t

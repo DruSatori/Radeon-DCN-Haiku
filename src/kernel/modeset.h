@@ -13,9 +13,10 @@
 
 enum { RDCN_HEADS = 2 };
 
-/* VRAM: the GOP surface at 0 (native, head 0); slots [8, 56) MiB; reserve [56, 64) (P2c cursor) */
-#define RDCN_SLOT_A		(8ull << 20)	/* head 0 ping */
-#define RDCN_SLOT_B		(24ull << 20)	/* head 0 pong */
+/* VRAM: the GOP surface at 0 (head 0, every mode: P2b.9 D1); slots [8, 56) MiB; reserve [56, 64)
+ * (P2c cursor) */
+#define RDCN_SLOT_A		(8ull << 20)	/* reserved (was head 0 ping) */
+#define RDCN_SLOT_B		(24ull << 20)	/* reserved (was head 0 pong) */
 #define RDCN_SLOT_HEAD1		(40ull << 20)
 #define RDCN_SLOT_RESERVE	(56ull << 20)
 #define RDCN_SLOT_BYTES		(16ull << 20)
@@ -68,12 +69,19 @@ struct rdcn_ms {
 	struct rdcn_ms_head head[RDCN_HEADS];
 };
 
-/* the surface for m on head (2.2): head 0 at the native geometry -> the GOP surface (P2b.7),
- * else the slot head 0 is not scanning (ping-pong A/B); head 1 -> its slot. false: m does not
- * fit a slot */
+/* the surface for m on head (2.2): head 0 -> the GOP surface at the GOP pitch with m's size
+ * (P2b.9 D1); head 1 -> its slot. false: m does not fit */
 bool rdcn_slot_pick(const struct rdcn_ms* ms, int head, const dcn_mode* m, dcn_surface* s);
 /* 2.3 steps 1-9; m NULL: stream-off (head 1 only). B_BUSY for a second caller */
 status_t rdcn_modeset(struct rdcn_ms* ms, int head, const dcn_mode* m, uint32 flags);
+/* P2b.9 the accelerant's head-0 list: l[0..*n) (the sink's) cut to the modes a real head-0 call
+ * may run now (the geometry lock, sane, a surface, DC validate), native first (inserted if
+ * missing; capacity max). B_BUSY for a second caller */
+status_t rdcn_ms_list(struct rdcn_ms* ms, dcn_mode* l, uint32* n, uint32 max);
+struct rdcn_sink;
+/* RDCN_SET_MODE (P2b.9 D2, D5): outside the sink's range B_BAD_VALUE (head not stuck), else
+ * rdcn_modeset(head 0, m, 0): the live mode is a no-op */
+status_t rdcn_ms_set(struct rdcn_ms* ms, const struct rdcn_sink* k, const dcn_mode* m);
 /* the machine with fake steps and the slot allocator (no GPU access); true: pass */
 bool rdcn_ms_selftest(void (*log)(const char* fmt, ...));
 

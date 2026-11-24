@@ -99,6 +99,14 @@
  * poller runs); dev commands cursor shape <16|32|64|128>, alpha, cross, at
  * <x> <y> (unclamped), hide, flip <s>, cursor-test <hz> <s> (the latency
  * histogram).
+ * P3.1a (docs/AMDGPU-P3-PLAN.md 2.1): DPMS through the machine (rdcn_ms_dpms):
+ * VESA_GET_DPMS_MODE / VESA_SET_DPMS_MODE on the graphics node (head 0) and the
+ * shared tail, behind the setting dpms (default false: no capabilities, the
+ * accelerant offers no DPMS hook); dev commands dpms <head> on|standby|suspend|off
+ * [<s>] (head 0 off needs <s>: the auto-ON dead-man) and plan-dpms <head> off|on
+ * (GATE_PLAN, the head-0 off classified in the provisional poweroff scope);
+ * fail_at dpms-off|dpms-on. A real head-0 off is refused until P3.1b freezes the
+ * poweroff scope (RDCN_REAL_HEAD0_OFF).
  * After each: the write trace (refused writes per register) and the state.
  * /dev/misc/radeon_dcn_trace reads back every kept write (trace_read).
  *
@@ -416,6 +424,9 @@ static void* sFb;		/* the kernel mapping of the GOP surface (sFbArea) */
 static struct rdcn_ms sMs;
 static const char* const kModes[] = { "native", "edid", "standard" };
 static int sModes = RDCN_LIST_DEFAULT;	/* setting modes: the policy of the accelerant's list */
+static bool sDpms;	/* setting dpms (P3.1a, default false): the VESA DPMS ioctls and hooks */
+/* DCN_DPMS_* -> the B_DPMS_* word */
+static const uint32 kDpmsWord[] = { B_DPMS_ON, B_DPMS_STAND_BY, B_DPMS_SUSPEND, B_DPMS_OFF };
 /*
  * P2b.9: the command lock of the head commands, RDCN_GET_MODES and RDCN_SET_MODE (their statics
  * and sMs's hold/return sequences). Not blocking: a dev hold runs up to 600 s, and app_server
@@ -493,6 +504,8 @@ bringup_settings(void)
 		sBu.failAt = -1;
 		if (strncmp(f, "modeset", 7) == 0 && (*r == '\0' || strcmp(r, "-verify") == 0))
 			sMs.fail[h] = *r == '\0' ? RDCN_FAIL_COMMIT : RDCN_FAIL_VERIFY;
+		else if (strcmp(f, "dpms-off") == 0 || strcmp(f, "dpms-on") == 0)	/* P3.1a */
+			sMs.fail_dpms = f[6] == 'f' ? RDCN_FAIL_DPMS_OFF : RDCN_FAIL_DPMS_ON;
 		/* P2c 2.7: fail_at cursor, cursor-verify, cursor-move, cursor-refuse */
 		else if ((sCur.fail = strcmp(f, "cursor") == 0 ? CUR_FAIL_SET
 				: strcmp(f, "cursor-verify") == 0 ? CUR_FAIL_VERIFY
@@ -517,6 +530,10 @@ bringup_settings(void)
 			sModes = i;
 	if (get_driver_boolean_parameter(set, "native_only", false, true))
 		sModes = RDCN_LIST_NATIVE;
+	sDpms = get_driver_boolean_parameter(set, "dpms", false, true);
+	if (sDpms || sMs.fail_dpms != RDCN_FAIL_NONE)
+		report("settings: dpms %s, fail_at dpms %u (1 off, 2 on)\n", sDpms ? "true" : "false",
+			sMs.fail_dpms);
 	if (modes != NULL || sMs.fail[0] != RDCN_FAIL_NONE || sMs.fail[1] != RDCN_FAIL_NONE)
 		report("settings: modes %s, fail_at modeset head 0 %u head 1 %u (1 commit, 2 verify)\n",
 			kModes[sModes], sMs.fail[0], sMs.fail[1]);
@@ -780,10 +797,10 @@ init_driver(void)
 		gHost.pci.device, gHost.pci.function);
 	sDevices[2] = sReady ? sGfxName : NULL;
 	report("P2a graphics node /dev/%s: %s; signature %s, bring-up at the first"
-		" VESA_GET_PRIVATE_DATA; settings: fail_at %s, stop_after %s\n", sGfxName,
+		" VESA_GET_PRIVATE_DATA; settings: fail_at %s, stop_after %s, dpms %s\n", sGfxName,
 		sReady ? "published" : "NOT published (load-time checks)", sAccelerant,
 		sBu.failAt < 0 ? "-" : kStep[sBu.failAt],
-		sBu.stopAfter < 0 ? "none" : kStep[sBu.stopAfter]);
+		sBu.stopAfter < 0 ? "none" : kStep[sBu.stopAfter], sDpms ? "true" : "false");
 	return B_OK;
 }
 
@@ -1715,7 +1732,8 @@ bringup_commit(const char* s, bool fail)
 		B_ANY_KERNEL_ADDRESS | B_WRITE_COMBINING_MEMORY, B_KERNEL_READ_AREA | B_KERNEL_WRITE_AREA,
 		&sFb);
 	sSharedArea = create_area(DRIVER_NAME " shared info", (void**)&sShared, B_ANY_KERNEL_ADDRESS,
-		(sizeof(*sShared) + B_PAGE_SIZE - 1) & ~(B_PAGE_SIZE - 1), B_FULL_LOCK,
+		(RDCN_TAIL_OFFSET(sShared) + sizeof(struct rdcn_tail) + B_PAGE_SIZE - 1)
+			& ~(B_PAGE_SIZE - 1), B_FULL_LOCK,
 		B_KERNEL_READ_AREA | B_KERNEL_WRITE_AREA | B_CLONEABLE_AREA);
 	if (sFbArea < 0 || sSharedArea < 0) {
 		report("%s: frame buffer area %s, shared area %s\n", s, strerror(sFbArea < 0 ? sFbArea : 0),
@@ -1731,7 +1749,7 @@ bringup_commit(const char* s, bool fail)
 			gop->height, gop->pitch_bytes);
 	}
 	/* what framebuffer_init fills (framebuffer.cpp): the accelerant builds its one mode from it */
-	memset(sShared, 0, sizeof(*sShared));
+	memset(sShared, 0, RDCN_TAIL_OFFSET(sShared) + sizeof(struct rdcn_tail));
 	sShared->current_mode.virtual_width = gop->width;
 	sShared->current_mode.virtual_height = gop->height;
 	sShared->current_mode.space = B_RGB32;
@@ -2448,13 +2466,15 @@ ms_commit(void* c, int head, const dcn_mode* m, const dcn_surface* s, uint32 f)
 	 * its link and timing stay. P2b.7: any other head-0 timing is a reprogram of the lit link
 	 * (DC turns the old stream off first: the DMUB off forms) and the lit check is not for it
 	 */
-	bool fe = head == 0 && (f & RDCN_STEP_FRONTEND), target = head == 0 && m != NULL && !fe;
+	bool fe = head == 0 && (f & RDCN_STEP_FRONTEND), target = head == 0 && !fe;
+	/* P3.1a: head 0 off by DPMS is the target too (its own stream goes); its DPMS ON from off takes
+	 * the reprogram scope (plan 2.1) */
 	struct gm_scope sc = { head, { sHeadConn[0], sHeadConn[1] }, m != NULL ? m->clock_khz : 0,
-		o->live ? o->mode.clock_khz : 0, fe, target && sMs.head[0].live };
+		o->live ? o->mode.clock_khz : 0, fe, target && m != NULL, target && m == NULL };
 	/* before DC: a refusal inside DC would close the DMUB inbox until reboot */
 	if (!dry && (f & RDCN_STEP_FAIL)) {
-		report("modeset: head %d %s: fail_at modeset%d (driver settings): B_ERROR before DC, no"
-			" register write\n", head, what, head);
+		report("modeset: head %d %s: fail_at modeset%d or dpms-* (driver settings): B_ERROR before"
+			" DC, no register write\n", head, what, head);
 		/* no write: the gate report is the last real commit's (clean on a fresh boot), for the
 		 * verify-only revert; a refusal in that commit stays a refusal */
 		sModesetClean = trace_modeset_clean();
@@ -2469,7 +2489,8 @@ ms_commit(void* c, int head, const dcn_mode* m, const dcn_surface* s, uint32 f)
 	trace_modeset_begin(&sc);
 	report("--- %s head %d %s from write seq %u: gate %d (%s)%s\n", dry ? "plan-modeset" : "modeset",
 		head, what, seq, dry ? GATE_PLAN : GATE_MODESET, dry ? "every write dropped and recorded"
-			: "any refusal aborts", fe ? ", scope frontend" : sc.reprogram ? ", scope reprogram" : "");
+			: "any refusal aborts", fe ? ", scope frontend" : sc.reprogram ? ", scope reprogram"
+			: sc.poweroff ? ", scope poweroff (provisional)" : "");
 	/* the poller measures the new period from the change on (P2b.7 section 4) */
 	int64 pn0 = atomic_get64(&sPollNominal);
 	if (!dry && head == 0 && m != NULL)
@@ -2545,13 +2566,16 @@ ms_commit(void* c, int head, const dcn_mode* m, const dcn_surface* s, uint32 f)
 			bad += hk[i] - hk0[i] != (fe ? 0 : kRe[i]);
 		}
 		uint32 otg1 = rd(0x14004 + 0x200), be1 = rd(0x155c8 + dig1 * 0x400), vb = trace_dmub_vbios();
-		sFeFail = bad + unknown != 0 || vb != (fe ? 0u : 5u) || (otg1 & 1) || (be1 & 1);
+		/* shortcut: a DPMS ON from off has no old stream, so no off forms (3, I); P3.1b's dry plan
+		 * records the count */
+		uint32 vbWant = fe ? 0u : sMs.head[0].live ? 5u : 3u;
+		sFeFail = bad + unknown != 0 || vb != vbWant || (otg1 & 1) || (be1 & 1);
 		report("modeset: head 0 %s assertions: hook deltas enable_stream_timing %d"
 			" enable_tmds_link_output %d enable_stream %d unblank_stream %d enable_accelerated_mode"
 			" %d (unknown %u), DMUB VBIOS (128) commands %u (want %u), OTG1 ctl 0x%08x, DIG%u BE_EN"
 			" 0x%08x: %s\n", fe ? "front-end" : "reprogram", (int)(hk[0] - hk0[0]),
 			(int)(hk[1] - hk0[1]), (int)(hk[2] - hk0[2]), (int)(hk[3] - hk0[3]),
-			(int)(hk[4] - hk0[4]), unknown, vb, fe ? 0 : 5, otg1, dig1, be1,
+			(int)(hk[4] - hk0[4]), unknown, vb, vbWant, otg1, dig1, be1,
 			sFeFail ? "FAIL" : "PASS");
 	}
 	/* B5: the target head's timing, counter and surface change by design; verify checks it */
@@ -2562,7 +2586,8 @@ ms_commit(void* c, int head, const dcn_mode* m, const dcn_surface* s, uint32 f)
 		" gate %s: %s\n", head, what, differ, frames, (long long)(tf1 - tf0), (long long)dt, want,
 		missed, sVblankThread >= 0 ? ""
 			: " (poller not running)", uf, uf0, sModesetClean ? "clean" : "REFUSED",
-		target ? "not checked (the target: a new timing)" : lit ? "unchanged" : "DISTURBED");
+		target ? m != NULL ? "not checked (the target: a new timing)" : "not checked (the target: off)"
+			: lit ? "unchanged" : "DISTURBED");
 	if (!lit)
 		sMs.lit_changed = true;
 	st = st != B_OK ? st : sModesetClean && lit ? B_OK : B_ERROR;
@@ -2618,9 +2643,15 @@ ms_verify(void* c, int head, const dcn_mode* m, const dcn_surface* s, uint32 f)
 	if (differ != 0)
 		sMs.lit_changed = true;
 	if (m == NULL) {
-		ok = !(ctl & 1) && !(be & 1) && differ == 0;
-		report("verify: head %d off: OTG%d ctl 0x%08x, DIG BE_EN 0x%08x, lit snapshot differs %u:"
-			" %s\n", head, head, ctl, be, differ, ok ? "PASS" : "FAIL");
+		/* P3.1a head 0 off: a lit head 1 still runs OTG1 and scans its slot (R3) */
+		const struct rdcn_ms_head* h1 = &sMs.head[1];
+		uint64 a1 = (uint64)(rd(HUBP0_ADDRESS_HIGH + 0x370) & 0xffff) << 32 | rd(HUBP0_ADDRESS + 0x370);
+		bool other = head == 1 || !h1->live || ((rd(0x14004 + 0x200) & 1)
+			&& a1 == gHost.fb_mc_base + h1->surf.carve_offset);
+		ok = !(ctl & 1) && !(be & 1) && differ == 0 && other;
+		report("verify: head %d off: OTG%d ctl 0x%08x, DIG BE_EN 0x%08x, lit snapshot differs %u%s:"
+			" %s\n", head, head, ctl, be, differ, head == 0 && h1->live ? other
+			? ", head 1 still on its slot" : ", head 1 DISTURBED" : "", ok ? "PASS" : "FAIL");
 		return ok ? B_OK : B_ERROR;
 	}
 	dcn_mode hw;
@@ -2937,6 +2968,12 @@ ms_up(void)
 	sMs.head[0].surf = sLive.gop;
 	sHeadConn[0] = sLive.conn;
 	atomic_set(&sMs.state, sDmubRefused != 0 ? RDCN_MS_DEGRADED : RDCN_MS_UP);
+	/* P3.1a: the DPMS hooks only with the setting and the bring-up UP; all four states (decision 3) */
+	struct rdcn_tail* t = RDCN_TAIL(sShared);
+	t->version = RDCN_TAIL_VERSION;
+	t->dpms[0] = t->dpms[1] = B_DPMS_ON;
+	sShared->dpms_capabilities = sDpms && sDmubRefused == 0
+		? B_DPMS_ON | B_DPMS_STAND_BY | B_DPMS_SUSPEND | B_DPMS_OFF : 0;
 }
 
 /* the head's link and EDID; head 1 is the first other link with a sink */
@@ -3344,6 +3381,8 @@ cmd_unlock(void)
 	__atomic_store_n(&sCmdLock, 0, __ATOMIC_RELEASE);
 }
 
+static status_t cmd_dpms_run(const char* cmd);
+
 static status_t
 cmd_head(const char* cmd)
 {
@@ -3351,8 +3390,81 @@ cmd_head(const char* cmd)
 		report("%s: refused: another head command or an accelerant mode call runs\n", cmd);
 		return B_BUSY;
 	}
-	status_t st = cmd_head_run(cmd);
+	status_t st = strncmp(cmd, "dpms ", 5) == 0 || strncmp(cmd, "plan-dpms ", 10) == 0
+		? cmd_dpms_run(cmd) : cmd_head_run(cmd);
 	cmd_unlock();
+	return st;
+}
+
+static const char* const kDpmsName[] = { "on", "standby", "suspend", "off" };
+
+/* P3.1a, under the command lock: one DPMS call, the shared tail updated */
+static status_t
+dpms_call(int head, uint32 d, uint32 flags, const char* s)
+{
+	status_t st = rdcn_ms_dpms(&sMs, head, d, flags);
+	RDCN_TAIL(sShared)->dpms[head] = kDpmsWord[sMs.head[head].dpms];
+	report("%s: head %d %s -> %s%s\n", s, head, kDpmsName[d], strerror(st), st == B_NOT_ALLOWED
+		&& head == 0 && d != DCN_DPMS_ON && !(flags & RDCN_MS_DRY)
+		&& !(sMs.real & RDCN_REAL_HEAD0_OFF) ? " (a real head-0 off waits for P3.1b's poweroff"
+			" scope)" : "");
+	return st;
+}
+
+/*
+ * P3.1a dpms <head> on|standby|suspend|off [<s>] | plan-dpms <head> off|on (dry). <s> (1..600):
+ * the head on again after s seconds, the command blocking meanwhile: the dead-man a head-0 off
+ * needs
+ */
+static status_t
+cmd_dpms_run(const char* cmd)
+{
+	bool plan = cmd[0] == 'p';
+	const char* a = strchr(cmd, ' ') + 1;
+	int head = a[0] - '0';
+	uint32 d = 0, seconds = 0;
+	size_t l = 0;
+	if ((head != 0 && head != 1) || a[1] != ' ')
+		return B_BAD_VALUE;
+	a += 2;
+	while (d < 4 && (strncmp(a, kDpmsName[d], l = strlen(kDpmsName[d])) != 0
+			|| (a[l] != '\0' && a[l] != ' ')))
+		d++;
+	const char* p = d < 4 ? a + l : "?";
+	if (*p == ' ' && !plan && d != DCN_DPMS_ON) {
+		p++;
+		seconds = parse_num(&p);
+		if (seconds < 1 || seconds > 600)
+			p = "?";
+	}
+	if (*p != '\0' || (plan && d != DCN_DPMS_ON && d != DCN_DPMS_OFF)) {
+		report("%s: usage: dpms <0|1> on|standby|suspend|off [<s> 1..600] | plan-dpms <0|1> off|on\n",
+			cmd);
+		return B_BAD_VALUE;
+	}
+	if (!plan && head == 0 && d != DCN_DPMS_ON && seconds == 0) {
+		report("%s: refused: a head-0 off needs <s>, the auto-ON dead-man\n", cmd);
+		return B_BAD_VALUE;
+	}
+	if (!sReady) {
+		report("%s: refused: load-time checks failed\n", cmd);
+		return B_NOT_ALLOWED;
+	}
+	if (atomic_get(&sMs.state) == RDCN_MS_DOWN)
+		rdcn_bringup(&sBu);	/* the graphics node's, if app_server has not run it */
+	if (atomic_get(&sMs.state) == RDCN_MS_DOWN) {
+		report("%s: refused: the bring-up is not UP\n", cmd);
+		return B_NO_INIT;
+	}
+	const char* s = plan ? "plan-dpms" : "dpms";
+	status_t st = dpms_call(head, d, plan ? RDCN_MS_DRY : 0, s);
+	if (plan && sMs.planned)
+		report("%s: DC's state is now ahead of the hardware: real modesets refused until reboot\n", s);
+	if (st == B_OK && seconds != 0 && sMs.head[head].asleep) {
+		snooze(seconds * 1000000LL);
+		st = dpms_call(head, DCN_DPMS_ON, 0, "dpms auto-ON");
+	}
+	report_state(s);
 	return st;
 }
 
@@ -4054,6 +4166,31 @@ rdcn_control(void* cookie, uint32 op, void* arg, size_t len)
 				strerror(st));
 			return st;
 		}
+		/* P3.1a: the node's head (head 0, the only node until P3.3); the command lock as SET */
+		case VESA_GET_DPMS_MODE:
+		case VESA_SET_DPMS_MODE:
+		{
+			uint32 w, d = 0;
+			if (!sDpms)
+				return B_UNSUPPORTED;
+			if (atomic_get(&sBu.state) != BU_UP)
+				return B_NO_INIT;
+			if (op == VESA_GET_DPMS_MODE)
+				return user_memcpy(arg, &RDCN_TAIL(sShared)->dpms[0], sizeof(w));
+			if (len < sizeof(w))
+				return B_BAD_VALUE;
+			if (user_memcpy(&w, arg, sizeof(w)) != B_OK)
+				return B_BAD_ADDRESS;
+			while (d < 4 && kDpmsWord[d] != w)
+				d++;
+			if (d == 4)
+				return B_BAD_VALUE;	/* not one state (B_DPMS_REDUCED_ON is not offered) */
+			if (!cmd_lock())
+				return B_BUSY;
+			status_t st = dpms_call(0, d, 0, "set-dpms");
+			cmd_unlock();
+			return st;
+		}
 		/* P2c 2.5: the command lock, B_BUSY to the loser (app_server holds its own write lock) */
 		case RDCN_CURSOR_SET:
 		{
@@ -4186,7 +4323,8 @@ rdcn_write(void* cookie, off_t pos, const void* buf, size_t* len)
 		return st;
 	}
 	if (strncmp(cmd, "validate ", 9) == 0 || strncmp(cmd, "plan-modeset ", 13) == 0
-		|| strncmp(cmd, "modeset ", 8) == 0 || strncmp(cmd, "stream-off ", 11) == 0) {
+		|| strncmp(cmd, "modeset ", 8) == 0 || strncmp(cmd, "stream-off ", 11) == 0
+		|| strncmp(cmd, "dpms ", 5) == 0 || strncmp(cmd, "plan-dpms ", 10) == 0) {
 		status_t st = cmd_head(cmd);
 		if (st != B_OK)
 			*len = 0;

@@ -47,6 +47,20 @@ struct rdcn_cursor_move {
 	uint32 flags;	/* RDCN_CURSOR_* */
 };
 
+/*
+ * P3.1a (docs/AMDGPU-P3-PLAN.md 2.1): the driver's tail after vesa_shared_info in the shared area,
+ * so B_DPMS_MODE is a memory read. VESA_GET_DPMS_MODE / VESA_SET_DPMS_MODE (vesa_info.h, a uint32
+ * B_DPMS_* word) act on the node's head; B_UNSUPPORTED with the setting dpms false.
+ * vesa_shared_info.dpms_capabilities is non-zero only when the accelerant may offer the hooks
+ */
+#define RDCN_TAIL_VERSION	1
+struct rdcn_tail {
+	uint32 version;
+	uint32 dpms[2];		/* per head: the B_DPMS_* word of the last request */
+};
+#define RDCN_TAIL_OFFSET(info)	((sizeof(*(info)) + 7) & ~(size_t)7)
+#define RDCN_TAIL(info)		((struct rdcn_tail*)((uint8*)(info) + RDCN_TAIL_OFFSET(info)))
+
 #define RDCN_MODES_VERSION	1
 struct rdcn_modes {
 	uint32 version, count;

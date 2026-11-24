@@ -19,6 +19,9 @@
  * B_MOVE_CURSOR, B_SHOW_CURSOR, offered only when the driver's
  * RDCN_CURSOR_RESET at INIT_ACCELERANT succeeds (setting hw_cursor on, the
  * bring-up UP); otherwise NULL and app_server draws the cursor in software.
+ * P3.1a (docs/AMDGPU-P3-PLAN.md 2.1): B_DPMS_CAPABILITIES, B_DPMS_MODE (the
+ * shared tail) and B_SET_DPMS_MODE (VESA_SET_DPMS_MODE), and B_DPMS in the mode
+ * flags, only when the driver reports capabilities (setting dpms, bring-up UP).
  */
 #include <Accelerant.h>
 #include <OS.h>
@@ -167,6 +170,12 @@ rdcn_mode_count(void)
 	return sInfo.modes.count != 0 ? sInfo.modes.count : 1;
 }
 
+static bool
+dpms_offered(void)
+{
+	return sInfo.shared != NULL && sInfo.shared->dpms_capabilities != 0;
+}
+
 static status_t
 rdcn_get_mode_list(display_mode* modes)
 {
@@ -176,6 +185,8 @@ rdcn_get_mode_list(display_mode* modes)
 		modes[i] = rdcn_display_mode(&sInfo.modes.modes[i]);
 		modes[i].flags |= sInfo.cursor ? B_HARDWARE_CURSOR : 0;	/* decision 9 (app_server ignores it) */
 	}
+	for (uint32 i = 0; i < rdcn_mode_count(); i++)
+		modes[i].flags |= dpms_offered() ? B_DPMS : 0;
 	return B_OK;
 }
 
@@ -288,6 +299,24 @@ rdcn_show_cursor(bool visible)
 	ioctl(sInfo.device, RDCN_CURSOR_MOVE, &sInfo.pos, sizeof(sInfo.pos));
 }
 
+static uint32
+rdcn_dpms_capabilities(void)
+{
+	return sInfo.shared->dpms_capabilities;
+}
+
+static uint32
+rdcn_dpms_mode(void)
+{
+	return RDCN_TAIL(sInfo.shared)->dpms[0];
+}
+
+static status_t
+rdcn_set_dpms_mode(uint32 mode)
+{
+	return ioctl(sInfo.device, VESA_SET_DPMS_MODE, &mode, sizeof(mode)) == 0 ? B_OK : errno;
+}
+
 void*
 get_accelerant_hook(uint32 feature, void* data)
 {
@@ -327,6 +356,12 @@ get_accelerant_hook(uint32 feature, void* data)
 			return sInfo.cursor ? (void*)rdcn_move_cursor : NULL;
 		case B_SHOW_CURSOR:
 			return sInfo.cursor ? (void*)rdcn_show_cursor : NULL;
+		case B_DPMS_CAPABILITIES:
+			return dpms_offered() ? (void*)rdcn_dpms_capabilities : NULL;
+		case B_DPMS_MODE:
+			return dpms_offered() ? (void*)rdcn_dpms_mode : NULL;
+		case B_SET_DPMS_MODE:
+			return dpms_offered() ? (void*)rdcn_set_dpms_mode : NULL;
 	}
 	return NULL;
 }

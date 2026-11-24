@@ -21,6 +21,8 @@ struct gm_scope {
 				 * no DMUB VBIOS (128) command */
 	bool reprogram;		/* P2b.7 head 0 live, a new timing: its own link and PLL take the
 				 * DMUB "off" forms before the "on" ones */
+	bool poweroff;		/* P3.1a head 0 DPMS off (khz 0): the other head same value only,
+				 * no SET_PIXEL_CLOCK; provisional, P3.1b freezes it from the dry plans */
 };
 
 /* allowed first: GM_REFUSED and above abort the stage */

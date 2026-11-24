@@ -11,7 +11,8 @@
  *     pipe when a second one joins: P2b.3 head 1, seq 900-948)
  *   any other instance, HPD (reads only)           same value only
  *   frontend (head 0 at DC's committed timing): its own link and OTG timing
- *     same value only; reprogram (head 0, a new timing): open as any own instance
+ *     same value only; reprogram (head 0, a new timing): open as any own instance;
+ *     poweroff (P3.1a, head 0 off): the other head same value only (I, provisional)
  *   the shared registers both plans wrote          allowed (DPPCLK_DTO_CTRL:
  *     the other head's bits pinned)
  *   SMU mailbox, DMCUB inbox/GPINT                 the allowlists below
@@ -118,7 +119,7 @@ gm_reg_class(const struct gm_scope* s, uint32 dword, uint32 old, uint32 v, uint3
 		/* MPC_OUTn_CSC_MODE bits 8:7 read the current mode */
 		if (((v ^ old) & (b0 == 0x25684 ? 3u : ~0u)) == 0)
 			return GM_SAME;
-		if (owner != other || kInst[k].kind == K_HPD || s->other_khz == 0)
+		if (owner != other || kInst[k].kind == K_HPD || s->other_khz == 0 || s->poweroff)
 			return GM_REFUSED;
 		if (b0 == 0x14128 || b0 == 0x14068 || b0 == 0x1406c)	/* OTG lock, DOUBLE_BUFFER */
 			return GM_TRIGGER;
@@ -204,6 +205,8 @@ gm_dmub_ok(const struct gm_scope* s, const uint32* c)
 	bool on = s->khz != 0, off = !on || s->reprogram;
 	if (s->frontend && (c[0] & 0xff) == 128)
 		return false;
+	if (s->poweroff && hdr == (16u << 24 | 2 << 8 | 128))
+		return false;	/* P3.1a plan 2.1: no SET_PIXEL_CLOCK under OFF (I, P3.1b checks it) */
 	if (hdr == (12u << 24 | 128))
 		return on && gm_stream_setup_ok(c, link, s->khz);
 	if (hdr == (16u << 24 | 2 << 8 | 128))

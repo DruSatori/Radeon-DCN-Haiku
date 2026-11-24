@@ -1629,6 +1629,51 @@ cursor_plan_cases(const char* dir)
 	}
 }
 
+/*
+ * P3.1a the provisional poweroff scope (head 0 DPMS off, head 1 lit at 148.5 MHz): head 0's own
+ * pipe and link open, head 1 same value only (the plain head-0 off scope would take its budget),
+ * DMUB: link 0's transmitter off only (no SET_PIXEL_CLOCK, no on form, not link 1's)
+ */
+static void
+poweroff_cases(void)
+{
+	char what[200];
+	const struct gm_scope off0 = { 0, { 0, 1 }, 0, 148500 };
+	const struct gm_scope po = { 0, { 0, 1 }, 0, 148500, false, false, true };
+	static const struct { uint32 b, old, v; int off0, po; const char* what; } kReg[] = {
+		{ 0x14004, 0x00000001, 0x00000000, GM_OPEN, GM_OPEN, "OTG0_OTG_CONTROL off (own)" },
+		{ 0x155c8, 0x00000001, 0x00000000, GM_OPEN, GM_OPEN, "DIG0_DIG_BE_EN_CNTL off (own)" },
+		{ 0x0ef14, 0x00000000, 0x00000011, GM_BUDGET, GM_REFUSED, "HUBPREQ1 TTU (head 1 budget)" },
+		{ 0x14204, 0x00000001, 0x00000001, GM_SAME, GM_SAME, "OTG1_OTG_CONTROL same value" },
+		{ 0x14328, 0x00000000, 0x00000100, GM_TRIGGER, GM_REFUSED, "OTG1 lock trigger" },
+		{ 0x14204, 0x00000001, 0x00000000, GM_REFUSED, GM_REFUSED, "OTG1_OTG_CONTROL off" },
+	};
+	for (size_t i = 0; i < sizeof(kReg) / sizeof(kReg[0]); i++) {
+		snprintf(what, sizeof(what), "head-0 off scope [0x%05x] 0x%08x <- 0x%08x (%s): %s, poweroff %s",
+			kReg[i].b, kReg[i].old, kReg[i].v, kReg[i].what, gm_class_name[kReg[i].off0],
+			gm_class_name[kReg[i].po]);
+		check(gm_reg_class(&off0, kReg[i].b / 4, kReg[i].old, kReg[i].v, 0) == kReg[i].off0
+			&& gm_reg_class(&po, kReg[i].b / 4, kReg[i].old, kReg[i].v, 0) == kReg[i].po, what);
+	}
+	static const struct { uint32 c[4]; bool off0, po; const char* what; } kCmd[] = {
+		{ { 60u << 24 | 1 << 8 | 128, 0x00020000, 0, 0xf6000001 }, true, true,
+			"TRANSMITTER disable UNIPHYA" },
+		{ { 16u << 24 | 2 << 8 | 128, 0, 0x01000014, 0xff }, true, false, "SET_PIXEL_CLOCK PLL0 off" },
+		{ { 60u << 24 | 1 << 8 | 128, 0x00020001, 0, 0xf6000002 }, false, false,
+			"TRANSMITTER disable UNIPHYB (head 1's)" },
+		{ { 60u << 24 | 1 << 8 | 128, 0x04020100, 0x00003a02, 0xf6000001 }, false, false,
+			"TRANSMITTER enable UNIPHYA" },
+		{ { 12u << 24 | 128, 0x04020f00, 0x00003a02, 0 }, false, false, "STREAM_SETUP DIG0" },
+	};
+	for (size_t i = 0; i < sizeof(kCmd) / sizeof(kCmd[0]); i++) {
+		snprintf(what, sizeof(what), "DMUB %08x %08x %08x in the head-0 off scope (%s): %s,"
+			" poweroff %s", kCmd[i].c[1], kCmd[i].c[2], kCmd[i].c[3], kCmd[i].what,
+			kCmd[i].off0 ? "allowed" : "refused", kCmd[i].po ? "allowed" : "refused");
+		check(gm_dmub_ok(&off0, kCmd[i].c) == kCmd[i].off0 && gm_dmub_ok(&po, kCmd[i].c) == kCmd[i].po,
+			what);
+	}
+}
+
 int
 main(int argc, char** argv)
 {
@@ -1665,6 +1710,7 @@ main(int argc, char** argv)
 		&& k.tmds_khz == 0, "bad CTA checksum: base block only, list capped at max");
 	pattern_cases();
 	gate_cases(dir);
+	poweroff_cases();
 	scanout_cases();
 	rate_cases();
 	check(rdcn_ms_selftest(say), "modeset machine and slots");

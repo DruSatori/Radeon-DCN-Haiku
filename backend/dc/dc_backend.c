@@ -1267,6 +1267,12 @@ static void do_stream_off(void *arg)
 	hd->plane = NULL;
 	hd->stream = NULL;
 	c->st = B_OK;
+	/* P3.1a R3: the remaining head stays on its OTG (dc_commit_streams refreshes otg_offset) */
+	if (other->stream != NULL && other->stream->out.otg_offset != !h) {
+		sOps->log("stream-off: head %d stream now on OTG%u, not OTG%d; stop\n", !h,
+			other->stream->out.otg_offset, !h);
+		c->st = B_ERROR;
+	}
 }
 
 /* shortcut: OFF is stream-off; ON is a modeset (DPMS proper is P2b.11) */

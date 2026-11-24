@@ -27,8 +27,9 @@ enum {
 	RDCN_MS_DRY = 1 << 0,	/* commit under GATE_PLAN: every write dropped and recorded */
 	RDCN_MS_FORCE = 1 << 1,	/* a full modeset even when the head already runs the mode */
 };
-/* rdcn_ms.real: head 0 may run modes of any geometry, not only the native one's (P2b.8) */
-enum { RDCN_REAL_HEAD0_ANY = 1 << 2 };
+/* rdcn_ms.real: head 0 may run modes of any geometry, not only the native one's (P2b.8);
+ * HEAD0_OFF: a real DPMS off of head 0 (P3.1a builds it; set once P3.1b froze the poweroff scope) */
+enum { RDCN_REAL_HEAD0_ANY = 1 << 2, RDCN_REAL_HEAD0_OFF = 1 << 3 };
 /* step flags passed to commit / verify. FRONTEND (commit, head 0): the timing DC has committed
  * for the head (dc_mode) stays, so only the front end is rebuilt (P2b.6) */
 enum { RDCN_STEP_DRY = 1 << 0, RDCN_STEP_FAIL = 1 << 1, RDCN_STEP_REVERT = 1 << 2,
@@ -36,8 +37,10 @@ enum { RDCN_STEP_DRY = 1 << 0, RDCN_STEP_FAIL = 1 << 1, RDCN_STEP_REVERT = 1 << 
 /* the cursor step (docs/AMDGPU-P2C-PLAN.md 2.4): QUIESCE before every commit (enable 0, the shape
  * kept), REARM after head 0's publish (the clean revert's too) */
 enum { RDCN_CUR_QUIESCE = 1, RDCN_CUR_REARM = 2 };
-/* injected failures (settings fail_at modeset[1][-verify]) */
+/* injected failures (settings fail_at modeset[1][-verify]; fail_at dpms-off|dpms-on: the first
+ * real DPMS call of that direction, any head, its commit fails before DC) */
 enum { RDCN_FAIL_NONE, RDCN_FAIL_COMMIT, RDCN_FAIL_VERIFY };
+enum { RDCN_FAIL_DPMS_OFF = 1, RDCN_FAIL_DPMS_ON = 2 };
 
 /* the steps; m == NULL means stream-off of the head (commit) or "head is off" (verify) */
 struct rdcn_ms_ops {
@@ -56,7 +59,9 @@ struct rdcn_ms_head {
 	dcn_mode mode;
 	dcn_surface surf;
 	dcn_mode dc_mode;	/* the mode of DC's last committed stream (dry commits too: DC's state
-				 * is then ahead of the hardware); head 0 only */
+				 * is then ahead of the hardware); head 0 only; zero after a stream-off */
+	uint32 dpms;		/* DCN_DPMS_*: the last request, what B_DPMS_MODE reports (P3.1a) */
+	bool asleep;		/* a DPMS off turned the lit head off: mode and surf kept for the ON */
 };
 
 struct rdcn_ms {
@@ -69,6 +74,7 @@ struct rdcn_ms {
 	bool planned;		/* a dry commit ran: DC's state and DMUB pointer are ahead of the hardware */
 	bool lit_changed;	/* set by the steps: a head-1 call disturbed the lit head; stuck */
 	uint32 fail[RDCN_HEADS];	/* RDCN_FAIL_* */
+	uint32 fail_dpms;	/* RDCN_FAIL_DPMS_*, once */
 	dcn_mode native;	/* head 0's adopted mode, scanned from the GOP surface */
 	dcn_surface gop;
 	struct rdcn_ms_head head[RDCN_HEADS];
@@ -83,6 +89,16 @@ status_t rdcn_modeset(struct rdcn_ms* ms, int head, const dcn_mode* m, uint32 fl
  * may run now (the geometry lock, sane, a surface, DC validate), native first (inserted if
  * missing; capacity max). B_BUSY for a second caller */
 status_t rdcn_ms_list(struct rdcn_ms* ms, dcn_mode* l, uint32* n, uint32 max);
+/*
+ * P3.1a DPMS (docs/AMDGPU-P3-PLAN.md 2.1): dpms DCN_DPMS_*. OFF, STANDBY and SUSPEND are one
+ * hardware state, the machine's stream-off with the mode and surface kept (head 0 only with
+ * RDCN_REAL_HEAD0_OFF); ON is a FORCE modeset of the remembered mode; ON while on, or a request
+ * for a head that is off already, changes only the word. A failed ON: head 1 stream-off and stuck;
+ * head 0 one retry at native, stuck after it, DEAD (head 1 stuck) if it fails too. While head 0
+ * sleeps head 1 takes no real call; a sleeping head no modeset. RDCN_MS_DRY: the step's dry
+ * plan (OFF or ON only), the state unchanged. B_BUSY for a second caller
+ */
+status_t rdcn_ms_dpms(struct rdcn_ms* ms, int head, uint32 dpms, uint32 flags);
 struct rdcn_sink;
 /* RDCN_SET_MODE (P2b.9 D2, D5, 9a LIST-MATCH): m not in l[0..n) (n 0: no list, m itself) or
  * outside the sink's range B_BAD_VALUE (no step, head not stuck), else rdcn_modeset(head 0, the

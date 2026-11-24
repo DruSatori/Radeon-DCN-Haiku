@@ -59,13 +59,15 @@ rdcn_premul(uint32 p)
 }
 
 /*
- * app_server's bitmap (space, bpr bytes per row) to out[pitch * h], the rows padded with 0.
- * B_RGBA32 straight alpha, B_RGB32 forced opaque; anything else, a bad size or a short row is
- * B_BAD_VALUE (app_server then draws the cursor in software)
+ * A bitmap (space, bpr bytes per row) to out[pitch * h], the rows padded with 0. B_RGB32 forced
+ * opaque; B_RGBA32 premultiplied when premul (the dev shapes are straight alpha), copied as is
+ * otherwise (app_server's cursors are already premultiplied: CursorManager.cpp, and its software
+ * cursor blends them so). Anything else, a bad size or a short row is B_BAD_VALUE (app_server
+ * then draws the cursor in software)
  */
 static inline status_t
 rdcn_cursor_convert(uint32 space, const void* bits, uint32 bpr, uint32 w, uint32 h, uint32 hx,
-	uint32 hy, uint32* out)
+	uint32 hy, uint32* out, bool premul)
 {
 	uint32 pitch = rdcn_cursor_pitch(w);
 	if ((space != RDCN_SPACE_RGBA32 && space != RDCN_SPACE_RGB32) || bits == NULL
@@ -77,7 +79,8 @@ rdcn_cursor_convert(uint32 space, const void* bits, uint32 bpr, uint32 w, uint32
 		for (uint32 x = 0; x < w; x++) {
 			uint32 p;
 			memcpy(&p, row + x * 4, 4);	/* B, G, R, A in memory: host order 0xAARRGGBB */
-			out[y * pitch + x] = rdcn_premul(space == RDCN_SPACE_RGB32 ? p | 0xff000000u : p);
+			p = space == RDCN_SPACE_RGB32 ? p | 0xff000000u : p;
+			out[y * pitch + x] = premul ? rdcn_premul(p) : p;
 		}
 	}
 	return B_OK;

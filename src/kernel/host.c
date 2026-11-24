@@ -431,6 +431,7 @@ static struct {
 	uint32 fail;		/* CUR_FAIL_*: cursor[-verify] once (the first shape), -refuse once (the first
 				 * attribute call over a shown cursor), -move every move until lost */
 	bool lost;		/* no more cursor writes this boot */
+	bool frozen;		/* 3 failed moves (fix B): no more moves, hidden at the next shape */
 	bool armed, shown;	/* a shape is programmed; the cursor is to be visible */
 	bool acc;		/* the accelerant owns it (RDCN_CURSOR_RESET): dev shapes refused */
 	int buf;		/* the buffer the hardware scans (0 A, 1 B), -1: none */
@@ -2706,7 +2707,7 @@ cur_lose(const char* why)
 	if (!sCur.lost)
 		report("cursor: lost for the boot: %s\n", why);
 	sCur.lost = true;
-	sCur.armed = sCur.shown = false;
+	sCur.frozen = sCur.armed = sCur.shown = false;
 	trace_cursor_forget();
 }
 
@@ -2760,6 +2761,20 @@ cur_call(bool attr, int buf, bool show)
 	return st;
 }
 
+/* fix B (2.6): the frozen arrow is hidden when the next shape (or a reset, a modeset) would
+ * replace it, so the software cursor never runs beside it; true: it was frozen, now lost */
+static bool
+cur_thaw(void)
+{
+	if (!sCur.frozen)
+		return false;
+	sCur.frozen = false;
+	report("cursor: the frozen cursor hidden before giving up: %s\n",
+		strerror(cur_call(false, 0, false)));
+	cur_lose("3 failed moves");
+	return true;
+}
+
 /* the hotspot inside the published mode (plan 2.2) */
 static void
 cur_clamp(void)
@@ -2793,6 +2808,8 @@ cur_set(uint32 w, uint32 h, uint32 hx, uint32 hy)
 	uint32 pitch = rdcn_cursor_pitch(w);
 	if (st != B_OK)
 		return st;
+	if (cur_thaw())
+		return B_NOT_ALLOWED;
 	if (!rdcn_cursor_ok(w, h, pitch, hx, hy))
 		return B_BAD_VALUE;
 	if (sCur.fail == CUR_FAIL_SET) {
@@ -2816,10 +2833,8 @@ cur_set(uint32 w, uint32 h, uint32 hx, uint32 hy)
 	int i = rdcn_cursor_idle(sCur.buf);
 	volatile uint32* d = sCur.map + (size_t)i * RDCN_CURSOR_BUF_BYTES / 4;
 	uint32 n = pitch * h, bad = 0;
-	for (uint32 k = 0; k < n; k++) {	/* cursor_tint: red and blue swapped, to tell it by eye */
-		uint32 p = sCurPx[k];
-		d[k] = sCurPx[k] = sCur.tint ? (p & 0xff00ff00u) | (p >> 16 & 0xff) | (p & 0xff) << 16 : p;
-	}
+	for (uint32 k = 0; k < n; k++)	/* cursor_tint: green dropped, so grey and white look magenta */
+		d[k] = sCurPx[k] = sCur.tint ? sCurPx[k] & 0xffff00ffu : sCurPx[k];
 	__asm__ __volatile__("sfence" ::: "memory");
 	for (uint32 k = 0; k < n; k += n / 8 + 1)	/* as ms_fill: a few dwords back */
 		bad += d[k] != sCurPx[k];
@@ -2859,7 +2874,7 @@ cur_set(uint32 w, uint32 h, uint32 hx, uint32 hy)
 static status_t
 cur_move(int32 x, int32 y, bool show, bool clamp)
 {
-	status_t st = cur_ready();
+	status_t st = sCur.frozen ? B_NOT_ALLOWED : cur_ready();
 	if (st != B_OK)
 		return st;
 	sCur.x = x;
@@ -2875,9 +2890,10 @@ cur_move(int32 x, int32 y, bool show, bool clamp)
 	} else
 		st = cur_call(false, 0, show);
 	sCur.moves++;
-	if (st != B_OK && ++sCur.moveFails >= 3)	/* decision 6: frozen, lost after 3 */
-		cur_lose("3 failed moves");
-	else if (st != B_OK)
+	if (st != B_OK && ++sCur.moveFails >= 3) {	/* decision 6, fix B: frozen, lost at the next shape */
+		sCur.frozen = true;
+		report("cursor: frozen for the boot: 3 failed moves; hidden at the next shape\n");
+	} else if (st != B_OK)
 		report("cursor: move to %d,%d failed (%s); frozen, %u of 3\n", sCur.x, sCur.y,
 			strerror(st), sCur.moveFails);
 	return st;
@@ -2887,7 +2903,7 @@ cur_move(int32 x, int32 y, bool show, bool clamp)
 static status_t
 ms_cursor(void* c, int head, uint32 how)
 {
-	if (head != 0 || !sCur.armed || cur_ready() != B_OK)
+	if (head != 0 || !sCur.armed || cur_ready() != B_OK || cur_thaw())
 		return B_OK;
 	if (how == RDCN_CUR_QUIESCE)
 		return cur_off(false);
@@ -3487,7 +3503,7 @@ cursor_on(uint32 seconds, uint32* arrow)
 	rdcn_cursor_arrow(64, arrow);
 	for (uint32 k = 0; k < 64 * 64; k++)	/* bright green inside: not the software cursor */
 		arrow[k] = arrow[k] == 0xffffffffu ? 0xff00ff00u : arrow[k];
-	rdcn_cursor_convert(RDCN_SPACE_RGBA32, arrow, 64 * 4, 64, 64, 0, 0, sCurPx);
+	rdcn_cursor_convert(RDCN_SPACE_RGBA32, arrow, 64 * 4, 64, 64, 0, 0, sCurPx, true);
 	uint32 w0 = sCur.writes;
 	cur_move(m->hdisplay / 2, m->vdisplay / 2, true, true);	/* no shape yet: remembered */
 	st = cur_set(64, 64, 0, 0);
@@ -3561,7 +3577,7 @@ cursor_test_run(void* arg)
 		if (sCurTest.flip != 0 && k % sCurTest.flip == sCurTest.flip - 1) {
 			uint32 w;
 			rdcn_cursor_test(++flips & 1 ? RDCN_TEST_B : RDCN_TEST_A, 64, px, &w);
-			rdcn_cursor_convert(RDCN_SPACE_RGBA32, px, w * 4, w, w, 0, 0, sCurPx);
+			rdcn_cursor_convert(RDCN_SPACE_RGBA32, px, w * 4, w, w, 0, 0, sCurPx, true);
 			bigtime_t a = system_time();
 			st = cur_set(w, w, 0, 0);
 			a = system_time() - a;
@@ -3653,7 +3669,7 @@ cursor_test(uint32 hz, uint32 seconds, uint32 flip)
 		flip ? "cursor flip" : "cursor-test", hz, seconds, m->hdisplay, m->vdisplay, UF_ARGS(u),
 		sCurW0.differ, sCurW0.missed, sCurW0.dropped, blk, ar);
 	rdcn_cursor_test(flip ? RDCN_TEST_A : RDCN_TEST_SIZE, 64, px, &w);
-	rdcn_cursor_convert(RDCN_SPACE_RGBA32, px, w * 4, w, w, 0, 0, sCurPx);
+	rdcn_cursor_convert(RDCN_SPACE_RGBA32, px, w * 4, w, w, 0, 0, sCurPx, true);
 	cur_move(m->hdisplay / 2, m->vdisplay / 2, true, true);
 	st = cur_set(w, w, 0, 0);
 	if (st == B_OK && !cur_verify(flip ? "cursor flip: start" : "cursor-test: start", true, false))
@@ -3689,13 +3705,36 @@ parse_int(const char** p)
  * colour, hotspot at the tip), cursor alpha (the alpha-edge square), cursor cross (the 1-px
  * hotspot at 16,16), cursor at <x> <y> (not clamped: -128..4096, partly or wholly off the plane),
  * cursor hide, cursor flip <1..600>, cursor-test <1..1000 Hz> <1..600 s>. Each shape, move or hide
- * is read back and the stop rule's state compared over it
+ * is read back and the stop rule's state compared over it. P2c.5: cursor stats (reads only)
  */
+/* P2c.5 cursor stats: the counters and the registers as scanned; reads only, no lock taken, so
+ * also while the accelerant owns the cursor */
+static void
+cur_stats(void)
+{
+	report("cursor stats: shapes %u moves %u writes %u refused %u move failures %u DMUB %u max %lld"
+		" us lost %s frozen %s owner %s; shape %ux%u hot %u,%u buffer %c at %d,%d %s\n", sCur.shapes,
+		sCur.moves, sCur.writes, sCur.refused, sCur.moveFails, sCur.dmub, (long long)sCur.maxUs,
+		sCur.lost ? "yes" : "no", sCur.frozen ? "yes" : "no", sCur.acc ? "accelerant" : "none",
+		sCur.w, sCur.h, sCur.hx, sCur.hy, sCur.buf < 0 ? '-' : 'A' + sCur.buf, sCur.x, sCur.y,
+		!sCur.armed ? "not armed" : sCur.shown ? "shown" : "hidden");
+	if (atomic_get(&sBu.state) != BU_UP)
+		return;	/* no read-back before the bring-up */
+	uint32 ctl = rd(GC_CURSOR_CONTROL);
+	report("cursor stats: ADDRESS 0x%x_%08x SIZE 0x%08x CONTROL 0x%08x (enable %u) CNVC 0x%08x"
+		" POSITION 0x%08x HOT_SPOT 0x%08x LOCK 0x%x\n", rd(GC_SURFACE_HI), rd(GC_SURFACE), rd(GC_SIZE),
+		ctl, ctl & 1, rd(GC_CNVC_CONTROL), rd(GC_POSITION), rd(GC_HOT_SPOT), rd(GC_CURSOR_LOCK));
+}
+
 static status_t
 cmd_cursor(const char* cmd)
 {
 	static uint32 arrow[RDCN_CURSOR_MAX * RDCN_CURSOR_MAX];
 	const char* p = cmd + 7;
+	if (strcmp(p, "stats") == 0) {	/* P2c.5 */
+		cur_stats();
+		return B_OK;
+	}
 	bool off = strcmp(p, "off") == 0, locked, step = false;
 	status_t st;
 	uint32 w = 0, hot = 0;
@@ -3736,7 +3775,7 @@ cmd_cursor(const char* cmd)
 		int kind = cmd[7] == 's' ? RDCN_TEST_SIZE : cmd[7] == 'a' ? RDCN_TEST_ALPHA : RDCN_TEST_CROSS;
 		st = (n != 16 && n != 32 && n != 64 && n != 128) || *p != '\0' ? B_BAD_VALUE
 			: (rdcn_cursor_test(kind, n, arrow, &w), hot = kind == RDCN_TEST_CROSS ? 16 : 0,
-				rdcn_cursor_convert(RDCN_SPACE_RGBA32, arrow, w * 4, w, w, hot, hot, sCurPx));
+				rdcn_cursor_convert(RDCN_SPACE_RGBA32, arrow, w * 4, w, w, hot, hot, sCurPx, true));
 		if (st == B_OK && atomic_get(&sCurRun) != 0)
 			st = B_BUSY;
 		else if (st == B_OK)
@@ -4049,7 +4088,7 @@ rdcn_control(void* cookie, uint32 op, void* arg, size_t len)
 				return B_BUSY;
 			status_t st = cur_ready();
 			if (st == B_OK)
-				st = cur_off(true);
+				st = cur_thaw() ? B_NOT_ALLOWED : cur_off(true);
 			sCur.acc = sCur.acc || st == B_OK;
 			cmd_unlock();
 			return st;

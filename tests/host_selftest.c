@@ -1260,22 +1260,28 @@ cursor_cases(const char* dir)
 	for (uint32 i = 0; i < 16 * 16; i++)
 		in[i] = 0x00102030 + i;
 	memset(out, 0xee, sizeof(out));
-	bool pad = rdcn_cursor_convert(RDCN_SPACE_RGB32, in, 64, 16, 16, 0, 0, out) == B_OK;
+	bool pad = rdcn_cursor_convert(RDCN_SPACE_RGB32, in, 64, 16, 16, 0, 0, out, true) == B_OK;
 	for (uint32 y = 0; pad && y < 16; y++)
 		for (uint32 x = 0; x < 64; x++)
 			pad = pad && out[y * 64 + x] == (x < 16 ? (0xff102030 + y * 16 + x) : 0);
 	check(pad && out[16 * 64] == 0xeeeeeeee, "cursor: B_RGB32 16x16 opaque, rows padded to pitch 64,"
 		" nothing past pitch x height");
 	in[0] = 0x80ff0000;	/* half-transparent red, a wider source row (bpr 80) */
-	check(rdcn_cursor_convert(RDCN_SPACE_RGBA32, in, 80, 16, 2, 0, 0, out) == B_OK
+	check(rdcn_cursor_convert(RDCN_SPACE_RGBA32, in, 80, 16, 2, 0, 0, out, true) == B_OK
 		&& out[0] == 0x80800000 && out[64] == rdcn_premul(in[20]),
 		"cursor: B_RGBA32 premultiplied, rows read at bytes-per-row 80");
-	check(rdcn_cursor_convert(0x0005, in, 64, 16, 16, 0, 0, out) == B_BAD_VALUE
-		&& rdcn_cursor_convert(0x0004, in, 64, 16, 16, 0, 0, out) == B_BAD_VALUE
-		&& rdcn_cursor_convert(RDCN_SPACE_RGBA32, NULL, 64, 16, 16, 0, 0, out) == B_BAD_VALUE
-		&& rdcn_cursor_convert(RDCN_SPACE_RGBA32, in, 60, 16, 16, 0, 0, out) == B_BAD_VALUE
-		&& rdcn_cursor_convert(RDCN_SPACE_RGBA32, in, 1024, 256, 16, 0, 0, out) == B_BAD_VALUE
-		&& rdcn_cursor_convert(RDCN_SPACE_RGBA32, in, 64, 16, 16, 16, 0, out) == B_BAD_VALUE,
+	/* P2c.5: app_server's cursors are premultiplied already: copied as is, RGB32 still opaque */
+	check(rdcn_cursor_convert(RDCN_SPACE_RGBA32, in, 80, 16, 2, 0, 0, out, false) == B_OK
+		&& out[0] == 0x80ff0000 && out[64] == in[20] && out[16] == 0
+		&& rdcn_cursor_convert(RDCN_SPACE_RGB32, in, 80, 16, 2, 0, 0, out, false) == B_OK
+		&& out[0] == 0xffff0000,
+		"cursor: B_RGBA32 not premultiplied again for app_server (premul false), RGB32 opaque");
+	check(rdcn_cursor_convert(0x0005, in, 64, 16, 16, 0, 0, out, true) == B_BAD_VALUE
+		&& rdcn_cursor_convert(0x0004, in, 64, 16, 16, 0, 0, out, true) == B_BAD_VALUE
+		&& rdcn_cursor_convert(RDCN_SPACE_RGBA32, NULL, 64, 16, 16, 0, 0, out, true) == B_BAD_VALUE
+		&& rdcn_cursor_convert(RDCN_SPACE_RGBA32, in, 60, 16, 16, 0, 0, out, true) == B_BAD_VALUE
+		&& rdcn_cursor_convert(RDCN_SPACE_RGBA32, in, 1024, 256, 16, 0, 0, out, true) == B_BAD_VALUE
+		&& rdcn_cursor_convert(RDCN_SPACE_RGBA32, in, 64, 16, 16, 16, 0, out, true) == B_BAD_VALUE,
 		"cursor: converter refuses other spaces (RGB16, CMAP8), no bits, a short row, 256 wide,"
 		" a hotspot outside");
 	/* the fixtures: the test arrows with hotspots at the tip, near it, the centre and the corner */
@@ -1284,7 +1290,7 @@ cursor_cases(const char* dir)
 		uint32 n = kShape[k][0], p = rdcn_cursor_pitch(n);
 		rdcn_cursor_arrow(n, in);
 		bool ok = rdcn_cursor_convert(RDCN_SPACE_RGBA32, in, n * 4, n, n, kShape[k][1], kShape[k][2],
-			out) == B_OK && out[0] == 0xff000000 && out[(n - 1) * p + 1] == 0xff000000
+			out, true) == B_OK && out[0] == 0xff000000 && out[(n - 1) * p + 1] == 0xff000000
 			&& out[(n / 2 + 1) * p + 1] == 0xffffffff && out[1] == 0 && (p == n || out[n] == 0);
 		/* the alpha edge: right of the arrow, bottom half, straight red ramp x * 255 / (n - 1) */
 		uint32 x = 3 * n / 4, y = n / 2, a = x * 255 / (n - 1);
@@ -1302,7 +1308,7 @@ cursor_cases(const char* dir)
 		rdcn_cursor_test(RDCN_TEST_SIZE, n, in, &w);
 		bool ok = w == n && in[0] == 0xff000000 && in[(n / 2 + 1) * n + 1] == kSizeCol[k]
 			&& in[(n - 1) * n + 1] == 0xff000000 && in[1] == 0 && in[(n / 2) * n + n - 1] == 0xffff0000
-			&& rdcn_cursor_convert(RDCN_SPACE_RGBA32, in, n * 4, n, n, 0, 0, out) == B_OK;
+			&& rdcn_cursor_convert(RDCN_SPACE_RGBA32, in, n * 4, n, n, 0, 0, out, true) == B_OK;
 		for (uint32 i = 0; ok && i < n * n; i++)
 			ok = in[i] != 0xffffffff;	/* no white fill left: the colour names the size */
 		snprintf(what, sizeof(what), "cursor: test shape size %u: the arrow filled 0x%08x, edge black,"
@@ -1313,7 +1319,7 @@ cursor_cases(const char* dir)
 	check(w == 64 && in[0] == 0x00ffffff && in[63] == 0x00ffffff && in[64 * 64 - 1] == 0x00ffffff
 		&& in[64 + 1] == 0x11ffffff && in[64 * 7 + 30] == 0x77ffffff && in[64 * 15 + 30] == 0xffffffff
 		&& in[64 * 32 + 32] == 0xffffffff && in[64 * 32 + 62] == 0x11ffffff
-		&& rdcn_cursor_convert(RDCN_SPACE_RGBA32, in, 256, 64, 64, 0, 0, out) == B_OK && out[0] == 0
+		&& rdcn_cursor_convert(RDCN_SPACE_RGBA32, in, 256, 64, 64, 0, 0, out, true) == B_OK && out[0] == 0
 		&& out[65] == 0x11111111 && out[64 * 32 + 32] == 0xffffffff,
 		"cursor: test shape alpha: 64x64 white, alpha 0 at the edge, +17 per pixel, opaque from 15 in;"
 		" premultiplied 0 at the edge");
@@ -1324,7 +1330,7 @@ cursor_cases(const char* dir)
 	check(w == 33 && in[16 * 33 + 16] == 0xff000000 && in[16] == 0xffff00ff && in[16 * 33] == 0xffff00ff
 		&& in[16 * 33 + 32] == 0xffff00ff && in[32 * 33 + 16] == 0xffff00ff && in[15 * 33 + 16] == 0
 		&& in[16 * 33 + 17] == 0 && in[17 * 33 + 17] == 0 && in[0] == 0 && set == 4 * 15 + 1
-		&& rdcn_cursor_convert(RDCN_SPACE_RGBA32, in, 33 * 4, 33, 33, 16, 16, out) == B_OK
+		&& rdcn_cursor_convert(RDCN_SPACE_RGBA32, in, 33 * 4, 33, 33, 16, 16, out, true) == B_OK
 		&& out[16 * 64 + 16] == 0xff000000 && out[16 * 64 + 33] == 0,
 		"cursor: test shape cross: 33x33, the black hotspot pixel at 16,16 alone in a 1-px gap, four"
 		" 15-px magenta arms, pitch 64 with hotspot 16,16");

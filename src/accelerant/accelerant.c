@@ -265,7 +265,7 @@ rdcn_set_cursor_bitmap(uint16 w, uint16 h, uint16 hx, uint16 hy, color_space spa
 	const uint8* bits)
 {
 	static uint32 px[RDCN_CURSOR_MAX * RDCN_CURSOR_MAX];
-	status_t st = rdcn_cursor_convert(space, bits, bpr, w, h, hx, hy, px);
+	status_t st = rdcn_cursor_convert(space, bits, bpr, w, h, hx, hy, px, false);
 	if (st != B_OK)
 		return st;
 	struct rdcn_cursor_shape c = { w, h, hx, hy, rdcn_cursor_pitch(w), 0, px };

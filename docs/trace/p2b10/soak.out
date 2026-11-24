@@ -1,0 +1,69 @@
+17:31:00 === soak 1280x720@60 for 30 min
+17:31:01 screenmode rc=0 now: Resolution: 1280 720, 24 bits, 60 Hz
+  [1280x720@60 start] stream-off: p2b: live allocations 179 (own areas 7), current_state streams 1, stream 0 refs 3 planes 1
+  [1280x720@60 start] stream-off: worker stack high water 6688 of 131072 bytes; register writes done 35855 refused 0 out-of-BAR 0
+  [1280x720@60 start] stream-off: scanout gate after: PASS
+17:31:04 load on: 16 yes + 4 dd bs=256M
+  [1280x720@60 t+5min] stream-off: p2b: live allocations 179 (own areas 7), current_state streams 1, stream 0 refs 3 planes 1
+  [1280x720@60 t+5min] stream-off: worker stack high water 6688 of 131072 bytes; register writes done 35855 refused 0 out-of-BAR 0
+  [1280x720@60 t+5min] stream-off: scanout gate after: PASS
+  [1280x720@60 t+10min] stream-off: p2b: live allocations 179 (own areas 7), current_state streams 1, stream 0 refs 3 planes 1
+  [1280x720@60 t+10min] stream-off: worker stack high water 6688 of 131072 bytes; register writes done 35855 refused 0 out-of-BAR 0
+  [1280x720@60 t+10min] stream-off: scanout gate after: PASS
+  [1280x720@60 t+15min] stream-off: p2b: live allocations 179 (own areas 7), current_state streams 1, stream 0 refs 3 planes 1
+  [1280x720@60 t+15min] stream-off: worker stack high water 6688 of 131072 bytes; register writes done 35855 refused 0 out-of-BAR 0
+  [1280x720@60 t+15min] stream-off: scanout gate after: PASS
+  [1280x720@60 t+20min] stream-off: p2b: live allocations 179 (own areas 7), current_state streams 1, stream 0 refs 3 planes 1
+  [1280x720@60 t+20min] stream-off: worker stack high water 6688 of 131072 bytes; register writes done 35855 refused 0 out-of-BAR 0
+  [1280x720@60 t+20min] stream-off: scanout gate after: PASS
+  [1280x720@60 t+25min] stream-off: p2b: live allocations 179 (own areas 7), current_state streams 1, stream 0 refs 3 planes 1
+  [1280x720@60 t+25min] stream-off: worker stack high water 6688 of 131072 bytes; register writes done 35855 refused 0 out-of-BAR 0
+  [1280x720@60 t+25min] stream-off: scanout gate after: PASS
+  [1280x720@60 t+30min] stream-off: p2b: live allocations 179 (own areas 7), current_state streams 1, stream 0 refs 3 planes 1
+  [1280x720@60 t+30min] stream-off: worker stack high water 6688 of 131072 bytes; register writes done 35855 refused 0 out-of-BAR 0
+  [1280x720@60 t+30min] stream-off: scanout gate after: PASS
+18:01:13 load off
+  [1280x720@60 end] stream-off: p2b: live allocations 179 (own areas 7), current_state streams 1, stream 0 refs 3 planes 1
+  [1280x720@60 end] stream-off: worker stack high water 6688 of 131072 bytes; register writes done 35855 refused 0 out-of-BAR 0
+  [1280x720@60 end] stream-off: scanout gate after: PASS
+18:01:15 summary 1280x720@60: set-mode: 1280x720@60.000 74250 kHz total 1650x750 -> No error;
+18:01:15   verify: PASS 
+18:01:15   poller windows: 3, not ok: 0
+18:01:15   period mean ns min/max: 16667085 16667124 
+18:01:15   underflow lines nonzero: 0
+18:01:15   refused writes lines: 0, DMUB REFUSED: 0, KDL/PANIC: 0
+18:01:15 === soak 1920x1080@60 for 30 min
+18:01:16 screenmode rc=0 now: Resolution: 1920 1080, 24 bits, 60 Hz
+  [1920x1080@60 start] stream-off: p2b: live allocations 179 (own areas 7), current_state streams 1, stream 0 refs 3 planes 1
+  [1920x1080@60 start] stream-off: worker stack high water 6688 of 131072 bytes; register writes done 36302 refused 0 out-of-BAR 0
+  [1920x1080@60 start] stream-off: scanout gate after: PASS
+18:01:20 load on: 16 yes + 4 dd bs=256M
+  [1920x1080@60 t+5min] stream-off: p2b: live allocations 179 (own areas 7), current_state streams 1, stream 0 refs 3 planes 1
+  [1920x1080@60 t+5min] stream-off: worker stack high water 6688 of 131072 bytes; register writes done 36302 refused 0 out-of-BAR 0
+  [1920x1080@60 t+5min] stream-off: scanout gate after: PASS
+  [1920x1080@60 t+10min] stream-off: p2b: live allocations 179 (own areas 7), current_state streams 1, stream 0 refs 3 planes 1
+  [1920x1080@60 t+10min] stream-off: worker stack high water 6688 of 131072 bytes; register writes done 36302 refused 0 out-of-BAR 0
+  [1920x1080@60 t+10min] stream-off: scanout gate after: PASS
+  [1920x1080@60 t+15min] stream-off: p2b: live allocations 179 (own areas 7), current_state streams 1, stream 0 refs 3 planes 1
+  [1920x1080@60 t+15min] stream-off: worker stack high water 6688 of 131072 bytes; register writes done 36302 refused 0 out-of-BAR 0
+  [1920x1080@60 t+15min] stream-off: scanout gate after: PASS
+  [1920x1080@60 t+20min] stream-off: p2b: live allocations 179 (own areas 7), current_state streams 1, stream 0 refs 3 planes 1
+  [1920x1080@60 t+20min] stream-off: worker stack high water 6688 of 131072 bytes; register writes done 36302 refused 0 out-of-BAR 0
+  [1920x1080@60 t+20min] stream-off: scanout gate after: PASS
+  [1920x1080@60 t+25min] stream-off: p2b: live allocations 179 (own areas 7), current_state streams 1, stream 0 refs 3 planes 1
+  [1920x1080@60 t+25min] stream-off: worker stack high water 6688 of 131072 bytes; register writes done 36302 refused 0 out-of-BAR 0
+  [1920x1080@60 t+25min] stream-off: scanout gate after: PASS
+  [1920x1080@60 t+30min] stream-off: p2b: live allocations 179 (own areas 7), current_state streams 1, stream 0 refs 3 planes 1
+  [1920x1080@60 t+30min] stream-off: worker stack high water 6688 of 131072 bytes; register writes done 36302 refused 0 out-of-BAR 0
+  [1920x1080@60 t+30min] stream-off: scanout gate after: PASS
+18:31:31 load off
+  [1920x1080@60 end] stream-off: p2b: live allocations 179 (own areas 7), current_state streams 1, stream 0 refs 3 planes 1
+  [1920x1080@60 end] stream-off: worker stack high water 6688 of 131072 bytes; register writes done 36302 refused 0 out-of-BAR 0
+  [1920x1080@60 end] stream-off: scanout gate after: PASS
+18:31:33 summary 1920x1080@60: set-mode: 1920x1080@60.000 148500 kHz total 2200x1125 -> No error;
+18:31:33   verify: PASS 
+18:31:33   poller windows: 3, not ok: 0
+18:31:33   period mean ns min/max: 16667082 16667119 
+18:31:33   underflow lines nonzero: 0
+18:31:33   refused writes lines: 0, DMUB REFUSED: 0, KDL/PANIC: 0
+18:31:33 soak done; box on native 1920x1080@60 (saved)

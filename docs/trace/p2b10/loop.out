@@ -1,0 +1,33 @@
+  [loop start] stream-off: p2b: live allocations 179 (own areas 7), current_state streams 1, stream 0 refs 3 planes 1
+  [loop start] stream-off: worker stack high water 6688 of 131072 bytes; register writes done 43806 refused 0 out-of-BAR 0
+  [loop start] stream-off: scanout gate after: PASS
+18:41:39 WATCH: cycles 1-10 (user watches) -- waiting for touch /boot/home/p2b10/go
+18:41:52 WATCH: cycles 1-10 (user watches) -- starting
+18:44:07 cycle 10 done
+  [after cycle 10] stream-off: p2b: live allocations 179 (own areas 7), current_state streams 1, stream 0 refs 3 planes 1
+  [after cycle 10] stream-off: worker stack high water 6712 of 131072 bytes; register writes done 61186 refused 0 out-of-BAR 0
+  [after cycle 10] stream-off: scanout gate after: PASS
+18:44:07 WATCH END: cycles 1-10 done; 11-40 unwatched
+18:46:23 cycle 20 done
+  [after cycle 20] stream-off: p2b: live allocations 179 (own areas 7), current_state streams 1, stream 0 refs 3 planes 1
+  [after cycle 20] stream-off: worker stack high water 6712 of 131072 bytes; register writes done 79016 refused 0 out-of-BAR 0
+  [after cycle 20] stream-off: scanout gate after: PASS
+18:48:39 cycle 30 done
+  [after cycle 30] stream-off: p2b: live allocations 179 (own areas 7), current_state streams 1, stream 0 refs 3 planes 1
+  [after cycle 30] stream-off: worker stack high water 6728 of 131072 bytes; register writes done 96846 refused 0 out-of-BAR 0
+  [after cycle 30] stream-off: scanout gate after: PASS
+18:50:55 cycle 40 done
+  [after cycle 40] stream-off: p2b: live allocations 179 (own areas 7), current_state streams 1, stream 0 refs 3 planes 1
+  [after cycle 40] stream-off: worker stack high water 6728 of 131072 bytes; register writes done 114676 refused 0 out-of-BAR 0
+  [after cycle 40] stream-off: scanout gate after: PASS
+18:50:55 WATCH: cycles 41-50 (user watches) -- waiting for touch /boot/home/p2b10/go
+18:55:26 WATCH: cycles 41-50 (user watches) -- starting
+18:57:41 cycle 50 done
+  [after cycle 50] stream-off: p2b: live allocations 179 (own areas 7), current_state streams 1, stream 0 refs 3 planes 1
+  [after cycle 50] stream-off: worker stack high water 6792 of 131072 bytes; register writes done 132506 refused 0 out-of-BAR 0
+  [after cycle 50] stream-off: scanout gate after: PASS
+18:57:42 WATCH END: cycles 41-50 done
+  [loop end] stream-off: p2b: live allocations 179 (own areas 7), current_state streams 1, stream 0 refs 3 planes 1
+  [loop end] stream-off: worker stack high water 6792 of 131072 bytes; register writes done 132956 refused 0 out-of-BAR 0
+  [loop end] stream-off: scanout gate after: PASS
+18:57:45 summary: switches 45, errors 0, verify FAIL 0, DMUB REFUSED 0, refused-write lines 0, nonzero underflow 0

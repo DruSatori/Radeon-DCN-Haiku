@@ -1,0 +1,102 @@
+  [head1 start] stream-off: p2b: live allocations 179 (own areas 7), current_state streams 1, stream 0 refs 3 planes 1
+  [head1 start] stream-off: worker stack high water 6376 of 131072 bytes; register writes done 1657 refused 0 out-of-BAR 0
+  [head1 start] stream-off: scanout gate after: PASS
+17:18:20 load on: 16 yes + 4 dd bs=256M
+17:31:00 load off
+  [head1 end] stream-off: p2b: live allocations 179 (own areas 7), current_state streams 1, stream 0 refs 3 planes 1
+  [head1 end] stream-off: worker stack high water 6688 of 131072 bytes; register writes done 35407 refused 0 out-of-BAR 0
+  [head1 end] stream-off: scanout gate after: PASS
+17:31:00 head1 summary: cycles 50 of 50, DMUB REFUSED 0, refused-write lines 0
+17:31:00 === soak 1280x720@60 for 30 min
+17:31:01 screenmode rc=0 now: Resolution: 1280 720, 24 bits, 60 Hz
+  [1280x720@60 start] stream-off: p2b: live allocations 179 (own areas 7), current_state streams 1, stream 0 refs 3 planes 1
+  [1280x720@60 start] stream-off: worker stack high water 6688 of 131072 bytes; register writes done 35855 refused 0 out-of-BAR 0
+  [1280x720@60 start] stream-off: scanout gate after: PASS
+17:31:04 load on: 16 yes + 4 dd bs=256M
+  [1280x720@60 t+5min] stream-off: p2b: live allocations 179 (own areas 7), current_state streams 1, stream 0 refs 3 planes 1
+  [1280x720@60 t+5min] stream-off: worker stack high water 6688 of 131072 bytes; register writes done 35855 refused 0 out-of-BAR 0
+  [1280x720@60 t+5min] stream-off: scanout gate after: PASS
+  [1280x720@60 t+10min] stream-off: p2b: live allocations 179 (own areas 7), current_state streams 1, stream 0 refs 3 planes 1
+  [1280x720@60 t+10min] stream-off: worker stack high water 6688 of 131072 bytes; register writes done 35855 refused 0 out-of-BAR 0
+  [1280x720@60 t+10min] stream-off: scanout gate after: PASS
+  [1280x720@60 t+15min] stream-off: p2b: live allocations 179 (own areas 7), current_state streams 1, stream 0 refs 3 planes 1
+  [1280x720@60 t+15min] stream-off: worker stack high water 6688 of 131072 bytes; register writes done 35855 refused 0 out-of-BAR 0
+  [1280x720@60 t+15min] stream-off: scanout gate after: PASS
+  [1280x720@60 t+20min] stream-off: p2b: live allocations 179 (own areas 7), current_state streams 1, stream 0 refs 3 planes 1
+  [1280x720@60 t+20min] stream-off: worker stack high water 6688 of 131072 bytes; register writes done 35855 refused 0 out-of-BAR 0
+  [1280x720@60 t+20min] stream-off: scanout gate after: PASS
+  [1280x720@60 t+25min] stream-off: p2b: live allocations 179 (own areas 7), current_state streams 1, stream 0 refs 3 planes 1
+  [1280x720@60 t+25min] stream-off: worker stack high water 6688 of 131072 bytes; register writes done 35855 refused 0 out-of-BAR 0
+  [1280x720@60 t+25min] stream-off: scanout gate after: PASS
+  [1280x720@60 t+30min] stream-off: p2b: live allocations 179 (own areas 7), current_state streams 1, stream 0 refs 3 planes 1
+  [1280x720@60 t+30min] stream-off: worker stack high water 6688 of 131072 bytes; register writes done 35855 refused 0 out-of-BAR 0
+  [1280x720@60 t+30min] stream-off: scanout gate after: PASS
+18:01:13 load off
+  [1280x720@60 end] stream-off: p2b: live allocations 179 (own areas 7), current_state streams 1, stream 0 refs 3 planes 1
+  [1280x720@60 end] stream-off: worker stack high water 6688 of 131072 bytes; register writes done 35855 refused 0 out-of-BAR 0
+  [1280x720@60 end] stream-off: scanout gate after: PASS
+18:01:15 summary 1280x720@60: set-mode: 1280x720@60.000 74250 kHz total 1650x750 -> No error;
+18:01:15   verify: PASS 
+18:01:15   poller windows: 3, not ok: 0
+18:01:15   period mean ns min/max: 16667085 16667124 
+18:01:15   underflow lines nonzero: 0
+18:01:15   refused writes lines: 0, DMUB REFUSED: 0, KDL/PANIC: 0
+18:01:15 === soak 1920x1080@60 for 30 min
+18:01:16 screenmode rc=0 now: Resolution: 1920 1080, 24 bits, 60 Hz
+  [1920x1080@60 start] stream-off: p2b: live allocations 179 (own areas 7), current_state streams 1, stream 0 refs 3 planes 1
+  [1920x1080@60 start] stream-off: worker stack high water 6688 of 131072 bytes; register writes done 36302 refused 0 out-of-BAR 0
+  [1920x1080@60 start] stream-off: scanout gate after: PASS
+18:01:20 load on: 16 yes + 4 dd bs=256M
+  [1920x1080@60 t+5min] stream-off: p2b: live allocations 179 (own areas 7), current_state streams 1, stream 0 refs 3 planes 1
+  [1920x1080@60 t+5min] stream-off: worker stack high water 6688 of 131072 bytes; register writes done 36302 refused 0 out-of-BAR 0
+  [1920x1080@60 t+5min] stream-off: scanout gate after: PASS
+  [1920x1080@60 t+10min] stream-off: p2b: live allocations 179 (own areas 7), current_state streams 1, stream 0 refs 3 planes 1
+  [1920x1080@60 t+10min] stream-off: worker stack high water 6688 of 131072 bytes; register writes done 36302 refused 0 out-of-BAR 0
+  [1920x1080@60 t+10min] stream-off: scanout gate after: PASS
+  [1920x1080@60 t+15min] stream-off: p2b: live allocations 179 (own areas 7), current_state streams 1, stream 0 refs 3 planes 1
+  [1920x1080@60 t+15min] stream-off: worker stack high water 6688 of 131072 bytes; register writes done 36302 refused 0 out-of-BAR 0
+  [1920x1080@60 t+15min] stream-off: scanout gate after: PASS
+  [1920x1080@60 t+20min] stream-off: p2b: live allocations 179 (own areas 7), current_state streams 1, stream 0 refs 3 planes 1
+  [1920x1080@60 t+20min] stream-off: worker stack high water 6688 of 131072 bytes; register writes done 36302 refused 0 out-of-BAR 0
+  [1920x1080@60 t+20min] stream-off: scanout gate after: PASS
+  [1920x1080@60 t+25min] stream-off: p2b: live allocations 179 (own areas 7), current_state streams 1, stream 0 refs 3 planes 1
+  [1920x1080@60 t+25min] stream-off: worker stack high water 6688 of 131072 bytes; register writes done 36302 refused 0 out-of-BAR 0
+  [1920x1080@60 t+25min] stream-off: scanout gate after: PASS
+  [1920x1080@60 t+30min] stream-off: p2b: live allocations 179 (own areas 7), current_state streams 1, stream 0 refs 3 planes 1
+  [1920x1080@60 t+30min] stream-off: worker stack high water 6688 of 131072 bytes; register writes done 36302 refused 0 out-of-BAR 0
+  [1920x1080@60 t+30min] stream-off: scanout gate after: PASS
+18:31:31 load off
+  [1920x1080@60 end] stream-off: p2b: live allocations 179 (own areas 7), current_state streams 1, stream 0 refs 3 planes 1
+  [1920x1080@60 end] stream-off: worker stack high water 6688 of 131072 bytes; register writes done 36302 refused 0 out-of-BAR 0
+  [1920x1080@60 end] stream-off: scanout gate after: PASS
+18:31:33 summary 1920x1080@60: set-mode: 1920x1080@60.000 148500 kHz total 2200x1125 -> No error;
+18:31:33   verify: PASS 
+18:31:33   poller windows: 3, not ok: 0
+18:31:33   period mean ns min/max: 16667082 16667119 
+18:31:33   underflow lines nonzero: 0
+18:31:33   refused writes lines: 0, DMUB REFUSED: 0, KDL/PANIC: 0
+18:31:33 soak done; box on native 1920x1080@60 (saved)
+  [modes17 start] stream-off: p2b: live allocations 179 (own areas 7), current_state streams 1, stream 0 refs 3 planes 1
+  [modes17 start] stream-off: worker stack high water 6688 of 131072 bytes; register writes done 36302 refused 0 out-of-BAR 0
+  [modes17 start] stream-off: scanout gate after: PASS
+18:31:44 640 480 32 59.94 rc=0 now [Resolution: 640 480, 24 bits, 59.9 Hz] set [640x480@59.940 25175 kHz total 800x525 -> No error;] verify [PASS ] writes/refused [452/0 ] DMUB 9/0 uf [optc 0 hubp 0 ] dark [OTG0: 34133 us DIG BE_EN: 34674 us ]
+18:31:54 720 480 32 59.94 rc=0 now [Resolution: 720 480, 24 bits, 59.9 Hz] set [720x480@59.940 27000 kHz total 858x525 -> No error;] verify [PASS ] writes/refused [434/0 ] DMUB 9/0 uf [optc 0 hubp 0 ] dark [OTG0: 34144 us DIG BE_EN: 34721 us ]
+18:32:05 720 576 32 50 rc=0 now [Resolution: 720 576, 24 bits, 50 Hz] set [720x576@50.000 27000 kHz total 864x625 -> No error;] verify [PASS ] writes/refused [434/0 ] DMUB 9/0 uf [optc 0 hubp 0 ] dark [OTG0: 33508 us DIG BE_EN: 37591 us ]
+18:32:15 800 600 32 56.5 rc=0 now [Resolution: 800 600, 24 bits, 56.5 Hz] set [800x600@56.481 38100 kHz total 1088x620 -> No error;] verify [PASS ] writes/refused [438/0 ] DMUB 9/0 uf [optc 0 hubp 0 ] dark [OTG0: 21567 us DIG BE_EN: 35878 us ]
+18:32:25 800 600 32 60.3 rc=0 now [Resolution: 800 600, 24 bits, 60.3 Hz] set [800x600@60.316 40000 kHz total 1056x628 -> No error;] verify [PASS ] writes/refused [434/0 ] DMUB 9/0 uf [optc 0 hubp 0 ] dark [OTG0: 35221 us DIG BE_EN: 34217 us ]
+18:32:36 800 600 32 72.2 rc=0 now [Resolution: 800 600, 24 bits, 72.2 Hz] set [800x600@72.187 50000 kHz total 1040x666 -> No error;] verify [PASS ] writes/refused [438/0 ] DMUB 9/0 uf [optc 0 hubp 0 ] dark [OTG0: 35493 us DIG BE_EN: 33477 us ]
+18:32:46 1024 768 32 60 rc=0 now [Resolution: 1024 768, 24 bits, 60 Hz] set [1024x768@60.003 65000 kHz total 1344x806 -> No error;] verify [PASS ] writes/refused [438/0 ] DMUB 9/0 uf [optc 0 hubp 0 ] dark [OTG0: 29020 us DIG BE_EN: 34348 us ]
+18:32:57 1024 768 32 70.1 rc=0 now [Resolution: 1024 768, 24 bits, 70.1 Hz] set [1024x768@70.069 75000 kHz total 1328x806 -> No error;] verify [PASS ] writes/refused [438/0 ] DMUB 9/0 uf [optc 0 hubp 0 ] dark [OTG0: 35508 us DIG BE_EN: 32936 us ]
+18:33:07 1280 720 32 50 rc=0 now [Resolution: 1280 720, 24 bits, 50 Hz] set [1280x720@50.000 74250 kHz total 1980x750 -> No error;] verify [PASS ] writes/refused [434/0 ] DMUB 9/0 uf [optc 0 hubp 0 ] dark [OTG0: 28608 us DIG BE_EN: 37829 us ]
+18:33:18 1280 720 32 60 rc=0 now [Resolution: 1280 720, 24 bits, 60 Hz] set [1280x720@60.000 74250 kHz total 1650x750 -> No error;] verify [PASS ] writes/refused [438/0 ] DMUB 9/0 uf [optc 0 hubp 0 ] dark [OTG0: 37695 us DIG BE_EN: 34322 us ]
+18:33:28 1280 800 32 60 rc=0 now [Resolution: 1280 800, 24 bits, 60 Hz] set [1280x800@59.998 83460 kHz total 1680x828 -> No error;] verify [PASS ] writes/refused [438/0 ] DMUB 9/0 uf [optc 0 hubp 0 ] dark [OTG0: 34098 us DIG BE_EN: 34328 us ]
+18:33:38 1280 1024 32 60 rc=0 now [Resolution: 1280 1024, 24 bits, 60 Hz] set [1280x1024@60.019 108000 kHz total 1688x1066 -> No error;] verify [PASS ] writes/refused [447/0 ] DMUB 9/0 uf [optc 0 hubp 0 ] dark [OTG0: 32672 us DIG BE_EN: 31734 us ]
+18:33:49 1440 900 32 60 rc=0 now [Resolution: 1440 900, 24 bits, 60 Hz] set [1440x900@60.015 106500 kHz total 1904x932 -> No error;] verify [PASS ] writes/refused [447/0 ] DMUB 9/0 uf [optc 0 hubp 0 ] dark [OTG0: 18908 us DIG BE_EN: 35116 us ]
+18:33:59 1600 900 32 60 rc=0 now [Resolution: 1600 900, 24 bits, 60 Hz] set [1600x900@60.044 120420 kHz total 2120x946 -> No error;] verify [PASS ] writes/refused [450/0 ] DMUB 9/0 uf [optc 0 hubp 0 ] dark [OTG0: 34337 us DIG BE_EN: 34623 us ]
+18:34:10 1680 1050 32 60 rc=0 now [Resolution: 1680 1050, 24 bits, 60 Hz] set [1680x1050@59.985 147100 kHz total 2256x1087 -> No error;] verify [PASS ] writes/refused [450/0 ] DMUB 9/0 uf [optc 0 hubp 0 ] dark [OTG0: 34364 us DIG BE_EN: 34359 us ]
+18:34:20 1920 1080 32 50 rc=0 now [Resolution: 1920 1080, 24 bits, 50 Hz] set [1920x1080@50.000 148500 kHz total 2640x1125 -> No error;] verify [PASS ] writes/refused [450/0 ] DMUB 9/0 uf [optc 0 hubp 0 ] dark [OTG0: 33449 us DIG BE_EN: 37727 us ]
+18:34:31 1920 1080 32 60 rc=0 now [Resolution: 1920 1080, 24 bits, 60 Hz] set [1920x1080@60.000 148500 kHz total 2200x1125 -> No error;] verify [PASS ] writes/refused [444/0 ] DMUB 9/0 uf [optc 0 hubp 0 ] dark [OTG0: 21531 us DIG BE_EN: 34353 us ]
+  [modes17 end] stream-off: p2b: live allocations 179 (own areas 7), current_state streams 1, stream 0 refs 3 planes 1
+  [modes17 end] stream-off: worker stack high water 6688 of 131072 bytes; register writes done 43806 refused 0 out-of-BAR 0
+  [modes17 end] stream-off: scanout gate after: PASS
+RUNALL DONE

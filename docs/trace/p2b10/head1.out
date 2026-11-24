@@ -1,0 +1,9 @@
+  [head1 start] stream-off: p2b: live allocations 179 (own areas 7), current_state streams 1, stream 0 refs 3 planes 1
+  [head1 start] stream-off: worker stack high water 6376 of 131072 bytes; register writes done 1657 refused 0 out-of-BAR 0
+  [head1 start] stream-off: scanout gate after: PASS
+17:18:20 load on: 16 yes + 4 dd bs=256M
+17:31:00 load off
+  [head1 end] stream-off: p2b: live allocations 179 (own areas 7), current_state streams 1, stream 0 refs 3 planes 1
+  [head1 end] stream-off: worker stack high water 6688 of 131072 bytes; register writes done 35407 refused 0 out-of-BAR 0
+  [head1 end] stream-off: scanout gate after: PASS
+17:31:00 head1 summary: cycles 50 of 50, DMUB REFUSED 0, refused-write lines 0

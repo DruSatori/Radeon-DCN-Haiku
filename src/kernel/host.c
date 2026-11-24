@@ -87,7 +87,9 @@
  * quiesce/rearm, the dev commands cursor off|shape <n>|move <x> <y>, settings
  * cursor_tint and fail_at cursor|cursor-verify|cursor-move, GATE_CURSOR. In
  * this build (RDCN_CURSOR_LIVE 0) every cursor call returns B_UNSUPPORTED
- * before the backend: no cursor write and no VRAM write is reachable.
+ * before the backend: no cursor write and no VRAM write is reachable. P2c.1:
+ * cursor-plan <n> <x> <y> [<hx> <hy>] runs the three cursor calls into DC
+ * under GATE_PLAN only (every write dropped), never GATE_CURSOR.
  * After each: the write trace (refused writes per register) and the state.
  * /dev/misc/radeon_dcn_trace reads back every kept write (trace_read).
  *
@@ -118,6 +120,7 @@ typedef enum bios_type_enum bios_type_enum;
 #include <unistd.h>
 
 #include "../../driver/p1a/p1a_gate.h"
+#include "gate_cursor.h"
 #include "gate_modeset.h"
 #include "modeset.h"
 #include "rdcn_cursor.h"
@@ -3258,7 +3261,7 @@ cmd_head(const char* cmd)
 /*
  * P2c 2.7 dev commands: cursor off (disabled and lost: restart app_server for the software
  * cursor), cursor shape <16|32|64|128> (the test arrow, hotspot at its tip), cursor move <x> <y>.
- * shortcut: cursor on <s>, cursor-plan and cursor-test are P2c.1-P2c.3
+ * shortcut: cursor on <s> and cursor-test are P2c.2-P2c.3
  */
 static status_t
 cmd_cursor(const char* cmd)
@@ -3293,6 +3296,81 @@ cmd_cursor(const char* cmd)
 	cmd_unlock();
 	report("%s: %s\n", cmd, strerror(st));
 	return st;
+}
+
+/*
+ * P2c.1 cursor-plan <16|32|64|128> <x> <y> [<hx> <hy>] (plan 2.7, P2c.1): an n x n shape's
+ * attributes in the next of buffer A/B (its address only: no VRAM write), then the hotspot at
+ * (x, y) unclamped, shown, then hidden: three DC calls under GATE_PLAN (every write dropped and
+ * recorded), never GATE_CURSOR, so it runs in a RDCN_CURSOR_LIVE 0 build. Each call's writes are
+ * classified as GATE_CURSOR would. DC's cursor state is then ahead of the hardware: the cursor is
+ * lost and real modesets are refused until reboot (as plan-modeset)
+ */
+static status_t
+cmd_cursor_plan(const char* cmd)
+{
+	static int buf = -1;
+	static const char* const kCall[] = { "cursor-plan attr", "cursor-plan pos show",
+		"cursor-plan pos hide" };
+	const struct dcn_backend_ops* k = kBackends[0];
+	const char* p = cmd + 12;
+	uint32 a[5] = { 0 }, n = 0;
+	while (n < 5 && *p >= '0' && *p <= '9') {
+		a[n++] = parse_num(&p);
+		p += *p == ' ';
+	}
+	uint32 w = a[0], pitch = rdcn_cursor_pitch(w);
+	if (*p != '\0' || (n != 3 && n != 5) || (w != 16 && w != 32 && w != 64 && w != 128)
+		|| !rdcn_cursor_ok(w, w, pitch, a[3], a[4]) || a[1] > 0x3fff || a[2] > 0x3fff)
+		return B_BAD_VALUE;
+	if (!sReady || atomic_get(&sBu.state) != BU_UP || atomic_get(&sMs.state) != RDCN_MS_UP
+		|| !sMs.head[0].live) {
+		report("%s: refused: the bring-up is not UP with head 0 live\n", cmd);
+		return B_NOT_ALLOWED;
+	}
+	if (!cmd_lock()) {
+		report("%s: refused: another head command or an accelerant call runs\n", cmd);
+		return B_BUSY;
+	}
+	if (gHost.gate != GATE_CLOSED || sCur.armed) {
+		cmd_unlock();
+		return B_BUSY;
+	}
+	buf = rdcn_cursor_idle(buf);
+	uint32 pwr = rd(GC_MEM_PWR_STATUS), seq[4], bad = 0;
+	status_t st[3];
+	report("--- %s: head 0 at %ux%u, buffer %c (MC 0x%llx), MC base 0x%llx, pitch %u;"
+		" CURSOR_MEM_PWR_STATUS 0x%08x (read); gate %d (every write dropped and recorded)\n", cmd,
+		sMs.head[0].mode.hdisplay, sMs.head[0].mode.vdisplay, 'A' + buf,
+		(unsigned long long)(gHost.fb_mc_base + RDCN_CURSOR_BUF(buf)),
+		(unsigned long long)gHost.fb_mc_base, pitch, pwr, GATE_PLAN);
+	uint32 dmub0 = trace_cursor_plan_dmub();
+	gHost.gate = GATE_PLAN;
+	trace_cursor_plan(true);
+	seq[0] = trace_seq();
+	st[0] = k->cursor_attr(sBackend, 0, RDCN_CURSOR_BUF(buf), w, w, pitch, a[3], a[4],
+		DCN_CURSOR_PREMUL);
+	seq[1] = trace_seq();
+	st[1] = k->cursor_pos(sBackend, 0, a[1], a[2], true);
+	seq[2] = trace_seq();
+	st[2] = k->cursor_pos(sBackend, 0, a[1], a[2], false);
+	seq[3] = trace_seq();
+	trace_cursor_plan(false);
+	gHost.gate = GATE_CLOSED;
+	sMs.planned = true;
+	cur_lose("cursor-plan ran: DC's cursor state is ahead of the hardware");
+	cmd_unlock();
+	uint32 dmub = trace_cursor_plan_dmub() - dmub0;
+	for (int i = 0; i < 3; i++) {
+		report("%s %ux%u hot %u,%u at %u,%u -> %s; writes seq %u..%u (%u)\n", kCall[i], w, w, a[3],
+			a[4], a[1], a[2], strerror(st[i]), seq[i], seq[i + 1], seq[i + 1] - seq[i]);
+		bad += trace_cursor_plan_report(seq[i], seq[i + 1], kCall[i], gHost.fb_mc_base)
+			+ (seq[i + 1] - seq[i] > GC_WRITE_BUDGET) + (st[i] != B_OK);
+	}
+	report("%s: %u writes in 3 calls (%u/%u/%u), DMUB commands %u: %s; real modesets refused until"
+		" reboot\n", cmd, seq[3] - seq[0], seq[1] - seq[0], seq[2] - seq[1], seq[3] - seq[2], dmub,
+		bad == 0 && dmub == 0 ? "PASS" : "FAIL");
+	return bad == 0 && dmub == 0 ? B_OK : B_ERROR;
 }
 
 /* P2b.9, under the command lock: head 0's list for the accelerant, once (D2, D5) */
@@ -3557,6 +3635,12 @@ rdcn_write(void* cookie, off_t pos, const void* buf, size_t* len)
 	if (strcmp(cmd, "cursor off") == 0 || strncmp(cmd, "cursor shape ", 13) == 0
 		|| strncmp(cmd, "cursor move ", 12) == 0) {
 		status_t st = cmd_cursor(cmd);
+		if (st != B_OK)
+			*len = 0;
+		return st;
+	}
+	if (strncmp(cmd, "cursor-plan ", 12) == 0) {
+		status_t st = cmd_cursor_plan(cmd);
 		if (st != B_OK)
 			*len = 0;
 		return st;

@@ -18,6 +18,7 @@
 #define GC_CURSOR_LOCK	0x2544c
 #define GC_CURSOR_CONTROL	0x0ece0	/* HUBP0 CURSOR0_0_CURSOR_CONTROL */
 #define GC_CNVC_CONTROL		0x106c4	/* CNVC_CUR0_CURSOR0_CONTROL */
+#define GC_MEM_PWR_STATUS	0x0ed04	/* CURSOR0_0_CURSOR_MEM_PWR_STATUS: read only (plan R8) */
 
 enum { GC_OK, GC_REFUSED };
 
@@ -33,5 +34,7 @@ struct gc_call {
 void gc_begin(struct gc_call* c);
 /* a write (BAR5 dword offset, as gm_reg_class): GC_OK or GC_REFUSED (the call then aborts) */
 int gc_reg_class(struct gc_call* c, uint32 dword, uint32 v);
+/* a register of the class by its byte offset (the dry plans' names); NULL: not one */
+const char* gc_reg_name(uint32 b);
 
 #endif	/* RDCN_GATE_CURSOR_H */

@@ -222,6 +222,21 @@ static const char* denied(uint32 dword);
 /* P2c GATE_CURSOR: the call (gate_cursor.c), its abort, a quiet (position) call, a DMUB refusal */
 static struct gc_call sGc = { .max = RDCN_CURSOR_MAX };
 static bool sGcAbort, sGcQuiet, sGcDmub;
+/* P2c.1 cursor-plan (GATE_PLAN): the class's dropped writes read back to DC as written, so its
+ * read-modify-writes carry what the hardware would hold; its DMUB commands counted */
+static struct { uint32 dword, v; } sCp[16];
+static uint32 sCpN, sCpDmub;
+static bool sCpOn;
+static struct gc_call sCpGc = { .max = RDCN_CURSOR_MAX };	/* the plans' replay, addr kept */
+
+static uint32
+cp_read(struct host* h, uint32 dword)
+{
+	for (uint32 i = 0; sCpOn && h->gate == GATE_PLAN && i < sCpN; i++)
+		if (sCp[i].dword == dword)
+			return sCp[i].v;
+	return h->mmio[dword];
+}
 
 /* OTG0 V_TOTAL_MIN/MAX/CONTROL at the no-DRR values P1d.1 read (all 0) */
 static bool
@@ -362,6 +377,13 @@ host_dmub_cmd(void* hp, const uint32* c)
 			" until reboot)\n", c[0] & 0xff, (c[0] >> 8) & 0xff);
 		return;
 	}
+	if (sCpOn && h->gate == GATE_PLAN) {	/* none expected: counted, the inbox closed (dropped) */
+		sCpDmub++;
+		sDmubVeto = sDmubStale = true;
+		report("dmub gate: cmd type %u sub_type %u in a cursor-plan -> REFUSED (inbox closed until"
+			" reboot)\n", c[0] & 0xff, (c[0] >> 8) & 0xff);
+		return;
+	}
 	bool gm = sGmActive && (h->gate == GATE_MODESET || h->gate == GATE_PLAN);
 	if (h->gate != GATE_COMMIT && h->gate != GATE_PLAN && h->gate != GATE_MODESET)
 		return;
@@ -491,7 +513,7 @@ host_rd32(void* hp, uint32 dword)
 	struct host* h = hp;
 	if (h->mmio == NULL || !in_bar(h, dword, NULL))
 		return 0xffffffff;
-	return h->mmio[dword];
+	return cp_read(h, dword);
 }
 
 static bool
@@ -668,9 +690,19 @@ host_wr32(void* hp, uint32 dword, uint32 v, const char* who)
 	if (sTrace == NULL && h->gate != GATE_CLOSED)
 		sTrace = calloc(TRACE_ENTRIES, sizeof(*sTrace));
 	bool noread = read_sensitive(dword);
-	uint32 old = noread ? 0 : h->mmio[dword];
+	uint32 old = noread ? 0 : cp_read(h, dword);
 	if (!ok || h->gate != GATE_CURSOR || !sGcQuiet)	/* positions: counted only (plan 2.3) */
 		record(h, dword, v, old, ok, noread, who);
+	if (sCpOn && h->gate == GATE_PLAN && gc_reg_name(dword * 4) != NULL) {
+		uint32 i = 0;
+		while (i < sCpN && sCp[i].dword != dword)
+			i++;
+		if (i < sizeof(sCp) / sizeof(sCp[0])) {	/* the class has 13 registers */
+			sCp[i].dword = dword;
+			sCp[i].v = v;
+			sCpN += i == sCpN;
+		}
+	}
 	if (dword == C2PMSG_83)
 		sSmuParam = v;
 	if (dword == C2PMSG_67 && h->gate != GATE_DMUB)
@@ -715,6 +747,40 @@ void
 trace_cursor_forget(void)
 {
 	sGc.addr = 0;
+}
+
+void
+trace_cursor_plan(bool on)
+{
+	sCpOn = on;
+}
+
+uint32
+trace_cursor_plan_dmub(void)
+{
+	return sCpDmub;
+}
+
+uint32
+trace_cursor_plan_report(uint32 from, uint32 to, const char* s, uint64 mc_base)
+{
+	uint32 refused = 0, smu = 0;
+	if (sTrace == NULL || to - from > TRACE_ENTRIES)
+		return to - from;	/* not kept: nothing to show, nothing passes */
+	sCpGc.mc_base = mc_base;
+	gc_begin(&sCpGc);
+	for (uint32 q = from; q != to; q++) {
+		const struct trace_entry* e = &sTrace[q % TRACE_ENTRIES];
+		const char* name = gc_reg_name(e->dword * 4);
+		bool ok = gc_reg_class(&sCpGc, e->dword, e->value) == GC_OK;
+		refused += !ok;
+		smu += e->dword == C2PMSG_67;
+		report("%s: seq %u [0x%05x] %s 0x%08x -> 0x%08x %s\n", s, e->seq, e->dword * 4,
+			name != NULL ? name : "(not in the class)", e->old, e->value, ok ? "ok" : "REFUSED");
+	}
+	report("%s as GATE_CURSOR: %u writes (budget %u), refused %u, SMU messages %u\n", s, to - from,
+		GC_WRITE_BUDGET, refused, smu);
+	return refused + smu;
 }
 
 uint32

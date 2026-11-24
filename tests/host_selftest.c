@@ -9,7 +9,8 @@
  * through GATE_MODESET with mutated writes and DMUB commands; (P2b.9) the
  * accelerant's list, SET policy, display_mode conversion and pixel-clock
  * limits on the Samsung fixture; (P2c.0a) the cursor layout, shape checks,
- * converter, A/B choice, GATE_CURSOR and the machine's quiesce/rearm. Built and
+ * converter, A/B choice, GATE_CURSOR and the machine's quiesce/rearm; (P2c.1) the
+ * box's dry cursor plans replayed through GATE_CURSOR, with mutated copies. Built and
  * run by tools/check_build.sh:
  *   cc -Iinclude -Isrc/kernel tests/host_selftest.c src/kernel/modeset.c
  *     src/kernel/gate_modeset.c src/kernel/gate_cursor.c
@@ -1387,6 +1388,155 @@ cursor_cases(const char* dir)
 	check(files == (int)(sizeof(kPlans) / sizeof(kPlans[0])) && changed == 0, what);
 }
 
+/*
+ * P2c.1: the dry cursor plans of the box (docs/trace/p2c1-native-plans.txt) through GATE_CURSOR,
+ * one gc_call per "call" line, the programmed address kept across calls as in the kernel
+ */
+enum { CP_MAX = 512 };
+struct cp_w { uint32 b, v; char call; };	/* call: 'a'ttr, 's'how, 'h'ide starts a call; 0 */
+static struct cp_w sCpW[CP_MAX];
+static uint32 sCpN;
+static uint64 sCpMc;
+
+static bool
+cp_load(const char* dir, const char* name)
+{
+	char path[512], line[256], k[8];
+	char call = 0;
+	snprintf(path, sizeof(path), "%s/%s", dir, name);
+	FILE* f = fopen(path, "r");
+	if (f == NULL)
+		return false;
+	sCpN = 0;
+	while (fgets(line, sizeof(line), f) != NULL) {
+		unsigned long long mc;
+		unsigned seq, b, v, o;
+		if (sscanf(line, "mc_base 0x%llx", &mc) == 1)
+			sCpMc = mc;
+		else if (sscanf(line, "call %7s", k) == 1)
+			call = k[0];
+		else if (sscanf(line, "%u g6 R 0x%x new 0x%x old 0x%x", &seq, &b, &v, &o) == 4
+			&& sCpN < CP_MAX) {
+			sCpW[sCpN].b = b;
+			sCpW[sCpN].v = v;
+			sCpW[sCpN++].call = call;
+			call = 0;
+		}
+	}
+	fclose(f);
+	return sCpN > 0;
+}
+
+/* w[from, n) as GATE_CURSOR: the refused writes; the calls and the most writes in one */
+static uint32
+cp_replay(const struct cp_w* w, uint32 from, uint32 n, uint32* calls, uint32* most)
+{
+	struct gc_call c = { sCpMc, RDCN_CURSOR_MAX, 0, 0, false };
+	uint32 refused = 0;
+	*calls = *most = 0;
+	for (uint32 i = from; i < n; i++) {
+		if (w[i].call != 0 || i == from) {
+			gc_begin(&c);
+			(*calls)++;
+		}
+		refused += gc_reg_class(&c, w[i].b / 4, w[i].v) == GC_REFUSED;
+		*most = c.writes > *most ? c.writes : *most;
+	}
+	return refused;
+}
+
+/* the fixture with write `at` changed to (b, v), or with `insert` copies of (b, v) before it */
+static uint32
+cp_mut(uint32 at, uint32 b, uint32 v, uint32 insert)
+{
+	static struct cp_w w[CP_MAX + 32];
+	uint32 n = sCpN, calls, most;
+	memcpy(w, sCpW, n * sizeof(w[0]));
+	if (insert > 0) {
+		memmove(&w[at + insert], &w[at], (n - at) * sizeof(w[0]));
+		for (uint32 i = 0; i < insert; i++)
+			w[at + i] = (struct cp_w){ b, v, 0 };
+		n += insert;
+	} else {
+		w[at].b = b;
+		w[at].v = v;
+	}
+	return cp_replay(w, 0, n, &calls, &most);
+}
+
+static uint32
+cp_find(uint32 b)
+{
+	uint32 i = 0;
+	while (i < sCpN && sCpW[i].b != b)
+		i++;
+	return i;
+}
+
+static void
+cursor_plan_cases(const char* dir)
+{
+	char what[320];
+	if (!cp_load(dir, "p2c1-native-plans.txt")) {
+		check(0, "cursor plan: docs/trace/p2c1-native-plans.txt missing");
+		return;
+	}
+	uint32 calls, most, ref = cp_replay(sCpW, 0, sCpN, &calls, &most);
+	snprintf(what, sizeof(what), "cursor plan: %u writes in %u DC calls through GATE_CURSOR:"
+		" %u refused, at most %u writes per call (budget %u)", sCpN, calls, ref, most,
+		GC_WRITE_BUDGET);
+	check(ref == 0 && calls == 24 && most <= GC_WRITE_BUDGET, what);
+	/* every write named in the class; each call opens and closes the MPC lock of OPP0 (0x2544c);
+	 * attributes 10 writes, a position 5 (enable unchanged) or 7 (HUBP and CNVC enable) */
+	uint32 unnamed = 0, lockBad = 0, attrBad = 0, posBad = 0, pos5 = 0;
+	for (uint32 i = 0; i < sCpN; i++) {
+		unnamed += gc_reg_name(sCpW[i].b) == NULL;
+		if (sCpW[i].call == 0)
+			continue;
+		uint32 e = i + 1;
+		while (e < sCpN && sCpW[e].call == 0)
+			e++;
+		lockBad += sCpW[i].b != GC_CURSOR_LOCK || sCpW[i].v != 1 || sCpW[e - 1].b != GC_CURSOR_LOCK
+			|| sCpW[e - 1].v != 0;
+		attrBad += sCpW[i].call == 'a' && e - i != 10;
+		posBad += sCpW[i].call != 'a' && e - i != 5 && e - i != 7;
+		pos5 += sCpW[i].call != 'a' && e - i == 5;
+	}
+	snprintf(what, sizeof(what), "cursor plan: every write a GATE_CURSOR register (%u not), the lock"
+		" 0x2544c set first and cleared last in every call (%u not), attributes 10 writes (%u not),"
+		" positions 5 or 7 (%u not; %u of 5: enable unchanged)", unnamed, lockBad, attrBad, posBad,
+		pos5);
+	check(unnamed == 0 && lockBad == 0 && attrBad == 0 && posBad == 0 && pos5 == 4, what);
+	/* plan 2.3's mutations of the recorded plan, each refused */
+	uint32 ctl = cp_find(GC_CURSOR_CONTROL), sur = cp_find(0x0ece4), hi = cp_find(0x0ece8), show = 0;
+	while (show < sCpN && sCpW[show].call != 's')
+		show++;
+	uint32 cv = sCpW[ctl].v;
+	const struct { uint32 r; const char* what; } kMut[] = {
+		{ cp_mut(ctl, GC_CURSOR_CONTROL + 0x370, cv, 0), "HUBP1's CURSOR_CONTROL" },
+		{ cp_mut(sur, 0x0ece4, (uint32)(sCpMc + (40u << 20)), 0), "an address outside [56, 64) MiB" },
+		{ cp_mut(hi, 0x0ece8, 0x81, 0), "SURFACE_ADDRESS_HIGH != the MC base" },
+		{ cp_mut(ctl, GC_CURSOR_CONTROL, (cv & ~0x700u) | 0x300, 0), "CURSOR_MODE 3" },
+		{ cp_mut(ctl, GC_CURSOR_CONTROL, cv | 0x30000, 0), "pitch field 3 (as 96)" },
+		{ cp_mut(0, GC_CURSOR_LOCK + 0x14, 1, 0), "the lock of OPP1" },
+		{ cp_mut(1, 0x0da58, 0x300, 1), "DMCUB_INBOX1_WPTR" },
+		{ cp_mut(1, 0x58a0c, 0x04, 1), "the SMU message C2PMSG_67" },
+		{ cp_replay(sCpW, show, sCpN, &calls, &most), "CURSOR_CONTROL enable with address 0 (no"
+			" attribute call first)" },
+		{ cp_mut(show + 1, 0x0ecf0, 0, 10), "the 17th write of a call" },
+	};
+	uint32 caught = 0;
+	for (uint32 i = 0; i < sizeof(kMut) / sizeof(kMut[0]); i++) {
+		caught += kMut[i].r > 0;
+		if (kMut[i].r == 0)
+			printf("     not refused: %s\n", kMut[i].what);
+	}
+	snprintf(what, sizeof(what), "cursor plan: %u of %u mutated copies refused (another pipe,"
+		" address, HIGH, mode 3, pitch 96, OPP1 lock, DMUB WPTR, C2PMSG, enable without address, 17th"
+		" write)", caught, (uint32)(sizeof(kMut) / sizeof(kMut[0])));
+	check(caught == sizeof(kMut) / sizeof(kMut[0]), what);
+}
+
 int
 main(int argc, char** argv)
 {
@@ -1429,6 +1579,7 @@ main(int argc, char** argv)
 	accel_cases(dir);
 	gop_cases();
 	cursor_cases(dir);
+	cursor_plan_cases(dir);
 	printf("host selftest: %s (%d failed)\n", sBad == 0 ? "PASS" : "FAIL", sBad);
 	return sBad != 0;
 }

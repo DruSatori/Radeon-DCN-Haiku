@@ -1,0 +1,218 @@
+# P2c.1 dry cursor plans on haiku780 (2026-11-23, radeon_dcn 0.3.0~p2c1-1 on Renku hrev60072+1188, one boot,
+# modes native, no real cursor call): bring-up as P2b.3 (real adopt commit, 665 writes, UP; no sink on link 1),
+# then 8 x "cursor-plan <n> <x> <y> [<hx> <hy>]" under GATE_PLAN (every write dropped and recorded; the cursor
+# class's dropped writes are read back to DC as written, so "old" is what the hardware would hold).
+# Head 0 (Samsung, link 0) at 1920x1080@60, 148500 kHz; MC base 0x8000000000; buffers A 0x8003800000, B 0x8003840000.
+# CURSOR0_0_CURSOR_MEM_PWR_STATUS (0x0ed04) read 0x00000000 before every plan (plan R8: on, no wake needed).
+# Writes: /dev/misc/radeon_dcn_trace seq 665..848 (184 writes, every one dropped); DMUB commands 0; SMU messages 0.
+# "call <attr|show|hide> <n> <x> <y> <hx> <hy>" starts one DC call (GATE_CURSOR's per-call budget and lock).
+# Replayed through GATE_CURSOR by tests/host_selftest.c (P2c.1).
+mc_base 0x8000000000
+call attr 16 0 0 0 0
+    665 g6 R 0x2544c new 0x00000001 old 0x00000000 generic_reg_set_ex
+    666 g6 R 0x0ece8 new 0x00000080 old 0x00000000 generic_reg_update_ex
+    667 g6 R 0x0ece4 new 0x03800000 old 0x00000000 generic_reg_update_ex
+    668 g6 R 0x0ecec new 0x00100010 old 0x00000000 generic_reg_update_ex
+    669 g6 R 0x0ece0 new 0x04000204 old 0x01000004 generic_reg_update_ex
+    670 g6 R 0x0ec70 new 0x00000300 old 0x00000000 generic_reg_set_ex
+    671 g6 R 0x106c4 new 0x000000a4 old 0x00000084 generic_reg_update_ex
+    672 g6 R 0x106d0 new 0x00003c00 old 0x00003c00 generic_reg_update_ex
+    673 g6 R 0x106d0 new 0x00003c00 old 0x00003c00 generic_reg_update_ex
+    674 g6 R 0x2544c new 0x00000000 old 0x00000001 generic_reg_set_ex
+call show 16 0 0 0 0
+    675 g6 R 0x2544c new 0x00000001 old 0x00000000 generic_reg_set_ex
+    676 g6 R 0x0ece0 new 0x04000205 old 0x04000204 generic_reg_update_ex
+    677 g6 R 0x0ecf0 new 0x00000000 old 0x00000000 generic_reg_set_ex
+    678 g6 R 0x0ecf4 new 0x00000000 old 0x00000000 generic_reg_set_ex
+    679 g6 R 0x0ecfc new 0x00000000 old 0x00000000 generic_reg_set_ex
+    680 g6 R 0x106c4 new 0x000000a5 old 0x000000a4 generic_reg_update_ex
+    681 g6 R 0x2544c new 0x00000000 old 0x00000001 generic_reg_set_ex
+call hide 16 0 0 0 0
+    682 g6 R 0x2544c new 0x00000001 old 0x00000000 generic_reg_set_ex
+    683 g6 R 0x0ece0 new 0x04000204 old 0x04000205 generic_reg_update_ex
+    684 g6 R 0x0ecf0 new 0x00000000 old 0x00000000 generic_reg_set_ex
+    685 g6 R 0x0ecf4 new 0x00000000 old 0x00000000 generic_reg_set_ex
+    686 g6 R 0x0ecfc new 0x00000000 old 0x00000000 generic_reg_set_ex
+    687 g6 R 0x106c4 new 0x000000a4 old 0x000000a5 generic_reg_update_ex
+    688 g6 R 0x2544c new 0x00000000 old 0x00000001 generic_reg_set_ex
+call attr 16 960 540 0 0
+    689 g6 R 0x2544c new 0x00000001 old 0x00000000 generic_reg_set_ex
+    690 g6 R 0x0ece8 new 0x00000080 old 0x00000080 generic_reg_update_ex
+    691 g6 R 0x0ece4 new 0x03840000 old 0x03800000 generic_reg_update_ex
+    692 g6 R 0x0ecec new 0x00100010 old 0x00100010 generic_reg_update_ex
+    693 g6 R 0x0ece0 new 0x04000204 old 0x04000204 generic_reg_update_ex
+    694 g6 R 0x0ec70 new 0x00000300 old 0x00000300 generic_reg_set_ex
+    695 g6 R 0x106c4 new 0x000000a4 old 0x000000a4 generic_reg_update_ex
+    696 g6 R 0x106d0 new 0x00003c00 old 0x00003c00 generic_reg_update_ex
+    697 g6 R 0x106d0 new 0x00003c00 old 0x00003c00 generic_reg_update_ex
+    698 g6 R 0x2544c new 0x00000000 old 0x00000001 generic_reg_set_ex
+call show 16 960 540 0 0
+    699 g6 R 0x2544c new 0x00000001 old 0x00000000 generic_reg_set_ex
+    700 g6 R 0x0ece0 new 0x04000205 old 0x04000204 generic_reg_update_ex
+    701 g6 R 0x0ecf0 new 0x03c0021c old 0x00000000 generic_reg_set_ex
+    702 g6 R 0x0ecf4 new 0x00000000 old 0x00000000 generic_reg_set_ex
+    703 g6 R 0x0ecfc new 0x0000009b old 0x00000000 generic_reg_set_ex
+    704 g6 R 0x106c4 new 0x000000a5 old 0x000000a4 generic_reg_update_ex
+    705 g6 R 0x2544c new 0x00000000 old 0x00000001 generic_reg_set_ex
+call hide 16 960 540 0 0
+    706 g6 R 0x2544c new 0x00000001 old 0x00000000 generic_reg_set_ex
+    707 g6 R 0x0ece0 new 0x04000204 old 0x04000205 generic_reg_update_ex
+    708 g6 R 0x0ecf0 new 0x03c0021c old 0x03c0021c generic_reg_set_ex
+    709 g6 R 0x0ecf4 new 0x00000000 old 0x00000000 generic_reg_set_ex
+    710 g6 R 0x0ecfc new 0x0000009b old 0x0000009b generic_reg_set_ex
+    711 g6 R 0x106c4 new 0x000000a4 old 0x000000a5 generic_reg_update_ex
+    712 g6 R 0x2544c new 0x00000000 old 0x00000001 generic_reg_set_ex
+call attr 16 1919 1079 0 0
+    713 g6 R 0x2544c new 0x00000001 old 0x00000000 generic_reg_set_ex
+    714 g6 R 0x0ece8 new 0x00000080 old 0x00000080 generic_reg_update_ex
+    715 g6 R 0x0ece4 new 0x03800000 old 0x03840000 generic_reg_update_ex
+    716 g6 R 0x0ecec new 0x00100010 old 0x00100010 generic_reg_update_ex
+    717 g6 R 0x0ece0 new 0x04000204 old 0x04000204 generic_reg_update_ex
+    718 g6 R 0x0ec70 new 0x00000300 old 0x00000300 generic_reg_set_ex
+    719 g6 R 0x106c4 new 0x000000a4 old 0x000000a4 generic_reg_update_ex
+    720 g6 R 0x106d0 new 0x00003c00 old 0x00003c00 generic_reg_update_ex
+    721 g6 R 0x106d0 new 0x00003c00 old 0x00003c00 generic_reg_update_ex
+    722 g6 R 0x2544c new 0x00000000 old 0x00000001 generic_reg_set_ex
+call show 16 1919 1079 0 0
+    723 g6 R 0x2544c new 0x00000001 old 0x00000000 generic_reg_set_ex
+    724 g6 R 0x0ece0 new 0x04000205 old 0x04000204 generic_reg_update_ex
+    725 g6 R 0x0ecf0 new 0x077f0437 old 0x03c0021c generic_reg_set_ex
+    726 g6 R 0x0ecf4 new 0x00000000 old 0x00000000 generic_reg_set_ex
+    727 g6 R 0x0ecfc new 0x00000136 old 0x0000009b generic_reg_set_ex
+    728 g6 R 0x106c4 new 0x000000a5 old 0x000000a4 generic_reg_update_ex
+    729 g6 R 0x2544c new 0x00000000 old 0x00000001 generic_reg_set_ex
+call hide 16 1919 1079 0 0
+    730 g6 R 0x2544c new 0x00000001 old 0x00000000 generic_reg_set_ex
+    731 g6 R 0x0ece0 new 0x04000204 old 0x04000205 generic_reg_update_ex
+    732 g6 R 0x0ecf0 new 0x077f0437 old 0x077f0437 generic_reg_set_ex
+    733 g6 R 0x0ecf4 new 0x00000000 old 0x00000000 generic_reg_set_ex
+    734 g6 R 0x0ecfc new 0x00000136 old 0x00000136 generic_reg_set_ex
+    735 g6 R 0x106c4 new 0x000000a4 old 0x000000a5 generic_reg_update_ex
+    736 g6 R 0x2544c new 0x00000000 old 0x00000001 generic_reg_set_ex
+call attr 64 0 0 31 31
+    737 g6 R 0x2544c new 0x00000001 old 0x00000000 generic_reg_set_ex
+    738 g6 R 0x0ece8 new 0x00000080 old 0x00000080 generic_reg_update_ex
+    739 g6 R 0x0ece4 new 0x03840000 old 0x03800000 generic_reg_update_ex
+    740 g6 R 0x0ecec new 0x00400040 old 0x00100010 generic_reg_update_ex
+    741 g6 R 0x0ece0 new 0x03000204 old 0x04000204 generic_reg_update_ex
+    742 g6 R 0x0ec70 new 0x00000300 old 0x00000300 generic_reg_set_ex
+    743 g6 R 0x106c4 new 0x000000a4 old 0x000000a4 generic_reg_update_ex
+    744 g6 R 0x106d0 new 0x00003c00 old 0x00003c00 generic_reg_update_ex
+    745 g6 R 0x106d0 new 0x00003c00 old 0x00003c00 generic_reg_update_ex
+    746 g6 R 0x2544c new 0x00000000 old 0x00000001 generic_reg_set_ex
+call show 64 0 0 31 31
+    747 g6 R 0x2544c new 0x00000001 old 0x00000000 generic_reg_set_ex
+    748 g6 R 0x0ece0 new 0x03000205 old 0x03000204 generic_reg_update_ex
+    749 g6 R 0x0ecf0 new 0x00000000 old 0x077f0437 generic_reg_set_ex
+    750 g6 R 0x0ecf4 new 0x001f001f old 0x00000000 generic_reg_set_ex
+    751 g6 R 0x0ecfc new 0x00000000 old 0x00000136 generic_reg_set_ex
+    752 g6 R 0x106c4 new 0x000000a5 old 0x000000a4 generic_reg_update_ex
+    753 g6 R 0x2544c new 0x00000000 old 0x00000001 generic_reg_set_ex
+call hide 64 0 0 31 31
+    754 g6 R 0x2544c new 0x00000001 old 0x00000000 generic_reg_set_ex
+    755 g6 R 0x0ece0 new 0x03000204 old 0x03000205 generic_reg_update_ex
+    756 g6 R 0x0ecf0 new 0x00000000 old 0x00000000 generic_reg_set_ex
+    757 g6 R 0x0ecf4 new 0x001f001f old 0x001f001f generic_reg_set_ex
+    758 g6 R 0x0ecfc new 0x00000000 old 0x00000000 generic_reg_set_ex
+    759 g6 R 0x106c4 new 0x000000a4 old 0x000000a5 generic_reg_update_ex
+    760 g6 R 0x2544c new 0x00000000 old 0x00000001 generic_reg_set_ex
+call attr 64 1920 540 0 0
+    761 g6 R 0x2544c new 0x00000001 old 0x00000000 generic_reg_set_ex
+    762 g6 R 0x0ece8 new 0x00000080 old 0x00000080 generic_reg_update_ex
+    763 g6 R 0x0ece4 new 0x03800000 old 0x03840000 generic_reg_update_ex
+    764 g6 R 0x0ecec new 0x00400040 old 0x00400040 generic_reg_update_ex
+    765 g6 R 0x0ece0 new 0x03000204 old 0x03000204 generic_reg_update_ex
+    766 g6 R 0x0ec70 new 0x00000300 old 0x00000300 generic_reg_set_ex
+    767 g6 R 0x106c4 new 0x000000a4 old 0x000000a4 generic_reg_update_ex
+    768 g6 R 0x106d0 new 0x00003c00 old 0x00003c00 generic_reg_update_ex
+    769 g6 R 0x106d0 new 0x00003c00 old 0x00003c00 generic_reg_update_ex
+    770 g6 R 0x2544c new 0x00000000 old 0x00000001 generic_reg_set_ex
+call show 64 1920 540 0 0
+    771 g6 R 0x2544c new 0x00000001 old 0x00000000 generic_reg_set_ex
+    772 g6 R 0x0ecf0 new 0x0780021c old 0x00000000 generic_reg_set_ex
+    773 g6 R 0x0ecf4 new 0x00000000 old 0x001f001f generic_reg_set_ex
+    774 g6 R 0x0ecfc new 0x00000136 old 0x00000000 generic_reg_set_ex
+    775 g6 R 0x2544c new 0x00000000 old 0x00000001 generic_reg_set_ex
+call hide 64 1920 540 0 0
+    776 g6 R 0x2544c new 0x00000001 old 0x00000000 generic_reg_set_ex
+    777 g6 R 0x0ecf0 new 0x0780021c old 0x0780021c generic_reg_set_ex
+    778 g6 R 0x0ecf4 new 0x00000000 old 0x00000000 generic_reg_set_ex
+    779 g6 R 0x0ecfc new 0x00000136 old 0x00000136 generic_reg_set_ex
+    780 g6 R 0x2544c new 0x00000000 old 0x00000001 generic_reg_set_ex
+call attr 64 960 1080 0 0
+    781 g6 R 0x2544c new 0x00000001 old 0x00000000 generic_reg_set_ex
+    782 g6 R 0x0ece8 new 0x00000080 old 0x00000080 generic_reg_update_ex
+    783 g6 R 0x0ece4 new 0x03840000 old 0x03800000 generic_reg_update_ex
+    784 g6 R 0x0ecec new 0x00400040 old 0x00400040 generic_reg_update_ex
+    785 g6 R 0x0ece0 new 0x03000204 old 0x03000204 generic_reg_update_ex
+    786 g6 R 0x0ec70 new 0x00000300 old 0x00000300 generic_reg_set_ex
+    787 g6 R 0x106c4 new 0x000000a4 old 0x000000a4 generic_reg_update_ex
+    788 g6 R 0x106d0 new 0x00003c00 old 0x00003c00 generic_reg_update_ex
+    789 g6 R 0x106d0 new 0x00003c00 old 0x00003c00 generic_reg_update_ex
+    790 g6 R 0x2544c new 0x00000000 old 0x00000001 generic_reg_set_ex
+call show 64 960 1080 0 0
+    791 g6 R 0x2544c new 0x00000001 old 0x00000000 generic_reg_set_ex
+    792 g6 R 0x0ecf0 new 0x03c00438 old 0x0780021c generic_reg_set_ex
+    793 g6 R 0x0ecf4 new 0x00000000 old 0x00000000 generic_reg_set_ex
+    794 g6 R 0x0ecfc new 0x0000009b old 0x00000136 generic_reg_set_ex
+    795 g6 R 0x2544c new 0x00000000 old 0x00000001 generic_reg_set_ex
+call hide 64 960 1080 0 0
+    796 g6 R 0x2544c new 0x00000001 old 0x00000000 generic_reg_set_ex
+    797 g6 R 0x0ecf0 new 0x03c00438 old 0x03c00438 generic_reg_set_ex
+    798 g6 R 0x0ecf4 new 0x00000000 old 0x00000000 generic_reg_set_ex
+    799 g6 R 0x0ecfc new 0x0000009b old 0x0000009b generic_reg_set_ex
+    800 g6 R 0x2544c new 0x00000000 old 0x00000001 generic_reg_set_ex
+call attr 128 960 540 0 0
+    801 g6 R 0x2544c new 0x00000001 old 0x00000000 generic_reg_set_ex
+    802 g6 R 0x0ece8 new 0x00000080 old 0x00000080 generic_reg_update_ex
+    803 g6 R 0x0ece4 new 0x03800000 old 0x03840000 generic_reg_update_ex
+    804 g6 R 0x0ecec new 0x00800080 old 0x00400040 generic_reg_update_ex
+    805 g6 R 0x0ece0 new 0x02010204 old 0x03000204 generic_reg_update_ex
+    806 g6 R 0x0ec70 new 0x00000300 old 0x00000300 generic_reg_set_ex
+    807 g6 R 0x106c4 new 0x000000a4 old 0x000000a4 generic_reg_update_ex
+    808 g6 R 0x106d0 new 0x00003c00 old 0x00003c00 generic_reg_update_ex
+    809 g6 R 0x106d0 new 0x00003c00 old 0x00003c00 generic_reg_update_ex
+    810 g6 R 0x2544c new 0x00000000 old 0x00000001 generic_reg_set_ex
+call show 128 960 540 0 0
+    811 g6 R 0x2544c new 0x00000001 old 0x00000000 generic_reg_set_ex
+    812 g6 R 0x0ece0 new 0x02010205 old 0x02010204 generic_reg_update_ex
+    813 g6 R 0x0ecf0 new 0x03c0021c old 0x03c00438 generic_reg_set_ex
+    814 g6 R 0x0ecf4 new 0x00000000 old 0x00000000 generic_reg_set_ex
+    815 g6 R 0x0ecfc new 0x0000009b old 0x0000009b generic_reg_set_ex
+    816 g6 R 0x106c4 new 0x000000a5 old 0x000000a4 generic_reg_update_ex
+    817 g6 R 0x2544c new 0x00000000 old 0x00000001 generic_reg_set_ex
+call hide 128 960 540 0 0
+    818 g6 R 0x2544c new 0x00000001 old 0x00000000 generic_reg_set_ex
+    819 g6 R 0x0ece0 new 0x02010204 old 0x02010205 generic_reg_update_ex
+    820 g6 R 0x0ecf0 new 0x03c0021c old 0x03c0021c generic_reg_set_ex
+    821 g6 R 0x0ecf4 new 0x00000000 old 0x00000000 generic_reg_set_ex
+    822 g6 R 0x0ecfc new 0x0000009b old 0x0000009b generic_reg_set_ex
+    823 g6 R 0x106c4 new 0x000000a4 old 0x000000a5 generic_reg_update_ex
+    824 g6 R 0x2544c new 0x00000000 old 0x00000001 generic_reg_set_ex
+call attr 128 1919 1079 127 127
+    825 g6 R 0x2544c new 0x00000001 old 0x00000000 generic_reg_set_ex
+    826 g6 R 0x0ece8 new 0x00000080 old 0x00000080 generic_reg_update_ex
+    827 g6 R 0x0ece4 new 0x03840000 old 0x03800000 generic_reg_update_ex
+    828 g6 R 0x0ecec new 0x00800080 old 0x00800080 generic_reg_update_ex
+    829 g6 R 0x0ece0 new 0x02010204 old 0x02010204 generic_reg_update_ex
+    830 g6 R 0x0ec70 new 0x00000300 old 0x00000300 generic_reg_set_ex
+    831 g6 R 0x106c4 new 0x000000a4 old 0x000000a4 generic_reg_update_ex
+    832 g6 R 0x106d0 new 0x00003c00 old 0x00003c00 generic_reg_update_ex
+    833 g6 R 0x106d0 new 0x00003c00 old 0x00003c00 generic_reg_update_ex
+    834 g6 R 0x2544c new 0x00000000 old 0x00000001 generic_reg_set_ex
+call show 128 1919 1079 127 127
+    835 g6 R 0x2544c new 0x00000001 old 0x00000000 generic_reg_set_ex
+    836 g6 R 0x0ece0 new 0x02010205 old 0x02010204 generic_reg_update_ex
+    837 g6 R 0x0ecf0 new 0x077f0437 old 0x03c0021c generic_reg_set_ex
+    838 g6 R 0x0ecf4 new 0x007f007f old 0x00000000 generic_reg_set_ex
+    839 g6 R 0x0ecfc new 0x00000121 old 0x0000009b generic_reg_set_ex
+    840 g6 R 0x106c4 new 0x000000a5 old 0x000000a4 generic_reg_update_ex
+    841 g6 R 0x2544c new 0x00000000 old 0x00000001 generic_reg_set_ex
+call hide 128 1919 1079 127 127
+    842 g6 R 0x2544c new 0x00000001 old 0x00000000 generic_reg_set_ex
+    843 g6 R 0x0ece0 new 0x02010204 old 0x02010205 generic_reg_update_ex
+    844 g6 R 0x0ecf0 new 0x077f0437 old 0x077f0437 generic_reg_set_ex
+    845 g6 R 0x0ecf4 new 0x007f007f old 0x007f007f generic_reg_set_ex
+    846 g6 R 0x0ecfc new 0x00000121 old 0x00000121 generic_reg_set_ex
+    847 g6 R 0x106c4 new 0x000000a4 old 0x000000a5 generic_reg_update_ex
+    848 g6 R 0x2544c new 0x00000000 old 0x00000001 generic_reg_set_ex

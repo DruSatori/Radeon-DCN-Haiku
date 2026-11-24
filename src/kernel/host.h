@@ -107,6 +107,12 @@ void trace_cursor_begin(uint64 mc_base, bool quiet);
 bool trace_cursor_end(uint32* writes, bool* dmub);
 /* the cursor surface is forgotten (reset, lost): an enable needs a new address first */
 void trace_cursor_forget(void);
+/* P2c.1 cursor-plan, under GATE_PLAN: on, the cursor class's dropped writes read back as written
+ * and every DMUB command refused and counted (plan_dmub, since load); the report classifies the
+ * writes [from, to) as GATE_CURSOR would (one call each) and returns refused + SMU messages */
+void trace_cursor_plan(bool on);
+uint32 trace_cursor_plan_dmub(void);
+uint32 trace_cursor_plan_report(uint32 from, uint32 to, const char* s, uint64 mc_base);
 /* dcn_host_ops.dmub_cmd: the commit's DMUB command allowlist */
 void host_dmub_cmd(void* h, const uint32* cmd);
 

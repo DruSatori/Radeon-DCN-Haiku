@@ -95,6 +95,27 @@ reg_ok(struct gc_call* c, uint32 b, uint32 v)
 	return false;
 }
 
+const char*
+gc_reg_name(uint32 b)
+{
+	switch (b) {
+		case GC_CURSOR_CONTROL: return "CURSOR0_0_CURSOR_CONTROL";
+		case CUR_SURFACE: return "CURSOR0_0_CURSOR_SURFACE_ADDRESS";
+		case CUR_SURFACE_HI: return "CURSOR0_0_CURSOR_SURFACE_ADDRESS_HIGH";
+		case CUR_SIZE: return "CURSOR0_0_CURSOR_SIZE";
+		case CUR_POSITION: return "CURSOR0_0_CURSOR_POSITION";
+		case CUR_HOT_SPOT: return "CURSOR0_0_CURSOR_HOT_SPOT";
+		case CUR_DST_OFFSET: return "CURSOR0_0_CURSOR_DST_OFFSET";
+		case CUR_SETTINGS: return "HUBPREQ0_CURSOR_SETTINGS";
+		case GC_CNVC_CONTROL: return "CNVC_CUR0_CURSOR0_CONTROL";
+		case CNVC_COLOR0: return "CNVC_CUR0_CURSOR0_COLOR0";
+		case CNVC_COLOR0 + 4: return "CNVC_CUR0_CURSOR0_COLOR1";
+		case CNVC_FP_SCALE: return "CNVC_CUR0_CURSOR0_FP_SCALE_BIAS";
+		case GC_CURSOR_LOCK: return "MPC CUR_VUPDATE_LOCK_SET0";
+	}
+	return NULL;
+}
+
 int
 gc_reg_class(struct gc_call* c, uint32 dword, uint32 v)
 {

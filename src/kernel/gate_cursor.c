@@ -21,10 +21,10 @@
 #include "gate_cursor.h"
 #include "rdcn_cursor.h"
 
-#define CUR_SURFACE	0x0ece4
-#define CUR_SURFACE_HI	0x0ece8
-#define CUR_SIZE	0x0ecec
-#define CUR_POSITION	0x0ecf0
+#define CUR_SURFACE	GC_SURFACE
+#define CUR_SURFACE_HI	GC_SURFACE_HI
+#define CUR_SIZE	GC_SIZE
+#define CUR_POSITION	GC_POSITION
 #define CUR_HOT_SPOT	0x0ecf4
 #define CUR_DST_OFFSET	0x0ecfc
 #define CUR_SETTINGS	0x0ec70	/* HUBPREQ0_CURSOR_SETTINGS */

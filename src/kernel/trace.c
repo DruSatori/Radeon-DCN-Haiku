@@ -732,13 +732,18 @@ trace_cursor_end(uint32* writes, bool* dmub)
 {
 	*writes = sGc.writes;
 	*dmub = sGcDmub;
-	if (!sGcAbort)
+	/* a lock DC set and never cleared freezes the cursor registers: a failure too */
+	if (!sGcAbort && !sGc.locked)
 		return true;
-	/* safe failure (plan 2.3): the lock released, both enables cleared past the gate */
-	if (sGc.locked)
-		host_revert_wr32(GC_CURSOR_LOCK / 4, 0);
+	if (!sGcAbort)
+		report("cursor: the call left CUR_VUPDATE_LOCK set; put back\n");
+	/* safe failure (plan 2.3), past the gate: both enables cleared first, then the lock
+	 * released, so the off lands at the same VUPDATE as the call's partial writes */
 	host_revert_wr32(GC_CURSOR_CONTROL / 4, gHost.mmio[GC_CURSOR_CONTROL / 4] & ~1u);
 	host_revert_wr32(GC_CNVC_CONTROL / 4, gHost.mmio[GC_CNVC_CONTROL / 4] & ~1u);
+	if (sGc.locked)
+		host_revert_wr32(GC_CURSOR_LOCK / 4, 0);
+	sGc.locked = false;
 	sGc.addr = 0;
 	return false;
 }

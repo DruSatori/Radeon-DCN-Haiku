@@ -1,0 +1,110 @@
+# P2c.2 box runs on haiku780 (2026-11-23), radeon_dcn 0.3.0~p2c2-1 on Renku hrev60072+1188, settings framebuffer_accelerant
+# true + hw_cursor true; each boot: bring-up UP, 762 writes, 0 refused, 0 DMUB refused (a Kiwi-Default0 sink detected on
+# link 1 again; head 1 not used). cursor on 20: p2c2-cursor-on.txt. Here the summary lines of the two fresh-boot
+# "modeset 0 <mode> 20 cursor-plans" runs; the per-write plans are in p2c1-720p-plans.txt and p2c1-480p-plans.txt.
+## modeset 0 1280x720@60 20 cursor-plans
+modeset: head 0 modeset -> No error after 172758 us; writes seq 762..1210 in /dev/misc/radeon_dcn_trace
+modeset: head 0 reprogram assertions: hook deltas enable_stream_timing 1 enable_tmds_link_output 1 enable_stream 1 unblank_stream 1 enable_accelerated_mode 0 (unknown 0), DMUB VBIOS (128) commands 5 (want 5), OTG1 ctl 0x00000300, DIG1 BE_EN 0x00000100: PASS
+verify: head 0: OTG0 1280x720 total 1650x750 as requested, 4 frames in 4.5 periods ok, HUBP0 0x8000000000 inuse 0x8000000000 (want 0x8000000000), DIG BE_EN 0x00000101, HPD sense 1, underflow 0x0, gate clean, lit snapshot differs 0, underflow after plane + 2 frames optc 0 hubp 0 (raw 0x13e28=0x00000000, 0xeacc=0x000f0402), 100 ms after DC clear optc 0 hubp 0 (raw 0x13e28=0x00000000, 0xeacc=0x000f0402): PASS
+modeset 0 hold: 20 s: rate ok, sampler PASS, underflow optc 0 hubp 0 (raw 0x13e28=0x00000000, 0xeacc=0x000f0408), poller missed 0 (poller not running): PASS
+--- cursor-plan 16 0 0: head 0 at 1280x720, buffer A (MC 0x8003800000), MC base 0x8000000000, pitch 64; CURSOR_MEM_PWR_STATUS 0x00000000 (read); gate 6 (every write dropped and recorded)
+cursor-plan attr as GATE_CURSOR: 10 writes (budget 16), refused 0, SMU messages 0
+cursor-plan pos show as GATE_CURSOR: 7 writes (budget 16), refused 0, SMU messages 0
+cursor-plan pos hide as GATE_CURSOR: 7 writes (budget 16), refused 0, SMU messages 0
+cursor-plan 16 0 0: 24 writes in 3 calls (10/7/7), DMUB commands 0: PASS; real modesets refused until reboot (after this hold's return to native)
+--- cursor-plan 16 640 360: head 0 at 1280x720, buffer B (MC 0x8003840000), MC base 0x8000000000, pitch 64; CURSOR_MEM_PWR_STATUS 0x00000000 (read); gate 6 (every write dropped and recorded)
+cursor-plan attr as GATE_CURSOR: 10 writes (budget 16), refused 0, SMU messages 0
+cursor-plan pos show as GATE_CURSOR: 7 writes (budget 16), refused 0, SMU messages 0
+cursor-plan pos hide as GATE_CURSOR: 7 writes (budget 16), refused 0, SMU messages 0
+cursor-plan 16 640 360: 24 writes in 3 calls (10/7/7), DMUB commands 0: PASS; real modesets refused until reboot (after this hold's return to native)
+--- cursor-plan 16 1279 719: head 0 at 1280x720, buffer A (MC 0x8003800000), MC base 0x8000000000, pitch 64; CURSOR_MEM_PWR_STATUS 0x00000000 (read); gate 6 (every write dropped and recorded)
+cursor-plan attr as GATE_CURSOR: 10 writes (budget 16), refused 0, SMU messages 0
+cursor-plan pos show as GATE_CURSOR: 7 writes (budget 16), refused 0, SMU messages 0
+cursor-plan pos hide as GATE_CURSOR: 7 writes (budget 16), refused 0, SMU messages 0
+cursor-plan 16 1279 719: 24 writes in 3 calls (10/7/7), DMUB commands 0: PASS; real modesets refused until reboot (after this hold's return to native)
+--- cursor-plan 64 0 0 31 31: head 0 at 1280x720, buffer B (MC 0x8003840000), MC base 0x8000000000, pitch 64; CURSOR_MEM_PWR_STATUS 0x00000000 (read); gate 6 (every write dropped and recorded)
+cursor-plan attr as GATE_CURSOR: 10 writes (budget 16), refused 0, SMU messages 0
+cursor-plan pos show as GATE_CURSOR: 7 writes (budget 16), refused 0, SMU messages 0
+cursor-plan pos hide as GATE_CURSOR: 7 writes (budget 16), refused 0, SMU messages 0
+cursor-plan 64 0 0 31 31: 24 writes in 3 calls (10/7/7), DMUB commands 0: PASS; real modesets refused until reboot (after this hold's return to native)
+--- cursor-plan 64 1280 360: head 0 at 1280x720, buffer A (MC 0x8003800000), MC base 0x8000000000, pitch 64; CURSOR_MEM_PWR_STATUS 0x00000000 (read); gate 6 (every write dropped and recorded)
+cursor-plan attr as GATE_CURSOR: 10 writes (budget 16), refused 0, SMU messages 0
+cursor-plan pos show as GATE_CURSOR: 5 writes (budget 16), refused 0, SMU messages 0
+cursor-plan pos hide as GATE_CURSOR: 5 writes (budget 16), refused 0, SMU messages 0
+cursor-plan 64 1280 360: 20 writes in 3 calls (10/5/5), DMUB commands 0: PASS; real modesets refused until reboot (after this hold's return to native)
+--- cursor-plan 64 640 720: head 0 at 1280x720, buffer B (MC 0x8003840000), MC base 0x8000000000, pitch 64; CURSOR_MEM_PWR_STATUS 0x00000000 (read); gate 6 (every write dropped and recorded)
+cursor-plan attr as GATE_CURSOR: 10 writes (budget 16), refused 0, SMU messages 0
+cursor-plan pos show as GATE_CURSOR: 5 writes (budget 16), refused 0, SMU messages 0
+cursor-plan pos hide as GATE_CURSOR: 5 writes (budget 16), refused 0, SMU messages 0
+cursor-plan 64 640 720: 20 writes in 3 calls (10/5/5), DMUB commands 0: PASS; real modesets refused until reboot (after this hold's return to native)
+--- cursor-plan 128 640 360: head 0 at 1280x720, buffer A (MC 0x8003800000), MC base 0x8000000000, pitch 128; CURSOR_MEM_PWR_STATUS 0x00000000 (read); gate 6 (every write dropped and recorded)
+cursor-plan attr as GATE_CURSOR: 10 writes (budget 16), refused 0, SMU messages 0
+cursor-plan pos show as GATE_CURSOR: 7 writes (budget 16), refused 0, SMU messages 0
+cursor-plan pos hide as GATE_CURSOR: 7 writes (budget 16), refused 0, SMU messages 0
+cursor-plan 128 640 360: 24 writes in 3 calls (10/7/7), DMUB commands 0: PASS; real modesets refused until reboot (after this hold's return to native)
+--- cursor-plan 128 1279 719 127 127: head 0 at 1280x720, buffer B (MC 0x8003840000), MC base 0x8000000000, pitch 128; CURSOR_MEM_PWR_STATUS 0x00000000 (read); gate 6 (every write dropped and recorded)
+cursor-plan attr as GATE_CURSOR: 10 writes (budget 16), refused 0, SMU messages 0
+cursor-plan pos show as GATE_CURSOR: 7 writes (budget 16), refused 0, SMU messages 0
+cursor-plan pos hide as GATE_CURSOR: 7 writes (budget 16), refused 0, SMU messages 0
+cursor-plan 128 1279 719 127 127: 24 writes in 3 calls (10/7/7), DMUB commands 0: PASS; real modesets refused until reboot (after this hold's return to native)
+modeset 0: cursor-plans at 1280x720: 0 of 8 FAIL
+modeset: head 0 modeset -> No error after 162220 us; writes seq 1394..1841 in /dev/misc/radeon_dcn_trace
+modeset: head 0 reprogram assertions: hook deltas enable_stream_timing 1 enable_tmds_link_output 1 enable_stream 1 unblank_stream 1 enable_accelerated_mode 0 (unknown 0), DMUB VBIOS (128) commands 5 (want 5), OTG1 ctl 0x00000300, DIG1 BE_EN 0x00000100: PASS
+verify: head 0: OTG0 1920x1080 total 2200x1125 as requested, 4 frames in 4.5 periods ok, HUBP0 0x8000000000 inuse 0x8000000000 (want 0x8000000000), DIG BE_EN 0x00000101, HPD sense 1, underflow 0x0, gate clean, lit snapshot differs 0, underflow after plane + 2 frames optc 0 hubp 0 (raw 0x13e28=0x00000000, 0xeacc=0x000f0402), 100 ms after DC clear optc 0 hubp 0 (raw 0x13e28=0x00000000, 0xeacc=0x000f0402): PASS
+modeset 0: return to native -> No error
+modeset 0 return hold: 5 s: rate ok, sampler PASS, underflow optc 0 hubp 0 (raw 0x13e28=0x00000000, 0xeacc=0x000f0400), poller missed 0 (poller not running): PASS
+modeset 0: cursor-plans ran: real modesets refused until reboot
+modeset 0 1280x720@60 20: modeset PASS, hold PASS, return PASS, return hold PASS: stage PASS
+## modeset 0 640x480@60 20 cursor-plans
+modeset: head 0 modeset -> No error after 155647 us; writes seq 762..1214 in /dev/misc/radeon_dcn_trace
+modeset: head 0 reprogram assertions: hook deltas enable_stream_timing 1 enable_tmds_link_output 1 enable_stream 1 unblank_stream 1 enable_accelerated_mode 0 (unknown 0), DMUB VBIOS (128) commands 5 (want 5), OTG1 ctl 0x00000300, DIG1 BE_EN 0x00000100: PASS
+verify: head 0: OTG0 640x480 total 800x525 as requested, 4 frames in 4.5 periods ok, HUBP0 0x8000000000 inuse 0x8000000000 (want 0x8000000000), DIG BE_EN 0x00000101, HPD sense 1, underflow 0x0, gate clean, lit snapshot differs 0, underflow after plane + 2 frames optc 0 hubp 0 (raw 0x13e28=0x00000000, 0xeacc=0x000f0402), 100 ms after DC clear optc 0 hubp 0 (raw 0x13e28=0x00000000, 0xeacc=0x000f0402): PASS
+modeset 0 hold: 20 s: rate ok, sampler PASS, underflow optc 0 hubp 0 (raw 0x13e28=0x00000000, 0xeacc=0x000f0408), poller missed 0 (poller not running): PASS
+--- cursor-plan 16 0 0: head 0 at 640x480, buffer A (MC 0x8003800000), MC base 0x8000000000, pitch 64; CURSOR_MEM_PWR_STATUS 0x00000000 (read); gate 6 (every write dropped and recorded)
+cursor-plan attr as GATE_CURSOR: 10 writes (budget 16), refused 0, SMU messages 0
+cursor-plan pos show as GATE_CURSOR: 7 writes (budget 16), refused 0, SMU messages 0
+cursor-plan pos hide as GATE_CURSOR: 7 writes (budget 16), refused 0, SMU messages 0
+cursor-plan 16 0 0: 24 writes in 3 calls (10/7/7), DMUB commands 0: PASS; real modesets refused until reboot (after this hold's return to native)
+--- cursor-plan 16 320 240: head 0 at 640x480, buffer B (MC 0x8003840000), MC base 0x8000000000, pitch 64; CURSOR_MEM_PWR_STATUS 0x00000000 (read); gate 6 (every write dropped and recorded)
+cursor-plan attr as GATE_CURSOR: 10 writes (budget 16), refused 0, SMU messages 0
+cursor-plan pos show as GATE_CURSOR: 7 writes (budget 16), refused 0, SMU messages 0
+cursor-plan pos hide as GATE_CURSOR: 7 writes (budget 16), refused 0, SMU messages 0
+cursor-plan 16 320 240: 24 writes in 3 calls (10/7/7), DMUB commands 0: PASS; real modesets refused until reboot (after this hold's return to native)
+--- cursor-plan 16 639 479: head 0 at 640x480, buffer A (MC 0x8003800000), MC base 0x8000000000, pitch 64; CURSOR_MEM_PWR_STATUS 0x00000000 (read); gate 6 (every write dropped and recorded)
+cursor-plan attr as GATE_CURSOR: 10 writes (budget 16), refused 0, SMU messages 0
+cursor-plan pos show as GATE_CURSOR: 7 writes (budget 16), refused 0, SMU messages 0
+cursor-plan pos hide as GATE_CURSOR: 7 writes (budget 16), refused 0, SMU messages 0
+cursor-plan 16 639 479: 24 writes in 3 calls (10/7/7), DMUB commands 0: PASS; real modesets refused until reboot (after this hold's return to native)
+--- cursor-plan 64 0 0 31 31: head 0 at 640x480, buffer B (MC 0x8003840000), MC base 0x8000000000, pitch 64; CURSOR_MEM_PWR_STATUS 0x00000000 (read); gate 6 (every write dropped and recorded)
+cursor-plan attr as GATE_CURSOR: 10 writes (budget 16), refused 0, SMU messages 0
+cursor-plan pos show as GATE_CURSOR: 7 writes (budget 16), refused 0, SMU messages 0
+cursor-plan pos hide as GATE_CURSOR: 7 writes (budget 16), refused 0, SMU messages 0
+cursor-plan 64 0 0 31 31: 24 writes in 3 calls (10/7/7), DMUB commands 0: PASS; real modesets refused until reboot (after this hold's return to native)
+--- cursor-plan 64 640 240: head 0 at 640x480, buffer A (MC 0x8003800000), MC base 0x8000000000, pitch 64; CURSOR_MEM_PWR_STATUS 0x00000000 (read); gate 6 (every write dropped and recorded)
+cursor-plan attr as GATE_CURSOR: 10 writes (budget 16), refused 0, SMU messages 0
+cursor-plan pos show as GATE_CURSOR: 5 writes (budget 16), refused 0, SMU messages 0
+cursor-plan pos hide as GATE_CURSOR: 5 writes (budget 16), refused 0, SMU messages 0
+cursor-plan 64 640 240: 20 writes in 3 calls (10/5/5), DMUB commands 0: PASS; real modesets refused until reboot (after this hold's return to native)
+--- cursor-plan 64 320 480: head 0 at 640x480, buffer B (MC 0x8003840000), MC base 0x8000000000, pitch 64; CURSOR_MEM_PWR_STATUS 0x00000000 (read); gate 6 (every write dropped and recorded)
+cursor-plan attr as GATE_CURSOR: 10 writes (budget 16), refused 0, SMU messages 0
+cursor-plan pos show as GATE_CURSOR: 5 writes (budget 16), refused 0, SMU messages 0
+cursor-plan pos hide as GATE_CURSOR: 5 writes (budget 16), refused 0, SMU messages 0
+cursor-plan 64 320 480: 20 writes in 3 calls (10/5/5), DMUB commands 0: PASS; real modesets refused until reboot (after this hold's return to native)
+--- cursor-plan 128 320 240: head 0 at 640x480, buffer A (MC 0x8003800000), MC base 0x8000000000, pitch 128; CURSOR_MEM_PWR_STATUS 0x00000000 (read); gate 6 (every write dropped and recorded)
+cursor-plan attr as GATE_CURSOR: 10 writes (budget 16), refused 0, SMU messages 0
+cursor-plan pos show as GATE_CURSOR: 7 writes (budget 16), refused 0, SMU messages 0
+cursor-plan pos hide as GATE_CURSOR: 7 writes (budget 16), refused 0, SMU messages 0
+cursor-plan 128 320 240: 24 writes in 3 calls (10/7/7), DMUB commands 0: PASS; real modesets refused until reboot (after this hold's return to native)
+--- cursor-plan 128 639 479 127 127: head 0 at 640x480, buffer B (MC 0x8003840000), MC base 0x8000000000, pitch 128; CURSOR_MEM_PWR_STATUS 0x00000000 (read); gate 6 (every write dropped and recorded)
+cursor-plan attr as GATE_CURSOR: 10 writes (budget 16), refused 0, SMU messages 0
+cursor-plan pos show as GATE_CURSOR: 7 writes (budget 16), refused 0, SMU messages 0
+cursor-plan pos hide as GATE_CURSOR: 7 writes (budget 16), refused 0, SMU messages 0
+cursor-plan 128 639 479 127 127: 24 writes in 3 calls (10/7/7), DMUB commands 0: PASS; real modesets refused until reboot (after this hold's return to native)
+modeset 0: cursor-plans at 640x480: 0 of 8 FAIL
+modeset: head 0 modeset -> No error after 164669 us; writes seq 1398..1845 in /dev/misc/radeon_dcn_trace
+modeset: head 0 reprogram assertions: hook deltas enable_stream_timing 1 enable_tmds_link_output 1 enable_stream 1 unblank_stream 1 enable_accelerated_mode 0 (unknown 0), DMUB VBIOS (128) commands 5 (want 5), OTG1 ctl 0x00000300, DIG1 BE_EN 0x00000100: PASS
+verify: head 0: OTG0 1920x1080 total 2200x1125 as requested, 4 frames in 4.5 periods ok, HUBP0 0x8000000000 inuse 0x8000000000 (want 0x8000000000), DIG BE_EN 0x00000101, HPD sense 1, underflow 0x0, gate clean, lit snapshot differs 0, underflow after plane + 2 frames optc 0 hubp 0 (raw 0x13e28=0x00000000, 0xeacc=0x000f0402), 100 ms after DC clear optc 0 hubp 0 (raw 0x13e28=0x00000000, 0xeacc=0x000f0402): PASS
+modeset 0: return to native -> No error
+modeset 0 return hold: 5 s: rate ok, sampler PASS, underflow optc 0 hubp 0 (raw 0x13e28=0x00000000, 0xeacc=0x000f0400), poller missed 0 (poller not running): PASS
+modeset 0: cursor-plans ran: real modesets refused until reboot
+modeset 0 640x480@60 20: modeset PASS, hold PASS, return PASS, return hold PASS: stage PASS

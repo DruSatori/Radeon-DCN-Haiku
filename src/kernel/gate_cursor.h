@@ -13,11 +13,15 @@
 
 #include "dcn_backend.h"
 
-#define GC_WRITE_BUDGET	16	/* per call; one position call is 12-14 by the code read (I) */
+#define GC_WRITE_BUDGET	16	/* per call; an attribute call is 10 writes, a position 5-7 (V P2c.1) */
 /* MPC CUR_VUPDATE_LOCK_SET0 (OPP0): seg3 0x9000 + 0x513 dwords (dcn_3_1_4_offset.h) */
 #define GC_CURSOR_LOCK	0x2544c
 #define GC_CURSOR_CONTROL	0x0ece0	/* HUBP0 CURSOR0_0_CURSOR_CONTROL */
 #define GC_CNVC_CONTROL		0x106c4	/* CNVC_CUR0_CURSOR0_CONTROL */
+#define GC_SURFACE		0x0ece4	/* CURSOR0_0_CURSOR_SURFACE_ADDRESS (low dword) */
+#define GC_SURFACE_HI		0x0ece8	/* CURSOR0_0_CURSOR_SURFACE_ADDRESS_HIGH */
+#define GC_SIZE			0x0ecec	/* CURSOR0_0_CURSOR_SIZE: width 24:16, height 8:0 */
+#define GC_POSITION		0x0ecf0	/* CURSOR0_0_CURSOR_POSITION: x 29:16, y 13:0 */
 #define GC_MEM_PWR_STATUS	0x0ed04	/* CURSOR0_0_CURSOR_MEM_PWR_STATUS: read only (plan R8) */
 
 enum { GC_OK, GC_REFUSED };

@@ -1,0 +1,40 @@
+# P2c.2 cursor on 20 on haiku780 (2026-11-23, radeon_dcn 0.3.0~p2c2-1, Renku hrev60072+1188): framebuffer_accelerant true
+# (stock accelerant, software cursor), hw_cursor true; bring-up UP, 762 writes, 0 refused (a sink Kiwi-Default0 was
+# detected on link 1 this boot; head 1 not used). Syslog lines of the run, verbatim (the "radeon_dcn: " prefix cut).
+--- cursor on 20: head 0 at 1920x1080; before: underflow optc 0 hubp 0 (raw 0x13e28=0x00000000, 0xeacc=0x000f0400), lit snapshot differs 0, poller missed 0, writes dropped 0; CURSOR_MEM_PWR_STATUS 0x00000000 (R8, before the first enable)
+cursor on: shape 64x64 in buffer A, at 960,540 -> No error; attribute call 10 writes, position call 7
+cursor on: first enable: read-back ADDRESS 0x80_03800000 SIZE 0x00400040 CONTROL 0x03000205 CNVC 0x000000a5 POSITION 0x03c0021c LOCK 0x0 (want buffer A 0x8003800000, 64x64, mode 2, enable 1, at 960,540): verify PASS
+cursor on: after the first enable: CURSOR_MEM_PWR_STATUS 0x00000000 (R8)
+cursor on 20: No error
+cursor on: move 10: read-back ADDRESS 0x80_03800000 SIZE 0x00400040 CONTROL 0x03000205 CNVC 0x000000a5 POSITION 0x00000000 LOCK 0x0 (want buffer A 0x8003800000, 64x64, mode 2, enable 1, at 0,0): verify PASS
+cursor on: at top-left 0,0: move No error, 5 writes, verify PASS
+cursor on: move 20: read-back ADDRESS 0x80_03800000 SIZE 0x00400040 CONTROL 0x03000205 CNVC 0x000000a5 POSITION 0x03a00000 LOCK 0x0 (want buffer A 0x8003800000, 64x64, mode 2, enable 1, at 928,0): verify PASS
+cursor on: at top 928,0: move No error, 5 writes, verify PASS
+cursor on: move 30: read-back ADDRESS 0x80_03800000 SIZE 0x00400040 CONTROL 0x03000205 CNVC 0x000000a5 POSITION 0x07400000 LOCK 0x0 (want buffer A 0x8003800000, 64x64, mode 2, enable 1, at 1856,0): verify PASS
+cursor on: at top-right 1856,0: move No error, 5 writes, verify PASS
+cursor on: move 40: read-back ADDRESS 0x80_03800000 SIZE 0x00400040 CONTROL 0x03000205 CNVC 0x000000a5 POSITION 0x074001fc LOCK 0x0 (want buffer A 0x8003800000, 64x64, mode 2, enable 1, at 1856,508): verify PASS
+cursor on: at right 1856,508: move No error, 5 writes, verify PASS
+cursor on: move 50: read-back ADDRESS 0x80_03800000 SIZE 0x00400040 CONTROL 0x03000205 CNVC 0x000000a5 POSITION 0x074003f8 LOCK 0x0 (want buffer A 0x8003800000, 64x64, mode 2, enable 1, at 1856,1016): verify PASS
+cursor on: at bottom-right 1856,1016: move No error, 5 writes, verify PASS
+cursor on: move 60: read-back ADDRESS 0x80_03800000 SIZE 0x00400040 CONTROL 0x03000205 CNVC 0x000000a5 POSITION 0x03a003f8 LOCK 0x0 (want buffer A 0x8003800000, 64x64, mode 2, enable 1, at 928,1016): verify PASS
+cursor on: at bottom 928,1016: move No error, 5 writes, verify PASS
+cursor on: move 70: read-back ADDRESS 0x80_03800000 SIZE 0x00400040 CONTROL 0x03000205 CNVC 0x000000a5 POSITION 0x000003f8 LOCK 0x0 (want buffer A 0x8003800000, 64x64, mode 2, enable 1, at 0,1016): verify PASS
+cursor on: at bottom-left 0,1016: move No error, 5 writes, verify PASS
+cursor on: move 80: read-back ADDRESS 0x80_03800000 SIZE 0x00400040 CONTROL 0x03000205 CNVC 0x000000a5 POSITION 0x000001fc LOCK 0x0 (want buffer A 0x8003800000, 64x64, mode 2, enable 1, at 0,508): verify PASS
+cursor on: at left 0,508: move No error, 5 writes, verify PASS
+cursor on: move 90: read-back ADDRESS 0x80_03800000 SIZE 0x00400040 CONTROL 0x03000205 CNVC 0x000000a5 POSITION 0x00000000 LOCK 0x0 (want buffer A 0x8003800000, 64x64, mode 2, enable 1, at 0,0): verify PASS
+cursor on: at top-left 0,0: move No error, 5 writes, verify PASS
+cursor on: move 100: read-back ADDRESS 0x80_03800000 SIZE 0x00400040 CONTROL 0x03000205 CNVC 0x000000a5 POSITION 0x03a00000 LOCK 0x0 (want buffer A 0x8003800000, 64x64, mode 2, enable 1, at 928,0): verify PASS
+cursor on: at top 928,0: move No error, 5 writes, verify PASS
+cursor on: move 110: read-back ADDRESS 0x80_03800000 SIZE 0x00400040 CONTROL 0x03000205 CNVC 0x000000a5 POSITION 0x07400000 LOCK 0x0 (want buffer A 0x8003800000, 64x64, mode 2, enable 1, at 1856,0): verify PASS
+cursor on: at top-right 1856,0: move No error, 5 writes, verify PASS
+cursor on: move 120: read-back ADDRESS 0x80_03800000 SIZE 0x00400040 CONTROL 0x03000205 CNVC 0x000000a5 POSITION 0x074001fc LOCK 0x0 (want buffer A 0x8003800000, 64x64, mode 2, enable 1, at 1856,508): verify PASS
+cursor on: at right 1856,508: move No error, 5 writes, verify PASS
+cursor on: move 130: read-back ADDRESS 0x80_03800000 SIZE 0x00400040 CONTROL 0x03000205 CNVC 0x000000a5 POSITION 0x074003f8 LOCK 0x0 (want buffer A 0x8003800000, 64x64, mode 2, enable 1, at 1856,1016): verify PASS
+cursor on: at bottom-right 1856,1016: move No error, 5 writes, verify PASS
+cursor on: move 140: read-back ADDRESS 0x80_03800000 SIZE 0x00400040 CONTROL 0x03000205 CNVC 0x000000a5 POSITION 0x03a003f8 LOCK 0x0 (want buffer A 0x8003800000, 64x64, mode 2, enable 1, at 928,1016): verify PASS
+cursor on: at bottom 928,1016: move No error, 5 writes, verify PASS
+cursor on: move 150: read-back ADDRESS 0x80_03800000 SIZE 0x00400040 CONTROL 0x03000205 CNVC 0x000000a5 POSITION 0x000003f8 LOCK 0x0 (want buffer A 0x8003800000, 64x64, mode 2, enable 1, at 0,1016): verify PASS
+cursor on: at bottom-left 0,1016: move No error, 5 writes, verify PASS
+cursor on: off: read-back ADDRESS 0x80_03800000 SIZE 0x00400040 CONTROL 0x03000204 CNVC 0x000000a4 POSITION 0x000003c5 LOCK 0x0 (want buffer A 0x8003800000, 64x64, mode 2, enable 0, at 0,965): verify PASS
+cursor on: off by the dead-man -> No error (7 writes); moves 151 (writes per move 5..5), skipped busy 0, verify failures 0; refused 0, writes dropped 0, DMUB 0; underflow optc 0 hubp 0 (raw 0x13e28=0x00000000, 0xeacc=0x000f0400) (before 0x0); poller missed 0; lit snapshot differs 0 (before 0); CURSOR_MEM_PWR_STATUS 0x00000000: PASS

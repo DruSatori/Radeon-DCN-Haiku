@@ -1535,6 +1535,16 @@ cursor_plan_cases(const char* dir)
 		" address, HIGH, mode 3, pitch 96, OPP1 lock, DMUB WPTR, C2PMSG, enable without address, 17th"
 		" write)", caught, (uint32)(sizeof(kMut) / sizeof(kMut[0])));
 	check(caught == sizeof(kMut) / sizeof(kMut[0]), what);
+	/* P2c.2: the same 8 plans at 1280x720@60 and 640x480@60, taken in a real head-0 modeset's hold */
+	static const char* const kAt[] = { "p2c1-720p-plans.txt", "p2c1-480p-plans.txt" };
+	for (int i = 0; i < 2; i++) {
+		bool ok = cp_load(dir, kAt[i]);
+		ref = ok ? cp_replay(sCpW, 0, sCpN, &calls, &most) : 1;
+		snprintf(what, sizeof(what), "cursor plan: %s: %u writes in %u DC calls through GATE_CURSOR:"
+			" %u refused, at most %u writes per call", kAt[i], ok ? sCpN : 0, ok ? calls : 0, ref,
+			ok ? most : 0);
+		check(ok && ref == 0 && calls == 24 && most <= GC_WRITE_BUDGET, what);
+	}
 }
 
 int

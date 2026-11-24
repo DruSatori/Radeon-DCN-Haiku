@@ -38,8 +38,8 @@ enum {
 	GATE_CURSOR,	/* P2c one cursor call on head 0 (gate_cursor.c), only over GATE_CLOSED */
 };
 /* P2c.0b: 0 = no cursor call reaches the backend and GATE_CURSOR refuses every write; P2c.2
- * (the first real cursor, a U stage) sets 1 */
-#define RDCN_CURSOR_LIVE	0
+ * (the first real cursor, a U stage) sets 1; the setting hw_cursor still gates every call */
+#define RDCN_CURSOR_LIVE	1
 
 struct host {
 	pci_info pci;

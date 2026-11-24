@@ -381,7 +381,7 @@ P2c.5 against its exit criterion (section 4):
 | 0 refused writes and DMUB commands; app_server survives every change; no KDL | **met** in all six boots |
 
 Open and not done:
-- **Drag images** (blank with a hardware cursor): the decision is for P2c.6; `docs/DRAG-IMAGE-HWCURSOR.md` has the finding and a fix sketch.
+- **Drag images** (blank with a hardware cursor): a patch is written and tested on the box (`patches/app_server-drag-hwcursor.patch`, both runs pass); see `docs/DRAG-IMAGE-HWCURSOR.md` section 5 (Results 2026-11-24). Not upstreamed. The P2c.6 `hw_cursor` default decision is still open: it needs either the patch in the user's app_server or acceptance of the limitation.
 - **Video under the cursor** was not tested (no clip on the box).
 - **p99 under app_server** is not measured (max 618 us only): P2c.6's soak.
 - **Boot 5 gap:** the visible-frozen-arrow case is not exercised, because `fail_at cursor-move` fails from the first move (an "after N good moves" variant would cover it). A cursor frozen before its first show leaves the user with no pointer until a shape change.

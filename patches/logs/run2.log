@@ -1,0 +1,213 @@
+== run2 Tue Nov 24 12:47:02 EST 2026
+# drag test
+hw_cursor true
+cursor_tint true
+b7327a5866c690fc57f371b11f023b0c  /boot/home/drag-test/app_server
+        enabled = bool(false)
+        running = bool(false)
+/boot/system/Tracker                                 142       10    0    0 
+/boot/system/Deskbar                                 145        5    0    0 
+/boot/system/servers/input_server                    188       15    0    0 
+./app_server                                         506       31    0    0 
+== boot syslog (stock)
+KERN: radeon_dcn: settings: hw_cursor true, cursor_tint true, fail_at cursor 0 (1 set, 2 verify, 3 move, 4 refuse)
+KERN: radeon_dcn: acc: radeon_dcn.accelerant
+KERN: radeon_dcn: retrace: semaphore 965 for team 126: No error
+KERN: app_server: desktop is composited
+KERN: radeon_dcn: acc: radeon_dcn.accelerant
+KERN: radeon_dcn: retrace: semaphore 3026 for team 506: No error
+KERN: app_server: desktop is composited
+== syslog since stock-check
+KERN: radeon_dcn: cursor stats: shapes 1 moves 271 writes 1372 refused 0 move failures 0 DMUB 0 max 53 us lost no frozen no owner accelerant; shape 22x22 hot 1,1 buffer A at 151,32 shown
+KERN: radeon_dcn: cursor stats: ADDRESS 0x80_03800000 SIZE 0x00160016 CONTROL 0x04000205 (enable 1) CNVC 0x000000a5 POSITION 0x00970020 HOT_SPOT 0x00010001 LOCK 0x0
+AUTH 'sshd-session'[443]: Received disconnect from 192.168.68.87 port 60392:11: disconnected by user
+AUTH 'sshd-session'[443]: Disconnected from user user 192.168.68.87 port 60392
+AUTH 'sshd-session'[477]: Accepted publickey for user from 192.168.68.87 port 60394 ssh2: ED25519 SHA256:HNwVMe+FCeA9LctSEiBe/l9EXm/8wdEKRv182W9R7Ow
+KERN: radeon_dcn: acc: radeon_dcn.accelerant
+KERN: radeon_dcn: retrace: semaphore 3026 for team 506: No error
+KERN: app_server: desktop is composited
+KERN: slab memory manager: created area 0xffffffffc0801000 (36332)
+KERN: app_server: compositor paced by the vertical retrace
+AUTH 'sshd-session'[479]: Received disconnect from 192.168.68.87 port 60394:11: disconnected by user
+AUTH 'sshd-session'[479]: Disconnected from user user 192.168.68.87 port 60394
+AUTH 'sshd-session'[546]: Accepted publickey for user from 192.168.68.87 port 60395 ssh2: ED25519 SHA256:HNwVMe+FCeA9LctSEiBe/l9EXm/8wdEKRv182W9R7Ow
+KERN: radeon_dcn: cursor stats: shapes 2 moves 482 writes 2451 refused 0 move failures 0 DMUB 0 max 153 us lost no frozen no owner accelerant; shape 22x22 hot 1,1 buffer B at 959,539 shown
+KERN: radeon_dcn: cursor stats: ADDRESS 0x80_03840000 SIZE 0x00160016 CONTROL 0x04000205 (enable 1) CNVC 0x000000a5 POSITION 0x03bf021b HOT_SPOT 0x00010001 LOCK 0x0
+AUTH 'sshd-session'[548]: Received disconnect from 192.168.68.87 port 60395:11: disconnected by user
+AUTH 'sshd-session'[548]: Disconnected from user user 192.168.68.87 port 60395
+AUTH 'sshd-session'[594]: Accepted publickey for user from 192.168.68.87 port 60401 ssh2: ED25519 SHA256:HNwVMe+FCeA9LctSEiBe/l9EXm/8wdEKRv182W9R7Ow
+== cursor stats
+write rc=0
+cursor stats: shapes 2 moves 482 writes 2451 refused 0 move failures 0 DMUB 0 max 153 us lost no frozen no owner accelerant; shape 22x22 hot 1,1 buffer B at 959,539 shown
+cursor stats: ADDRESS 0x80_03840000 SIZE 0x00160016 CONTROL 0x04000205 (enable 1) CNVC 0x000000a5 POSITION 0x03bf021b HOT_SPOT 0x00010001 LOCK 0x0
+== app_server2.log
+ServerApp application/x-vnd.Be-TSKB received unhandled message code 221
+message doesn't need a reply!
+ServerApp application/x-vnd.Be-TSKB received unhandled message code 178
+message doesn't need a reply!
+ServerApp application/x-vnd.Be-TSKB received unhandled message code 221
+message doesn't need a reply!
+ServerApp application/x-vnd.Be-TSKB received unhandled message code 157
+message doesn't need a reply!
+ServerApp application/x-vnd.Be-TSKB received unhandled message code 221
+message doesn't need a reply!
+ServerApp application/x-vnd.Be-TSKB received unhandled message code 178
+message doesn't need a reply!
+ServerApp application/x-vnd.Be-TSKB received unhandled message code 221
+message doesn't need a reply!
+ServerApp application/x-vnd.Be-TSKB received unhandled message code 157
+message doesn't need a reply!
+ServerApp application/x-vnd.Be-TSKB received unhandled message code 221
+message doesn't need a reply!
+ServerApp application/x-vnd.Be-TSKB received unhandled message code 178
+message doesn't need a reply!
+ServerApp application/x-vnd.Be-TSKB received unhandled message code 221
+message doesn't need a reply!
+ServerApp application/x-vnd.Be-TSKB received unhandled message code 157
+message doesn't need a reply!
+ServerApp application/x-vnd.Be-TSKB received unhandled message code 221
+message doesn't need a reply!
+ServerApp application/x-vnd.Be-TSKB received unhandled message code 178
+message doesn't need a reply!
+ServerApp application/x-vnd.Be-TSKB received unhandled message code 221
+message doesn't need a reply!
+ServerApp application/x-vnd.Be-TSKB received unhandled message code 157
+message doesn't need a reply!
+ServerApp application/x-vnd.Be-TSKB received unhandled message code 221
+message doesn't need a reply!
+ServerApp application/x-vnd.Be-TSKB received unhandled message code 178
+message doesn't need a reply!
+ServerApp application/x-vnd.Be-TSKB received unhandled message code 221
+message doesn't need a reply!
+ServerApp application/x-vnd.Be-TSKB received unhandled message code 157
+message doesn't need a reply!
+ServerApp application/x-vnd.Be-TSKB received unhandled message code 221
+message doesn't need a reply!
+ServerApp application/x-vnd.Be-TSKB received unhandled message code 178
+message doesn't need a reply!
+ServerApp application/x-vnd.Be-TSKB received unhandled message code 221
+message doesn't need a reply!
+ServerApp application/x-vnd.Be-TSKB received unhandled message code 157
+message doesn't need a reply!
+ServerApp application/x-vnd.Be-TSKB received unhandled message code 221
+message doesn't need a reply!
+ServerApp application/x-vnd.Be-TSKB received unhandled message code 178
+message doesn't need a reply!
+ServerApp application/x-vnd.Be-TSKB received unhandled message code 221
+message doesn't need a reply!
+ServerApp application/x-vnd.Be-TSKB received unhandled message code 157
+message doesn't need a reply!
+ServerApp application/x-vnd.Be-TSKB received unhandled message code 221
+message doesn't need a reply!
+ServerApp application/x-vnd.Be-TSKB received unhandled message code 178
+message doesn't need a reply!
+ServerApp application/x-vnd.Be-TSKB received unhandled message code 221
+message doesn't need a reply!
+ServerApp application/x-vnd.Be-TSKB received unhandled message code 157
+message doesn't need a reply!
+ServerApp application/x-vnd.Be-TSKB received unhandled message code 221
+message doesn't need a reply!
+ServerApp application/x-vnd.Be-TSKB received unhandled message code 178
+message doesn't need a reply!
+ServerApp application/x-vnd.Be-TSKB received unhandled message code 221
+message doesn't need a reply!
+ServerApp application/x-vnd.Be-TSKB received unhandled message code 157
+message doesn't need a reply!
+ServerApp application/x-vnd.Be-TSKB received unhandled message code 221
+message doesn't need a reply!
+ServerApp application/x-vnd.Be-TSKB received unhandled message code 178
+message doesn't need a reply!
+ServerApp application/x-vnd.Be-TSKB received unhandled message code 221
+message doesn't need a reply!
+ServerApp application/x-vnd.Be-TSKB received unhandled message code 157
+message doesn't need a reply!
+ServerApp application/x-vnd.Be-TSKB received unhandled message code 221
+message doesn't need a reply!
+ServerApp application/x-vnd.Be-TSKB received unhandled message code 178
+message doesn't need a reply!
+ServerApp application/x-vnd.Be-TSKB received unhandled message code 221
+message doesn't need a reply!
+ServerApp application/x-vnd.Be-TSKB received unhandled message code 157
+message doesn't need a reply!
+ServerApp application/x-vnd.Be-TSKB received unhandled message code 221
+message doesn't need a reply!
+ServerApp application/x-vnd.Be-TSKB received unhandled message code 178
+message doesn't need a reply!
+ServerApp application/x-vnd.Be-TSKB received unhandled message code 221
+message doesn't need a reply!
+ServerApp application/x-vnd.Be-TSKB received unhandled message code 157
+message doesn't need a reply!
+ServerApp application/x-vnd.Be-TSKB received unhandled message code 221
+message doesn't need a reply!
+ServerApp application/x-vnd.Be-TSKB received unhandled message code 178
+message doesn't need a reply!
+ServerApp application/x-vnd.Be-TSKB received unhandled message code 221
+message doesn't need a reply!
+ServerApp application/x-vnd.Be-TSKB received unhandled message code 157
+message doesn't need a reply!
+ServerApp application/x-vnd.Be-TSKB received unhandled message code 221
+message doesn't need a reply!
+ServerApp application/x-vnd.Be-TSKB received unhandled message code 178
+message doesn't need a reply!
+ServerApp application/x-vnd.Be-TSKB received unhandled message code 221
+message doesn't need a reply!
+ServerApp application/x-vnd.Be-TSKB received unhandled message code 157
+message doesn't need a reply!
+ServerApp application/x-vnd.Be-TSKB received unhandled message code 221
+message doesn't need a reply!
+ServerApp application/x-vnd.Be-TSKB received unhandled message code 178
+message doesn't need a reply!
+ServerApp application/x-vnd.Be-TSKB received unhandled message code 221
+message doesn't need a reply!
+ServerApp application/x-vnd.Be-TSKB received unhandled message code 157
+message doesn't need a reply!
+ServerApp application/x-vnd.Be-TSKB received unhandled message code 221
+message doesn't need a reply!
+ServerApp application/x-vnd.Be-TSKB received unhandled message code 178
+message doesn't need a reply!
+ServerApp application/x-vnd.Be-TSKB received unhandled message code 221
+message doesn't need a reply!
+ServerApp application/x-vnd.Be-TSKB received unhandled message code 157
+message doesn't need a reply!
+ServerApp application/x-vnd.Be-TSKB received unhandled message code 221
+message doesn't need a reply!
+ServerApp application/x-vnd.Be-TSKB received unhandled message code 178
+message doesn't need a reply!
+ServerApp application/x-vnd.Be-TSKB received unhandled message code 221
+message doesn't need a reply!
+ServerApp application/x-vnd.Be-TSKB received unhandled message code 157
+message doesn't need a reply!
+ServerApp application/x-vnd.Be-TSKB received unhandled message code 221
+message doesn't need a reply!
+ServerApp application/x-vnd.Be-TSKB received unhandled message code 178
+message doesn't need a reply!
+ServerApp application/x-vnd.Be-TSKB received unhandled message code 221
+message doesn't need a reply!
+ServerApp application/x-vnd.Be-TSKB received unhandled message code 157
+message doesn't need a reply!
+ServerApp application/x-vnd.Be-TSKB received unhandled message code 221
+message doesn't need a reply!
+ServerApp application/x-vnd.Be-TSKB received unhandled message code 178
+message doesn't need a reply!
+ServerApp application/x-vnd.Be-TSKB received unhandled message code 221
+message doesn't need a reply!
+ServerApp application/x-vnd.Be-TSKB received unhandled message code 157
+message doesn't need a reply!
+ServerApp application/x-vnd.Be-TSKB received unhandled message code 221
+message doesn't need a reply!
+ServerApp application/x-vnd.Be-TSKB received unhandled message code 178
+message doesn't need a reply!
+ServerApp application/x-vnd.Be-TSKB received unhandled message code 221
+message doesn't need a reply!
+ServerApp application/x-vnd.Be-TSKB received unhandled message code 157
+message doesn't need a reply!
+ServerApp application/x-vnd.Be-T== post-drag Tue Nov 24 12:55:34 EST 2026
+write rc=0
+cursor stats: shapes 10 moves 4713 writes 23758 refused 0 move failures 0 DMUB 0 max 153 us lost no frozen no owner accelerant; shape 22x22 hot 1,1 buffer B at 469,1079 shown
+cursor stats: ADDRESS 0x80_03840000 SIZE 0x00160016 CONTROL 0x04000205 (enable 1) CNVC 0x000000a5 POSITION 0x01d50437 HOT_SPOT 0x00010001 LOCK 0x0
+== radeon_dcn cursor lines since test start
+== failure lines
+KERN: radeon_dcn: cursor stats: shapes 1 moves 271 writes 1372 refused 0 move failures 0 DMUB 0 max 53 us lost no frozen no owner accelerant; shape 22x22 hot 1,1 buffer A at 151,32 shown
+KERN: radeon_dcn: cursor stats: shapes 2 moves 482 writes 2451 refused 0 move failures 0 DMUB 0 max 153 us lost no frozen no owner accelerant; shape 22x22 hot 1,1 buffer B at 959,539 shown
+KERN: radeon_dcn: cursor stats: shapes 2 moves 482 writes 2451 refused 0 move failures 0 DMUB 0 max 153 us lost no frozen no owner accelerant; shape 22x22 hot 1,1 buffer B at 959,539 shown
+KERN: radeon_dcn: cursor stats: shapes 10 moves 4713 writes 23758 refused 0 move failures 0 DMUB 0 max 153 us lost no frozen no owner accelerant; shape 22x22 hot 1,1 buffer B at 469,1079 shown

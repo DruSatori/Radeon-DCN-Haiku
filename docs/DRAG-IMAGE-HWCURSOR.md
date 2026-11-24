@@ -205,3 +205,70 @@ bitmap NULL and empty handling) and `32a55535a4` (bitmap hardware cursor size fi
 change 10456, Mar 2026), plus `30cb44085c` (shape fallback). Whether an open Haiku ticket
 exists I cannot tell from the tree. Searching Trac for "drag bitmap hardware cursor" would
 settle it.
+
+## 5. Results (2026-11-24)
+
+Marks: **U** = the user at the Samsung, **(report)** = from the run report, not in the logs;
+unmarked = checked against `patches/logs/` (committed with this doc; the built binary is
+not committed).
+
+### 5.1 The patch
+
+`patches/app_server-drag-hwcursor.patch`: `AccelerantHWInterface.cpp` and `.h` only, +87/-8
+(counted from the patch file). Base: Renku `origin/main` e9cb87f8c3, which is the box's
+hrev60072+1188 (report). Built with jam in a separate worktree (`~/renku/wt-drag`, branch
+`drag-hwcursor`, report); binary md5 `b7327a5866c690fc57f371b11f023b0c` (the same md5 is
+printed at the top of `run1.log` and `run2.log`).
+
+Design:
+
+- Active only when the accelerant exports `B_SET_CURSOR_BITMAP`; otherwise the old code
+  path runs unchanged.
+- A `SetDragBitmap` override plus `_UpdateHardwareCursor` push `CursorAndDragBitmap()` (the
+  composite of cursor and drag image) to the accelerant instead of the plain cursor.
+- If the accelerant refuses the composite, the software cursor takes over and the
+  composite is drawn at the hardware-to-software switch.
+- At drag end the plain cursor is pushed again.
+- The legacy 68-byte `B_SET_CURSOR_SHAPE` path never sees a composite; a `uint16` size
+  guard protects the bitmap size passed down.
+
+Compatibility (report; from reading the stock drivers): no stock Haiku accelerant exports
+`B_SET_CURSOR_BITMAP`. vesa does only under `FAKE_HARDWARE_CURSOR_SUPPORT 0`;
+intel_extreme, ati, s3, 3dfx, via, matrox and skeleton are shape-only; framebuffer, virtio
+and radeon_hd have no cursor hooks. All of them keep today's code path.
+
+### 5.2 Test method
+
+No system change. `launch_roster disable x-vnd.Haiku-app_server`, `kill -9` the stock team,
+start the test binary by hand with `nohup`. Rollback: kill it, `launch_roster enable`,
+`launch_roster start`, or reboot. **Limitation found:** `shutdown -r` hangs while a
+hand-started app_server runs (desktop drawn, pointer moves, no input), so a power-cycle is
+needed. Always roll back before rebooting.
+
+### 5.3 Runs
+
+| Run | Setting | Result |
+|---|---|---|
+| Stock app_server, hw cursor on (before the swap, after the power-cycle) | `hw_cursor true` | U: "dragging has no cursor". Worse than the blank drag image of 8e in the plan. The cause was **not investigated**. |
+| 1: `radeon_dcn` `hw_cursor` off (the compatibility case: no cursor hooks) | stats line: shapes 0, moves 0, `owner none`, not armed (`run1.log`) | Drag images show, drop and cancel clean, looks normal (U). |
+| 2: `hw_cursor true`, `cursor_tint true` | after the drags: shapes 10, moves 4713, writes 23758, refused 0, max 153 us, lost no, frozen no, owner accelerant (`run2.log`) | Small icon drags shown magenta, so in hardware (U). Large multi-icon drags work as expected (U): software fallback, because the accelerant's 128x128 check refuses before the ioctl, so the driver's refused count stays 0. Drop and cancel clean; over folders fine (U). Shapes went from 2 before the drags to 10 after (8 uploads during drags; run2 stats lines). |
+
+Notes:
+
+- Both hand-started app_servers log `app_server: desktop is composited` on these boots
+  (`run1.log:14`, `run2.log:16`).
+- A burst of Deskbar `unhandled message code` lines follows a hand start: 90 lines in
+  `run1.log`, 80 in `run2.log` (the run logs; the report said about 160). Same pattern in
+  both runs, so likely the reconnect, not the patch. **Not compared against a stock
+  restart.**
+
+### 5.4 Open
+
+- **Not upstreamed;** the user decides.
+- The `fCursorVisible` guard on `fAccShowCursor` (section 3, visibility bullet) was **not
+  added**: a pre-existing quirk, left as is. Test 5 above (obscure mid-drag) is therefore
+  not covered by a code fix.
+- A composite whose hotspot is above 255 falls back to software via the driver's limit.
+- The P2c.6 `hw_cursor` default needs either this patch in the user's app_server or
+  acceptance of the limitation (blank drag images with a hardware cursor). See
+  `docs/AMDGPU-P2C-PLAN.md` section 8e.

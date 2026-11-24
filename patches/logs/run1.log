@@ -1,0 +1,404 @@
+== run1 Tue Nov 24 12:38:44 EST 2026
+b7327a5866c690fc57f371b11f023b0c  /boot/home/drag-test/app_server
+        enabled = bool(false)
+        running = bool(false)
+/boot/system/Tracker                                 143        8    0    0 
+/boot/system/Deskbar                                 147        5    0    0 
+/boot/system/servers/input_server                    188       15    0    0 
+./app_server                                         799       33    0    0 
+== syslog since start
+AUTH 'sshd-session'[771]: Read error from remote host 192.168.68.87 port 61944: Connection reset by peer
+AUTH 'sshd-session'[777]: Accepted publickey for user from 192.168.68.87 port 61948 ssh2: ED25519 SHA256:HNwVMe+FCeA9LctSEiBe/l9EXm/8wdEKRv182W9R7Ow
+KERN: radeon_dcn: acc: radeon_dcn.accelerant
+KERN: radeon_dcn: retrace: semaphore 7387 for team 799: No error
+KERN: app_server: desktop is composited
+KERN: app_server: compositor paced by the vertical retrace
+AUTH 'sshd-session'[779]: Received disconnect from 192.168.68.87 port 61948:11: disconnected by user
+AUTH 'sshd-session'[779]: Disconnected from user user 192.168.68.87 port 61948
+AUTH 'sshd-session'[835]: Accepted publickey for user from 192.168.68.87 port 61951 ssh2: ED25519 SHA256:HNwVMe+FCeA9LctSEiBe/l9EXm/8wdEKRv182W9R7Ow
+AUTH 'sshd-session'[837]: Received disconnect from 192.168.68.87 port 61951:11: disconnected by user
+AUTH 'sshd-session'[837]: Disconnected from user user 192.168.68.87 port 61951
+AUTH 'sshd-session'[848]: Accepted publickey for user from 192.168.68.87 port 52995 ssh2: ED25519 SHA256:HNwVMe+FCeA9LctSEiBe/l9EXm/8wdEKRv182W9R7Ow
+KERN: radeon_dcn: cursor stats: shapes 0 moves 0 writes 0 refused 0 move failures 0 DMUB 0 max 0 us lost no frozen no owner none; shape 0x0 hot 0,0 buffer - at 0,0 not armed
+KERN: radeon_dcn: cursor stats: ADDRESS 0x0_00000000 SIZE 0x00000000 CONTROL 0x01000004 (enable 0) CNVC 0x00000084 POSITION 0x00000000 HOT_SPOT 0x00000000 LOCK 0x0
+AUTH 'sshd-session'[850]: Received disconnect from 192.168.68.87 port 52995:11: disconnected by user
+AUTH 'sshd-session'[850]: Disconnected from user user 192.168.68.87 port 52995
+AUTH 'sshd-session'[863]: Accepted publickey for user from 192.168.68.87 port 65278 ssh2: ED25519 SHA256:HNwVMe+FCeA9LctSEiBe/l9EXm/8wdEKRv182W9R7Ow
+== cursor stats
+write rc=0
+cursor stats: shapes 0 moves 0 writes 0 refused 0 move failures 0 DMUB 0 max 0 us lost no frozen no owner none; shape 0x0 hot 0,0 buffer - at 0,0 not armed
+cursor stats: ADDRESS 0x0_00000000 SIZE 0x00000000 CONTROL 0x01000004 (enable 0) CNVC 0x00000084 POSITION 0x00000000 HOT_SPOT 0x00000000 LOCK 0x0
+== app_server.log
+ServerApp application/x-vnd.Be-TSKB received unhandled message code 221
+message doesn't need a reply!
+ServerApp application/x-vnd.Be-TSKB received unhandled message code 178
+message doesn't need a reply!
+ServerApp application/x-vnd.Be-TSKB received unhandled message code 221
+message doesn't need a reply!
+ServerApp application/x-vnd.Be-TSKB received unhandled message code 157
+message doesn't need a reply!
+ServerApp application/x-vnd.Be-TSKB received unhandled message code 221
+message doesn't need a reply!
+ServerApp application/x-vnd.Be-TSKB received unhandled message code 178
+message doesn't need a reply!
+ServerApp application/x-vnd.Be-TSKB received unhandled message code 221
+message doesn't need a reply!
+ServerApp application/x-vnd.Be-TSKB received unhandled message code 157
+message doesn't need a reply!
+ServerApp application/x-vnd.Be-TSKB received unhandled message code 221
+message doesn't need a reply!
+ServerApp application/x-vnd.Be-TSKB received unhandled message code 178
+message doesn't need a reply!
+ServerApp application/x-vnd.Be-TSKB received unhandled message code 221
+message doesn't need a reply!
+ServerApp application/x-vnd.Be-TSKB received unhandled message code 157
+message doesn't need a reply!
+ServerApp application/x-vnd.Be-TSKB received unhandled message code 221
+message doesn't need a reply!
+ServerApp application/x-vnd.Be-TSKB received unhandled message code 178
+message doesn't need a reply!
+ServerApp application/x-vnd.Be-TSKB received unhandled message code 221
+message doesn't need a reply!
+ServerApp application/x-vnd.Be-TSKB received unhandled message code 157
+message doesn't need a reply!
+ServerApp application/x-vnd.Be-TSKB received unhandled message code 221
+message doesn't need a reply!
+ServerApp application/x-vnd.Be-TSKB received unhandled message code 178
+message doesn't need a reply!
+ServerApp application/x-vnd.Be-TSKB received unhandled message code 221
+message doesn't need a reply!
+ServerApp application/x-vnd.Be-TSKB received unhandled message code 157
+message doesn't need a reply!
+ServerApp application/x-vnd.Be-TSKB received unhandled message code 221
+message doesn't need a reply!
+ServerApp application/x-vnd.Be-TSKB received unhandled message code 178
+message doesn't need a reply!
+ServerApp application/x-vnd.Be-TSKB received unhandled message code 221
+message doesn't need a reply!
+ServerApp application/x-vnd.Be-TSKB received unhandled message code 157
+message doesn't need a reply!
+ServerApp application/x-vnd.Be-TSKB received unhandled message code 221
+message doesn't need a reply!
+ServerApp application/x-vnd.Be-TSKB received unhandled message code 178
+message doesn't need a reply!
+ServerApp application/x-vnd.Be-TSKB received unhandled message code 221
+message doesn't need a reply!
+ServerApp application/x-vnd.Be-TSKB received unhandled message code 157
+message doesn't need a reply!
+ServerApp application/x-vnd.Be-TSKB received unhandled message code 221
+message doesn't need a reply!
+ServerApp application/x-vnd.Be-TSKB received unhandled message code 178
+message doesn't need a reply!
+ServerApp application/x-vnd.Be-TSKB received unhandled message code 221
+message doesn't need a reply!
+ServerApp application/x-vnd.Be-TSKB received unhandled message code 157
+message doesn't need a reply!
+ServerApp application/x-vnd.Be-TSKB received unhandled message code 221
+message doesn't need a reply!
+ServerApp application/x-vnd.Be-TSKB received unhandled message code 178
+message doesn't need a reply!
+ServerApp application/x-vnd.Be-TSKB received unhandled message code 221
+message doesn't need a reply!
+ServerApp application/x-vnd.Be-TSKB received unhandled message code 178
+message doesn't need a reply!
+ServerApp application/x-vnd.Be-TSKB received unhandled message code 221
+message doesn't need a reply!
+ServerApp application/x-vnd.Be-TSKB received unhandled message code 157
+message doesn't need a reply!
+ServerApp application/x-vnd.Be-TSKB received unhandled message code 221
+message doesn't need a reply!
+ServerApp application/x-vnd.Be-TSKB received unhandled message code 178
+message doesn't need a reply!
+ServerApp application/x-vnd.Be-TSKB received unhandled message code 221
+message doesn't need a reply!
+ServerApp application/x-vnd.Be-TSKB received unhandled message code 157
+message doesn't need a reply!
+ServerApp application/x-vnd.Be-TSKB received unhandled message code 221
+message doesn't need a reply!
+ServerApp application/x-vnd.Be-TSKB received unhandled message code 178
+message doesn't need a reply!
+ServerApp application/x-vnd.Be-TSKB received unhandled message code 221
+message doesn't need a reply!
+ServerApp application/x-vnd.Be-TSKB received unhandled message code 157
+message doesn't need a reply!
+ServerApp application/x-vnd.Be-TSKB received unhandled message code 221
+message doesn't need a reply!
+ServerApp application/x-vnd.Be-TSKB received unhandled message code 178
+message doesn't need a reply!
+ServerApp application/x-vnd.Be-TSKB received unhandled message code 221
+message doesn't need a reply!
+ServerApp application/x-vnd.Be-TSKB received unhandled message code 157
+message doesn't need a reply!
+ServerApp application/x-vnd.Be-TSKB received unhandled message code 221
+message doesn't need a reply!
+ServerApp application/x-vnd.Be-TSKB received unhandled message code 178
+message doesn't need a reply!
+ServerApp application/x-vnd.Be-TSKB received unhandled message code 221
+message doesn't need a reply!
+ServerApp application/x-vnd.Be-TSKB received unhandled message code 157
+message doesn't need a reply!
+ServerApp application/x-vnd.Be-TSKB received unhandled message code 221
+message doesn't need a reply!
+ServerApp application/x-vnd.Be-TSKB received unhandled message code 178
+message doesn't need a reply!
+ServerApp application/x-vnd.Be-TSKB received unhandled message code 221
+message doesn't need a reply!
+ServerApp application/x-vnd.Be-TSKB received unhandled message code 157
+message doesn't need a reply!
+ServerApp application/x-vnd.Be-TSKB received unhandled message code 221
+message doesn't need a reply!
+ServerApp application/x-vnd.Be-TSKB received unhandled message code 178
+message doesn't need a reply!
+ServerApp application/x-vnd.Be-TSKB received unhandled message code 221
+message doesn't need a reply!
+ServerApp application/x-vnd.Be-TSKB received unhandled message code 157
+message doesn't need a reply!
+ServerApp application/x-vnd.Be-TSKB received unhandled message code 221
+message doesn't need a reply!
+ServerApp application/x-vnd.Be-TSKB received unhandled message code 178
+message doesn't need a reply!
+ServerApp application/x-vnd.Be-TSKB received unhandled message code 221
+message doesn't need a reply!
+ServerApp application/x-vnd.Be-TSKB received unhandled message code 157
+message doesn't need a reply!
+ServerApp application/x-vnd.Be-TSKB received unhandled message code 221
+message doesn't need a reply!
+ServerApp application/x-vnd.Be-TSKB received unhandled message code 178
+message doesn't need a reply!
+ServerApp application/x-vnd.Be-TSKB received unhandled message code 221
+message doesn't need a reply!
+ServerApp application/x-vnd.Be-TSKB received unhandled message code 157
+message doesn't need a reply!
+ServerApp application/x-vnd.Be-TSKB received unhandled message code 221
+message doesn't need a reply!
+ServerApp application/x-vnd.Be-TSKB received unhandled message code 178
+message doesn't need a reply!
+ServerApp application/x-vnd.Be-TSKB received unhandled message code 157
+message doesn't need a reply!
+ServerApp application/x-vnd.Be-TSKB received unhandled message code 178
+message doesn't need a reply!
+ServerApp application/x-vnd.Be-TSKB received unhandled message code 157
+message doesn't need a reply!
+ServerApp application/x-vnd.Be-TSKB received unhandled message code 178
+message doesn't need a reply!
+ServerApp application/x-vnd.Be-TSKB received unhandled message code 157
+message doesn't need a reply!
+ServerApp application/x-vnd.Be-TSKB received unhandled message code 178
+message doesn't need a reply!
+ServerApp application/x-vnd.Be-TSKB received unhandled message code 157
+message doesn't need a reply!
+ServerApp application/x-vnd.Be-TSKB received unhandled message code 178
+message doesn't need a reply!
+ServerApp application/x-vnd.Be-TSKB received unhandled message code 157
+message doesn't need a reply!
+ServerApp application/x-vnd.Be-TSKB received unhandled message code 178
+message doesn't need a reply!
+ServerApp application/x-vnd.Be-TSKB received unhandled message code 221
+message doesn't need a reply!
+ServerApp application/x-vnd.Be-TSKB received unhandled message code 157
+message doesn't need a reply!
+ServerApp application/x-vnd.Be-TSKB received unhandled message code 221
+message doesn't need a reply!
+ServerApp application/x-vnd.Be-TSKB received unhandled message code 178
+message doesn't need a reply!
+ServerApp application/x-vnd.Be-TSKB received unhandled message code 221
+message doesn't need a reply!
+ServerApp application/x-vnd.Be-TSKB received unhandled message code 157
+message doesn't need a reply!
+ServerApp application/x-vnd.Be-TSKB received unhandled message code 221
+message doesn't need a reply!
+ServerApp application/x-vnd.Be-TSKB received unhandled message code 178
+message doesn't need a reply!
+EventDispatcher: failed to send message 'VMM_' to target: Operation would block
+EventDispatcher: failed to send message 'VMM_' to target: Operation would block
+EventDispatcher: failed to send message 'VMM_' to target: Operation would block
+EventDispatcher: failed to send message 'VMM_' to target: Operation would block
+EventDispatcher: failed to send message 'VMM_' to target: Operation would block
+EventDispatcher: failed to send message 'VMM_' to target: Operation would block
+EventDispatcher: failed to send message 'VMM_' to target: Operation would block
+EventDispatcher: failed to send message 'VMM_' to target: Operation would block
+EventDispatcher: failed to send message 'VMM_' to target: Operation would block
+EventDispatcher: failed to send message 'VMM_' to target: Operation would block
+EventDispatcher: failed to send message 'VMM_' to target: Operation would block
+EventDispatcher: failed to send message 'VMM_' to target: Operation would block
+EventDispatcher: failed to send message 'VMM_' to target: Operation would block
+EventDispatcher: failed to send message 'VMM_' to target: Operation would block
+EventDispatcher: failed to send message 'VMM_' to target: Operation would block
+EventDispatcher: failed to send message 'VMM_' to target: Operation would block
+EventDispatcher: failed to send message 'VMM_' to target: Operation would block
+EventDispatcher: failed to send message 'VMM_' to target: Operation would block
+EventDispatcher: failed to send message 'VMM_' to target: Operation would block
+EventDispatcher: failed to send message 'VMM_' to target: Operation would block
+EventDispatcher: failed to send message 'VMM_' to target: Operation would block
+EventDispatcher: failed to send message 'VMM_' to target: Operation would block
+EventDispatcher: failed to send message 'VMM_' to target: Operation would block
+EventDispatcher: failed to send message 'VMM_' to target: Operation would block
+EventDispatcher: failed to send message 'VMM_' to target: Operation would block
+EventDispatcher: failed to send message 'VMM_' to target: Operation would block
+EventDispatcher: failed to send message 'VMM_' to target: Operation would block
+EventDispatcher: failed to send message 'VMM_' to target: Operation would block
+EventDispatcher: failed to send message 'VMM_' to target: Operation would block
+EventDispatcher: failed to send message 'VMM_' to target: Operation would block
+EventDispatcher: failed to send message 'VMM_' to target: Operation would block
+EventDispatcher: failed to send message 'VMM_' to target: Operation would block
+EventDispatcher: failed to send message 'VMM_' to target: Operation would block
+EventDispatcher: failed to send message 'VMM_' to target: Operation would block
+EventDispatcher: failed to send message 'VMM_' to target: Operation would block
+EventDispatcher: failed to send message 'VMM_' to target: Operation would block
+EventDispatcher: failed to send message 'VMM_' to target: Operation would block
+EventDispatcher: failed to send message 'VMM_' to target: Operation would block
+EventDispatcher: failed to send message 'VMM_' to target: Operation would block
+EventDispatcher: failed to send message 'VMM_' to target: Operation would block
+EventDispatcher: failed to send message 'VMM_' to target: Operation would block
+EventDispatcher: failed to send message 'VMM_' to target: Operation would block
+EventDispatcher: failed to send message 'VMM_' to target: Operation would block
+EventDispatcher: failed to send message 'VMM_' to target: Operation would block
+EventDispatcher: failed to send message 'VMM_' to target: Operation would block
+EventDispatcher: failed to send message 'VMM_' to target: Operation would block
+EventDispatcher: failed to send message 'VMM_' to target: Operation would block
+EventDispatcher: failed to send message 'VMM_' to target: Operation would block
+EventDispatcher: failed to send message 'VMM_' to target: Operation would block
+EventDispatcher: failed to send message 'VMM_' to target: Operation would block
+EventDispatcher: failed to send message 'VMM_' to target: Operation would block
+EventDispatcher: failed to send message 'VMM_' to target: Operation would block
+EventDispatcher: failed to send message 'VMM_' to target: Operation would block
+EventDispatcher: failed to send message 'VMM_' to target: Operation would block
+EventDispatcher: failed to send message 'VMM_' to target: Operation would block
+EventDispatcher: failed to send message 'VMM_' to target: Operation would block
+EventDispatcher: failed to send message 'VMM_' to target: Operation would block
+EventDispatcher: failed to send message 'VMM_' to target: Operation would block
+EventDispatcher: failed to send message 'VMM_' to target: Operation would block
+EventDispatcher: failed to send message 'VMM_' to target: Operation would block
+EventDispatcher: failed to send message 'VMM_' to target: Operation would block
+EventDispatcher: failed to send message 'VMM_' to target: Operation would block
+EventDispatcher: failed to send message 'VMM_' to target: Operation would block
+EventDispatcher: failed to send message 'VMM_' to target: Operation would block
+EventDispatcher: failed to send message 'VMM_' to target: Operation would block
+EventDispatcher: failed to send message 'VMM_' to target: Operation would block
+EventDispatcher: failed to send message 'VMM_' to target: Operation would block
+EventDispatcher: failed to send message 'VMM_' to target: Operation would block
+EventDispatcher: failed to send message 'VMM_' to target: Operation would block
+EventDispatcher: failed to send message 'VMM_' to target: Operation would block
+EventDispatcher: failed to send message 'VMM_' to target: Operation would block
+EventDispatcher: failed to send message 'VMM_' to target: Operation would block
+EventDispatcher: failed to send message 'VMM_' to target: Operation would block
+EventDispatcher: failed to send message 'VMM_' to target: Operation would block
+EventDispatcher: failed to send message 'VMM_' to target: Operation would block
+EventDispatcher: failed to send message 'VMM_' to target: Operation would block
+EventDispatcher: failed to send message 'VMM_' to target: Operation would block
+EventDispatcher: failed to send message 'VMM_' to target: Operation would block
+EventDispatcher: failed to send message 'VMM_' to target: Operation would block
+EventDispatcher: failed to send message 'VMM_' to target: Operation would block
+EventDispatcher: failed to send message 'VMM_' to target: Operation would block
+EventDispatcher: failed to send message 'VMM_' to target: Operation would block
+EventDispatcher: failed to send message 'VMM_' to target: Operation would block
+EventDispatcher: failed to send message 'VMM_' to target: Operation would block
+EventDispatcher: failed to send message 'VMM_' to target: Operation would block
+EventDispatcher: failed to send message 'VMM_' to target: Operation would block
+EventDispatcher: failed to send message 'VMM_' to target: Operation would block
+EventDispatcher: failed to send message 'VMM_' to target: Operation would block
+EventDispatcher: failed to send message 'VMM_' to target: Operation would block
+EventDispatcher: failed to send message 'VMM_' to target: Operation would block
+EventDispatcher: failed to send message 'VMM_' to target: Operation would block
+EventDispatcher: failed to send message 'VMM_' to target: Operation would block
+EventDispatcher: failed to send message 'VMM_' to target: Operation would block
+EventDispatcher: failed to send message 'VMM_' to target: Operation would block
+EventDispatcher: failed to send message 'VMM_' to target: Operation would block
+EventDispatcher: failed to send message 'VMM_' to target: Operation would block
+EventDispatcher: failed to send message 'VMM_' to target: Operation would block
+EventDispatcher: failed to send message 'VMM_' to target: Operation would block
+EventDispatcher: failed to send message 'VMM_' to target: Operation would block
+EventDispatcher: failed to send message 'VMM_' to target: Operation would block
+EventDispatcher: failed to send message 'VMM_' to target: Operation would block
+EventDispatcher: failed to send message 'VMM_' to target: Operation would block
+EventDispatcher: failed to send message 'VMM_' to target: Operation would block
+EventDispatcher: failed to send message 'VMM_' to target: Operation would block
+EventDispatcher: failed to send message 'VMM_' to target: Operation would block
+EventDispatcher: failed to send message 'VMM_' to target: Operation would block
+EventDispatcher: failed to send message 'VMM_' to target: Operation would block
+EventDispatcher: failed to send message 'VMM_' to target: Operation would block
+EventDispatcher: failed to send message 'VMM_' to target: Operation would block
+EventDispatcher: failed to send message 'VMM_' to target: Operation would block
+EventDispatcher: failed to send message 'VMM_' to target: Operation would block
+EventDispatcher: failed to send message 'VMM_' to target: Operation would block
+EventDispatcher: failed to send message 'VMM_' to target: Operation would block
+EventDispatcher: failed to send message 'VMM_' to target: Operation would block
+EventDispatcher: failed to send message 'VMM_' to target: Operation would block
+EventDispatcher: failed to send message 'VMM_' to target: Operation would block
+EventDispatcher: failed to send message 'VMM_' to target: Operation would block
+EventDispatcher: failed to send message 'VMM_' to target: Operation would block
+EventDispatcher: failed to send message 'VMM_' to target: Operation would block
+EventDispatcher: failed to send message 'VMM_' to target: Operation would block
+EventDispatcher: failed to send message 'VMM_' to target: Operation would block
+EventDispatcher: failed to send message 'VMM_' to target: Operation would block
+EventDispatcher: failed to send message 'VMM_' to target: Operation would block
+EventDispatcher: failed to send message 'VMM_' to target: Operation would block
+EventDispatcher: failed to send message 'VMM_' to target: Operation would block
+EventDispatcher: failed to send message 'VMM_' to target: Operation would block
+EventDispatcher: failed to send message 'VMM_' to target: Operation would block
+EventDispatcher: failed to send message 'VMM_' to target: Operation would block
+EventDispatcher: failed to send message 'VMM_' to target: Operation would block
+EventDispatcher: failed to send message 'VMM_' to target: Operation would block
+EventDispatcher: failed to send message 'VMM_' to target: Operation would block
+EventDispatcher: failed to send message 'VMM_' to target: Operation would block
+EventDispatcher: failed to send message 'VMM_' to target: Operation would block
+EventDispatcher: failed to send message 'VMM_' to target: Operation would block
+EventDispatcher: failed to send message 'VMM_' to target: Operation would block
+EventDispatcher: failed to send message 'VMM_' to target: Operation would block
+EventDispatcher: failed to send message 'VMM_' to target: Operation would block
+EventDispatcher: failed to send message 'VMM_' to target: Operation would block
+EventDispatcher: failed to send message 'VMM_' to target: Operation would block
+EventDispatcher: failed to send message 'VMM_' to target: Operation would block
+EventDispatcher: failed to send message 'VMM_' to target: Operation would block
+EventDispatcher: failed to send message 'VMM_' to target: Operation would block
+EventDispatcher: failed to send message 'VMM_' to target: Operation would block
+EventDispatcher: failed to send message 'VMM_' to target: Operation would block
+EventDispatcher: failed to send message 'VMM_' to target: Operation would block
+EventDispatcher: failed to send message 'VMM_' to target: Operation would block
+EventDispatcher: failed to send message 'VMM_' to target: Operation would block
+EventDispatcher: failed to send message 'VMM_' to target: Operation would block
+EventDispatcher: failed to send message 'VMM_' to target: Operation would block
+EventDispatcher: failed to send message 'VMM_' to target: Operation would block
+EventDispatcher: failed to send message 'VMM_' to target: Operation would block
+EventDispatcher: failed to send message 'VMM_' to target: Operation would block
+EventDispatcher: failed to send message 'VMM_' to target: Operation would block
+EventDispatcher: failed to send message 'VMM_' to target: Operation would block
+EventDispatcher: failed to send message 'VMM_' to target: Operation would block
+EventDispatcher: failed to send message 'VMM_' to target: Operation would block
+EventDispatcher: failed to send message 'VMM_' to target: Operation would block
+EventDispatcher: failed to send message 'VMM_' to target: Operation would block
+EventDispatcher: failed to send message 'VMM_' to target: Operation would block
+EventDispatcher: failed to send message 'VMM_' to target: Operation would block
+EventDispatcher: failed to send message 'VMM_' to target: Operation would block
+EventDispatcher: failed to send message 'VMM_' to target: Operation would block
+EventDispatcher: failed to send message 'VMM_' to target: Operation would block
+EventDispatcher: failed to send message 'VMM_' to target: Operation would block
+EventDispatcher: failed to send message 'VMM_' to target: Operation would block
+EventDispatcher: failed to send message 'VMM_' to target: Operation would block
+EventDispatcher: failed to send message 'VMM_' to target: Operation would block
+EventDispatcher: failed to send message 'VMM_' to target: Operation would block
+EventDispatcher: failed to send message 'VMM_' to target: Operation would block
+EventDispatcher: failed to send message 'VMM_' to target: Operation would block
+EventDispatcher: failed to send message 'VMM_' to target: Operation would block
+EventDispatcher: failed to send message 'VMM_' to target: Operation would block
+EventDispatcher: failed to send message 'VMM_' to target: Operation would block
+EventDispatcher: failed to send message 'VMM_' to target: Operation would block
+EventDispatcher: failed to send message 'VMM_' to target: Operation would block
+EventDispatcher: failed to send message 'VMM_' to target: Operation would block
+EventDispatcher: failed to send message 'VMM_' to target: Operation would block
+EventDispatcher: failed to send message 'VMM_' to target: Operation would block
+EventDispatcher: failed to send message 'VMM_' to target: Operation would block
+EventDispatcher: failed to send message 'VMM_' to target: Operation would block
+EventDispatcher: failed to send message 'VMM_' to target: Operation would block
+EventDispatcher: failed to send message 'VMM_' to target: Operation would block
+EventDispatcher: failed to send message 'VMM_' to target: Operation would block
+EventDispatcher: failed to send message 'VMM_' to target: Operation would block
+EventDispatcher: failed to send message 'VMM_' to target: Operation would block
+EventDispatcher: failed to send message 'NDM_' to target: Operation would block
+EventDispatcher: failed to send message 'VMM_' to target: Operation would block
+EventDispatcher: failed to send message 'VMM_' to target: Operation would block
+EventDispatcher: failed to send message 'VMM_' to target: Operation would block
+EventDispatcher: failed to send message 'VMM_' to target: Operation would block
+EventDispatcher: failed to send message 'VMM_' to target: Operation would block
+EventDispatcher: failed to send message 'VMM_' to target: Operation would block
+EventDispatcher: failed to send mess

@@ -222,6 +222,7 @@ static const char* denied(uint32 dword);
 /* P2c GATE_CURSOR: the call (gate_cursor.c), its abort, a quiet (position) call, a DMUB refusal */
 static struct gc_call sGc = { .max = RDCN_CURSOR_MAX };
 static bool sGcAbort, sGcQuiet, sGcDmub;
+static bool sGcRefuse;	/* fail_at cursor-refuse: refuse the first write after DC's lock */
 /* P2c.1 cursor-plan (GATE_PLAN): the class's dropped writes read back to DC as written, so its
  * read-modify-writes carry what the hardware would hold; its DMUB commands counted */
 static struct { uint32 dword, v; } sCp[16];
@@ -625,8 +626,13 @@ allowed(struct host* h, uint32 dword, uint32 v)
 		case GATE_CURSOR:
 			if (!RDCN_CURSOR_LIVE || sGcAbort)
 				return false;
-			if (gc_reg_class(&sGc, dword, v) == GC_OK)
-				return true;
+			if (gc_reg_class(&sGc, dword, v) == GC_OK) {
+				if (!sGcRefuse || !sGc.locked || dword == GC_CURSOR_LOCK / 4)
+					return true;
+				sGcRefuse = false;
+				report("cursor: fail_at cursor-refuse (driver settings): refusing %s\n",
+					gc_reg_name(dword * 4));
+			}
 			sGcAbort = true;
 			report("cursor: [0x%05x] <- 0x%08x REFUSED (GATE_CURSOR, write %u of the call)\n",
 				dword * 4, v, sGc.writes);
@@ -719,12 +725,13 @@ host_wr32(void* hp, uint32 dword, uint32 v, const char* who)
 }
 
 void
-trace_cursor_begin(uint64 mc_base, bool quiet)
+trace_cursor_begin(uint64 mc_base, bool quiet, bool refuse)
 {
 	sGc.mc_base = mc_base;
 	gc_begin(&sGc);
 	sGcAbort = sGcDmub = false;
 	sGcQuiet = quiet;
+	sGcRefuse = refuse;
 }
 
 bool

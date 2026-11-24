@@ -424,11 +424,12 @@ static int sModes = RDCN_LIST_DEFAULT;	/* setting modes: the policy of the accel
 static int32 sCmdLock;
 static struct rdcn_modes sModeList;	/* head 0's, built once under the lock; version 0: not yet */
 /* P2c: head 0's hardware cursor (its code is below the modeset steps) */
-enum { CUR_FAIL_NONE, CUR_FAIL_SET, CUR_FAIL_VERIFY, CUR_FAIL_MOVE };
+enum { CUR_FAIL_NONE, CUR_FAIL_SET, CUR_FAIL_VERIFY, CUR_FAIL_MOVE, CUR_FAIL_REFUSE };
 static struct {
 	bool on, tint;		/* settings hw_cursor, cursor_tint */
 	bool dev;		/* hw_cursor dev (P2c.3): the dev commands only; RDCN_CURSOR_* refused */
-	uint32 fail;		/* CUR_FAIL_*: fail_at cursor[-verify] once, -move every move until lost */
+	uint32 fail;		/* CUR_FAIL_*: cursor[-verify] once (the first shape), -refuse once (the first
+				 * attribute call over a shown cursor), -move every move until lost */
 	bool lost;		/* no more cursor writes this boot */
 	bool armed, shown;	/* a shape is programmed; the cursor is to be visible */
 	bool acc;		/* the accelerant owns it (RDCN_CURSOR_RESET): dev shapes refused */
@@ -489,10 +490,11 @@ bringup_settings(void)
 		sBu.failAt = -1;
 		if (strncmp(f, "modeset", 7) == 0 && (*r == '\0' || strcmp(r, "-verify") == 0))
 			sMs.fail[h] = *r == '\0' ? RDCN_FAIL_COMMIT : RDCN_FAIL_VERIFY;
-		/* P2c 2.7: fail_at cursor, cursor-verify, cursor-move */
+		/* P2c 2.7: fail_at cursor, cursor-verify, cursor-move, cursor-refuse */
 		else if ((sCur.fail = strcmp(f, "cursor") == 0 ? CUR_FAIL_SET
 				: strcmp(f, "cursor-verify") == 0 ? CUR_FAIL_VERIFY
-				: strcmp(f, "cursor-move") == 0 ? CUR_FAIL_MOVE : CUR_FAIL_NONE) == CUR_FAIL_NONE)
+				: strcmp(f, "cursor-move") == 0 ? CUR_FAIL_MOVE
+				: strcmp(f, "cursor-refuse") == 0 ? CUR_FAIL_REFUSE : CUR_FAIL_NONE) == CUR_FAIL_NONE)
 			report("settings: fail_at \"%s\" is not a step; ignored\n", f);
 	}
 	/* P2c.3: hw_cursor dev turns the kernel path on for the dev commands while the accelerant's
@@ -502,9 +504,9 @@ bringup_settings(void)
 	sCur.on = sCur.dev || get_driver_boolean_parameter(set, "hw_cursor", false, true);
 	sCur.tint = get_driver_boolean_parameter(set, "cursor_tint", false, true);
 	if (sCur.on || sCur.tint || sCur.fail != CUR_FAIL_NONE)
-		report("settings: hw_cursor %s, cursor_tint %s, fail_at cursor %u (1 set, 2 verify, 3 move)"
-			"%s\n", sCur.dev ? "dev (dev commands only, no accelerant hooks)" : sCur.on ? "true"
-			: "false", sCur.tint ? "true" : "false", sCur.fail,
+		report("settings: hw_cursor %s, cursor_tint %s, fail_at cursor %u (1 set, 2 verify, 3 move,"
+			" 4 refuse)%s\n", sCur.dev ? "dev (dev commands only, no accelerant hooks)"
+			: sCur.on ? "true" : "false", sCur.tint ? "true" : "false", sCur.fail,
 			RDCN_CURSOR_LIVE ? "" : "; this build has no hardware cursor path");
 	const char* modes = get_driver_parameter(set, "modes", NULL, NULL);
 	for (int i = 0; modes != NULL && i < 3; i++)
@@ -2708,6 +2710,8 @@ cur_lose(const char* why)
 	trace_cursor_forget();
 }
 
+static uint32 otg_edge(uint32 otg, bigtime_t* t);
+
 /* one backend call under GATE_CURSOR: attr (the shape in buffer buf) or the position */
 static status_t
 cur_call(bool attr, int buf, bool show)
@@ -2719,7 +2723,11 @@ cur_call(bool attr, int buf, bool show)
 		return B_BUSY;
 	bigtime_t t0 = system_time();
 	gHost.gate = GATE_CURSOR;
-	trace_cursor_begin(gHost.fb_mc_base, !attr);
+	/* the first attribute call over a shown cursor, so the put-back has a visible cursor to clear */
+	bool refuse = attr && sCur.armed && sCur.shown && sCur.fail == CUR_FAIL_REFUSE;
+	if (refuse)
+		sCur.fail = CUR_FAIL_NONE;
+	trace_cursor_begin(gHost.fb_mc_base, !attr, refuse);
 	status_t st = attr ? k->cursor_attr(sBackend, 0, RDCN_CURSOR_BUF(buf), sCur.w, sCur.h,
 			sCur.pitch, sCur.hx, sCur.hy, DCN_CURSOR_PREMUL)
 		: k->cursor_pos(sBackend, 0, sCur.x, sCur.y, show);
@@ -2737,6 +2745,16 @@ cur_call(bool attr, int buf, bool show)
 	if (!clean) {
 		sCur.refused++;
 		cur_lose(dmub ? "a DMUB command under GATE_CURSOR" : "a write refused by GATE_CURSOR");
+		if (attr) {	/* the put-back as scanned, 2 frames later (reads only) */
+			bigtime_t t;
+			otg_edge(0, &t);
+			otg_edge(0, &t);
+			uint32 ctl = rd(GC_CURSOR_CONTROL), cnvc = rd(GC_CNVC_CONTROL);
+			uint32 lock = rd(GC_CURSOR_LOCK);
+			report("cursor: after the put-back: CONTROL 0x%08x CNVC 0x%08x LOCK 0x%x: enable 0,"
+				" unlocked: %s\n", ctl, cnvc, lock,
+				(ctl & 1) == 0 && (cnvc & 1) == 0 && (lock & 1) == 0 ? "PASS" : "FAIL");
+		}
 		return B_NOT_ALLOWED;
 	}
 	return st;

@@ -1,0 +1,74 @@
+# P2c.4 boot E (fail_at cursor-refuse, p2c4-3), Tue Nov 24 10:47:07 EST 2026,  10:47:07  up   0:01,  0 users,  load average: 0.00, 0.00, 0.00
+## settings
+# P2c.4 fail_at cursor-refuse
+hw_cursor dev
+fail_at cursor-refuse
+## activated-packages (radeon)
+radeon_dcn_firmware-20261019-1-any.hpkg
+radeon_dcn-0.3.0~p2c4-3-x86_64.hpkg
+## driver md5
+84143c3c560fc1b0cab17ce266465b83  /boot/system/add-ons/kernel/drivers/bin/radeon_dcn
+11b722446a70a467bde73d2ac86e0327  /boot/system/add-ons/accelerants/radeon_dcn.accelerant
+## activation lines this boot
+KERN: unknown: [3921327:    31] Adding packages from "/boot/system/packages"
+KERN: unknown: [4256017:    31] Adding packages from "/boot/home/config/packages"
+KERN: unknown: [4257595:    31] Failed to open packages activation file: No such file or directory
+KERN: unknown: [4259169:    31] Loading packages from activation file failed. Loading all packages in packages directory.
+KERN: package_daemon: [5278839:    85] Failed to open packages activation file /boot/home/config/packages/administrative/activated-packages: No such file or directory
+## driver lines this boot
+KERN: radeon_dcn: adopt: 1920x1080 148500 kHz (boot EDID DTD with these timings), htotal 2200 vtotal 1125 hsync 2008-2052 + vsync 1084-1089 +, surface offset 0x0 pitch 7680 1920x1080 format 2, conn 0
+KERN: radeon_dcn: adopt: surface rejected by the scanout validator (the GOP surface is outside the P1d range by design)
+KERN: radeon_dcn: settings: hw_cursor dev (dev commands only, no accelerant hooks), cursor_tint false, fail_at cursor 4 (1 set, 2 verify, 3 move, 4 refuse)
+KERN: radeon_dcn: set_mode: live OTG0 (DIG FE 0, preferred_engine 0): 1920x1080 total 2200x1125 fp 88/4 sync 44/5; stream 1920x1080 total 2200x1125 fp 88/4 sync 44/5 pol h1 v1: MATCH
+KERN: radeon_dcn: bring-up: UP (No error) after 824701 us; worker stack high water 6120; writes done 762 refused 0; DMUB commands refused 0
+KERN: radeon_dcn: retrace poller: started; nominal period 16666666 ns; a line every 60 s for 10 min, then every 10 min; verdict per window: period 16666666 +- 300000 ns, CPU < 1 %, underflow 0
+KERN: radeon_dcn: retrace poller: t+60 s: 3600 frames, 60.000 fps, period mean 16666560 ns, per edge 15943..17516 us, missed 0, wakeups 0; underflow OTG 0 HUBP 0 (sticky); CPU 0.0950 %: ok
+KERN: radeon_dcn: retrace poller: total 3600 frames, period mean 16666560 ns, missed 0; windows 1, bad 0: PASS
+
+## radeon_dcn lines from the first cursor command on (verbatim, KERN: cut)
+radeon_dcn: cursor move 300 200: No error
+radeon_dcn: cursor shape 64: No error
+radeon_dcn: cursor shape 64: read-back ADDRESS 0x80_03800000 SIZE 0x00400040 CONTROL 0x03000205 CNVC 0x000000a5 POSITION 0x012c00c8 HOT_SPOT 0x00000000 LOCK 0x0 (want buffer A 0x8003800000, 64x64, mode 2, enable 1, at 300,200 hot 0,0): verify PASS
+radeon_dcn: cursor shape 64: shape 64x64 hot 0,0 in buffer A at 300,200, shown; 7 writes; refused 0, DMUB 0, underflow 0x0 (before 0x0), lit snapshot differs 0 (before 0): PASS
+radeon_dcn: retrace poller: t+180 s: 3601 frames, 60.000 fps, period mean 16666611 ns, per edge 16450..16893 us, missed 0, wakeups 0; underflow OTG 0 HUBP 0 (sticky); CPU 0.0866 %: ok
+radeon_dcn: retrace poller: total 10802 frames, period mean 16666597 ns, missed 0; windows 3, bad 0: PASS
+radeon_dcn: cursor: fail_at cursor-refuse (driver settings): refusing CURSOR0_0_CURSOR_SURFACE_ADDRESS_HIGH
+radeon_dcn: cursor: [0x0ece8] <- 0x00000080 REFUSED (GATE_CURSOR, write 2 of the call)
+radeon_dcn: reg: gate 9 refused generic_reg_update_ex: [0x0ece8] <- 0x00000080
+radeon_dcn: reg: gate 9 refused generic_reg_update_ex: [0x0ece4] <- 0x03840000
+radeon_dcn: reg: gate 9 refused generic_reg_update_ex: [0x0ecec] <- 0x00200020
+radeon_dcn: reg: gate 9 refused generic_reg_update_ex: [0x0ece0] <- 0x04000205
+radeon_dcn: reg: gate 9 refused generic_reg_set_ex: [0x0ec70] <- 0x00000300
+radeon_dcn: reg: gate 9 refused generic_reg_update_ex: [0x106c4] <- 0x000000a5
+radeon_dcn: reg: gate 9 refused generic_reg_update_ex: [0x106d0] <- 0x00003c00
+radeon_dcn: reg: gate 9 refused generic_reg_set_ex: [0x2544c] <- 0x00000000
+radeon_dcn: cursor: lost for the boot: a write refused by GATE_CURSOR
+radeon_dcn: cursor: after the put-back: CONTROL 0x03000204 CNVC 0x000000a4 LOCK 0x0: enable 0, unlocked: PASS
+radeon_dcn: cursor: shape 32x32 hot 0,0 in buffer B: Operation not allowed; the cursor is off
+radeon_dcn: cursor shape 32: Operation not allowed
+radeon_dcn: cursor move 400 300: Operation not allowed
+
+== warm reboot ==
+# Tue Nov 24 10:56:55 EST 2026,  10:56:55  up   0:06,  0 users,  load average: 0.00, 0.02, 0.00; boot spans syslog.1:6639.. and syslog (rotated mid-boot)
+## settings
+# P2b.9a: EDID mode list
+## activated-packages (radeon)
+radeon_dcn_firmware-20261019-1-any.hpkg
+radeon_dcn-0.3.0~p2c4-3-x86_64.hpkg
+## driver md5
+84143c3c560fc1b0cab17ce266465b83  /boot/system/add-ons/kernel/drivers/bin/radeon_dcn
+11b722446a70a467bde73d2ac86e0327  /boot/system/add-ons/accelerants/radeon_dcn.accelerant
+## activation lines this boot
+unknown: [3925298:    31] Adding packages from "/boot/system/packages"
+unknown: [4259949:    31] Adding packages from "/boot/home/config/packages"
+unknown: [4261522:    31] Failed to open packages activation file: No such file or directory
+unknown: [4263095:    31] Loading packages from activation file failed. Loading all packages in packages directory.
+package_daemon: [5278631:    85] Failed to open packages activation file /boot/home/config/packages/administrative/activated-packages: No such file or directory
+## radeon_dcn settings: lines this boot: 0
+## radeon_dcn REFUSED/DENY lines this boot: 0
+## driver lines
+radeon_dcn: set_mode: live OTG0 (DIG FE 0, preferred_engine 0): 1920x1080 total 2200x1125 fp 88/4 sync 44/5; stream 1920x1080 total 2200x1125 fp 88/4 sync 44/5 pol h1 v1: MATCH
+radeon_dcn: bring-up: UP (No error) after 838235 us; worker stack high water 5480; writes done 762 refused 0; DMUB commands refused 0
+radeon_dcn: retrace poller: started; nominal period 16666666 ns; a line every 60 s for 10 min, then every 10 min; verdict per window: period 16666666 +- 300000 ns, CPU < 1 %, underflow 0
+radeon_dcn: retrace poller: t+60 s: 3600 frames, 60.000 fps, period mean 16666572 ns, per edge 16425..16782 us, missed 0, wakeups 0; underflow OTG 0 HUBP 0 (sticky); CPU 0.0968 %: ok
+radeon_dcn: retrace poller: total 3600 frames, period mean 16666572 ns, missed 0; windows 1, bad 0: PASS

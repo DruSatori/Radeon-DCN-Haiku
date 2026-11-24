@@ -101,9 +101,10 @@ bool trace_modeset_clean(void);
 /* a dry plan's writes [from, to) classified as GATE_MODESET would (simulated old values) */
 bool trace_modeset_report(uint32 from, uint32 to, const char* s);
 /* P2c GATE_CURSOR: one cursor call (gate_cursor.c); quiet: a position call, its allowed writes
- * counted, not kept in the ring. End: false when a write or DMUB command was refused (the call
- * aborted; the MPC lock and both enables put back); *writes the call's, *dmub a DMUB refusal */
-void trace_cursor_begin(uint64 mc_base, bool quiet);
+ * counted, not kept in the ring; refuse: fail_at cursor-refuse (the first attribute call over a
+ * shown cursor), the first write after DC's MPC lock is refused. End: false when a write or DMUB command was refused (the call aborted; the
+ * MPC lock and both enables put back); *writes the call's, *dmub a DMUB refusal */
+void trace_cursor_begin(uint64 mc_base, bool quiet, bool refuse);
 bool trace_cursor_end(uint32* writes, bool* dmub);
 /* the cursor surface is forgotten (reset, lost): an enable needs a new address first */
 void trace_cursor_forget(void);

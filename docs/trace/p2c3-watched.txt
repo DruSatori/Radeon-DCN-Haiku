@@ -1,0 +1,164 @@
+# P2c.3 watched checks a-d on haiku780 (2026-11-24), radeon_dcn 0.3.0~p2c3-1, settings hw_cursor dev, radeon_dcn.accelerant, 1920x1080@60. All radeon_dcn syslog lines from the first cursor command on, verbatim (KERN: prefix cut).
+radeon_dcn: cursor cross: No error
+radeon_dcn: cursor cross: read-back ADDRESS 0x80_03800000 SIZE 0x00210021 CONTROL 0x03000204 CNVC 0x000000a4 POSITION 0x00000000 HOT_SPOT 0x00100010 LOCK 0x0 (want buffer A 0x8003800000, 33x33, mode 2, enable 0, at 0,0 hot 16,16): verify PASS
+radeon_dcn: cursor cross: shape 33x33 hot 16,16 in buffer A at 0,0, hidden; 5 writes; refused 0, DMUB 0, underflow 0x0 (before 0x0), lit snapshot differs 0 (before 0): PASS
+radeon_dcn: retrace poller: t+540 s: 3601 frames, 60.000 fps, period mean 16666529 ns, per edge 16466..16735 us, missed 0, wakeups 0; underflow OTG 0 HUBP 0 (sticky); CPU 0.0848 %: ok
+radeon_dcn: retrace poller: total 32408 frames, period mean 16666556 ns, missed 0; windows 9, bad 0: PASS
+radeon_dcn: cursor at 0 0: No error
+radeon_dcn: cursor at 0 0: read-back ADDRESS 0x80_03800000 SIZE 0x00210021 CONTROL 0x03000205 CNVC 0x000000a5 POSITION 0x00000000 HOT_SPOT 0x00100010 LOCK 0x0 (want buffer A 0x8003800000, 33x33, mode 2, enable 1, at 0,0 hot 16,16): verify PASS
+radeon_dcn: cursor at 0 0: shape 33x33 hot 16,16 in buffer A at 0,0, shown; 7 writes; refused 0, DMUB 0, underflow 0x0 (before 0x0), lit snapshot differs 0 (before 0): PASS
+radeon_dcn: cursor at 1919 1079: No error
+radeon_dcn: cursor at 1919 1079: read-back ADDRESS 0x80_03800000 SIZE 0x00210021 CONTROL 0x03000205 CNVC 0x000000a5 POSITION 0x077f0437 HOT_SPOT 0x00100010 LOCK 0x0 (want buffer A 0x8003800000, 33x33, mode 2, enable 1, at 1919,1079 hot 16,16): verify PASS
+radeon_dcn: cursor at 1919 1079: shape 33x33 hot 16,16 in buffer A at 1919,1079, shown; 5 writes; refused 0, DMUB 0, underflow 0x0 (before 0x0), lit snapshot differs 0 (before 0): PASS
+radeon_dcn: cursor hide: No error
+radeon_dcn: cursor hide: read-back ADDRESS 0x80_03800000 SIZE 0x00210021 CONTROL 0x03000204 CNVC 0x000000a4 POSITION 0x077f0437 HOT_SPOT 0x00100010 LOCK 0x0 (want buffer A 0x8003800000, 33x33, mode 2, enable 0, at 1919,1079 hot 16,16): verify PASS
+radeon_dcn: cursor hide: shape 33x33 hot 16,16 in buffer A at 1919,1079, hidden; 7 writes; refused 0, DMUB 0, underflow 0x0 (before 0x0), lit snapshot differs 0 (before 0): PASS
+radeon_dcn: retrace poller: t+600 s: 3601 frames, 60.000 fps, period mean 16666605 ns, per edge 16466..16742 us, missed 0, wakeups 0; underflow OTG 0 HUBP 0 (sticky); CPU 0.0852 %: ok
+radeon_dcn: retrace poller: total 36009 frames, period mean 16666561 ns, missed 0; windows 10, bad 0: PASS
+radeon_dcn: cursor shape 64: No error
+radeon_dcn: cursor shape 64: read-back ADDRESS 0x80_03840000 SIZE 0x00400040 CONTROL 0x03000204 CNVC 0x000000a4 POSITION 0x077f0437 HOT_SPOT 0x00000000 LOCK 0x0 (want buffer B 0x8003840000, 64x64, mode 2, enable 0, at 1919,1079 hot 0,0): verify PASS
+radeon_dcn: cursor shape 64: shape 64x64 hot 0,0 in buffer B at 1919,1079, hidden; 5 writes; refused 0, DMUB 0, underflow 0x0 (before 0x0), lit snapshot differs 0 (before 0): PASS
+radeon_dcn: cursor at 960 540: No error
+radeon_dcn: cursor at 960 540: read-back ADDRESS 0x80_03840000 SIZE 0x00400040 CONTROL 0x03000205 CNVC 0x000000a5 POSITION 0x03c0021c HOT_SPOT 0x00000000 LOCK 0x0 (want buffer B 0x8003840000, 64x64, mode 2, enable 1, at 960,540 hot 0,0): verify PASS
+radeon_dcn: cursor at 960 540: shape 64x64 hot 0,0 in buffer B at 960,540, shown; 7 writes; refused 0, DMUB 0, underflow 0x0 (before 0x0), lit snapshot differs 0 (before 0): PASS
+radeon_dcn: cursor at -32 540: No error
+radeon_dcn: cursor at -32 540: read-back ADDRESS 0x80_03840000 SIZE 0x00400040 CONTROL 0x03000205 CNVC 0x000000a5 POSITION 0x0000021c HOT_SPOT 0x00200000 LOCK 0x0 (want buffer B 0x8003840000, 64x64, mode 2, enable 1, at -32,540 hot 0,0): verify PASS
+radeon_dcn: cursor at -32 540: shape 64x64 hot 0,0 in buffer B at -32,540, shown; 5 writes; refused 0, DMUB 0, underflow 0x0 (before 0x0), lit snapshot differs 0 (before 0): PASS
+radeon_dcn: cursor at -64 540: No error
+radeon_dcn: cursor at -64 540: read-back ADDRESS 0x80_03840000 SIZE 0x00400040 CONTROL 0x03000204 CNVC 0x000000a4 POSITION 0x0000021c HOT_SPOT 0x00400000 LOCK 0x0 (want buffer B 0x8003840000, 64x64, mode 2, enable 0, at -64,540 hot 0,0): verify PASS
+radeon_dcn: cursor at -64 540: shape 64x64 hot 0,0 in buffer B at -64,540, shown; 7 writes; refused 0, DMUB 0, underflow 0x0 (before 0x0), lit snapshot differs 0 (before 0): PASS
+radeon_dcn: cursor at 1888 540: No error
+radeon_dcn: cursor at 1888 540: read-back ADDRESS 0x80_03840000 SIZE 0x00400040 CONTROL 0x03000205 CNVC 0x000000a5 POSITION 0x0760021c HOT_SPOT 0x00000000 LOCK 0x0 (want buffer B 0x8003840000, 64x64, mode 2, enable 1, at 1888,540 hot 0,0): verify PASS
+radeon_dcn: cursor at 1888 540: shape 64x64 hot 0,0 in buffer B at 1888,540, shown; 7 writes; refused 0, DMUB 0, underflow 0x0 (before 0x0), lit snapshot differs 0 (before 0): PASS
+radeon_dcn: cursor at 1920 540: No error
+radeon_dcn: cursor at 1920 540: read-back ADDRESS 0x80_03840000 SIZE 0x00400040 CONTROL 0x03000204 CNVC 0x000000a4 POSITION 0x0780021c HOT_SPOT 0x00000000 LOCK 0x0 (want buffer B 0x8003840000, 64x64, mode 2, enable 0, at 1920,540 hot 0,0): verify PASS
+radeon_dcn: cursor at 1920 540: shape 64x64 hot 0,0 in buffer B at 1920,540, shown; 7 writes; refused 0, DMUB 0, underflow 0x0 (before 0x0), lit snapshot differs 0 (before 0): PASS
+radeon_dcn: cursor at 960 -32: No error
+radeon_dcn: cursor at 960 -32: read-back ADDRESS 0x80_03840000 SIZE 0x00400040 CONTROL 0x03000205 CNVC 0x000000a5 POSITION 0x03c00000 HOT_SPOT 0x00000020 LOCK 0x0 (want buffer B 0x8003840000, 64x64, mode 2, enable 1, at 960,-32 hot 0,0): verify PASS
+radeon_dcn: cursor at 960 -32: shape 64x64 hot 0,0 in buffer B at 960,-32, shown; 7 writes; refused 0, DMUB 0, underflow 0x0 (before 0x0), lit snapshot differs 0 (before 0): PASS
+radeon_dcn: cursor at 960 -64: No error
+radeon_dcn: cursor at 960 -64: read-back ADDRESS 0x80_03840000 SIZE 0x00400040 CONTROL 0x03000204 CNVC 0x000000a4 POSITION 0x03c00000 HOT_SPOT 0x00000040 LOCK 0x0 (want buffer B 0x8003840000, 64x64, mode 2, enable 0, at 960,-64 hot 0,0): verify PASS
+radeon_dcn: cursor at 960 -64: shape 64x64 hot 0,0 in buffer B at 960,-64, shown; 7 writes; refused 0, DMUB 0, underflow 0x0 (before 0x0), lit snapshot differs 0 (before 0): PASS
+radeon_dcn: cursor at 960 1048: No error
+radeon_dcn: cursor at 960 1048: read-back ADDRESS 0x80_03840000 SIZE 0x00400040 CONTROL 0x03000205 CNVC 0x000000a5 POSITION 0x03c00418 HOT_SPOT 0x00000000 LOCK 0x0 (want buffer B 0x8003840000, 64x64, mode 2, enable 1, at 960,1048 hot 0,0): verify PASS
+radeon_dcn: cursor at 960 1048: shape 64x64 hot 0,0 in buffer B at 960,1048, shown; 7 writes; refused 0, DMUB 0, underflow 0x0 (before 0x0), lit snapshot differs 0 (before 0): PASS
+radeon_dcn: cursor at 960 1080: No error
+radeon_dcn: cursor at 960 1080: read-back ADDRESS 0x80_03840000 SIZE 0x00400040 CONTROL 0x03000204 CNVC 0x000000a4 POSITION 0x03c00438 HOT_SPOT 0x00000000 LOCK 0x0 (want buffer B 0x8003840000, 64x64, mode 2, enable 0, at 960,1080 hot 0,0): verify PASS
+radeon_dcn: cursor at 960 1080: shape 64x64 hot 0,0 in buffer B at 960,1080, shown; 7 writes; refused 0, DMUB 0, underflow 0x0 (before 0x0), lit snapshot differs 0 (before 0): PASS
+radeon_dcn: cursor at -128 -128: No error
+radeon_dcn: cursor at -128 -128: read-back ADDRESS 0x80_03840000 SIZE 0x00400040 CONTROL 0x03000204 CNVC 0x000000a4 POSITION 0x00000000 HOT_SPOT 0x00800080 LOCK 0x0 (want buffer B 0x8003840000, 64x64, mode 2, enable 0, at -128,-128 hot 0,0): verify PASS
+radeon_dcn: cursor at -128 -128: shape 64x64 hot 0,0 in buffer B at -128,-128, shown; 5 writes; refused 0, DMUB 0, underflow 0x0 (before 0x0), lit snapshot differs 0 (before 0): PASS
+radeon_dcn: cursor hide: No error
+radeon_dcn: cursor hide: read-back ADDRESS 0x80_03840000 SIZE 0x00400040 CONTROL 0x03000204 CNVC 0x000000a4 POSITION 0x00000000 HOT_SPOT 0x00800080 LOCK 0x0 (want buffer B 0x8003840000, 64x64, mode 2, enable 0, at -128,-128 hot 0,0): verify PASS
+radeon_dcn: cursor hide: shape 64x64 hot 0,0 in buffer B at -128,-128, hidden; 5 writes; refused 0, DMUB 0, underflow 0x0 (before 0x0), lit snapshot differs 0 (before 0): PASS
+radeon_dcn: --- cursor flip 60 Hz 20 s: head 0 at 1920x1080; before: underflow optc 0 hubp 0 (raw 0x13e28=0x00000000, 0xeacc=0x000e0400), lit snapshot differs 0, poller missed 0, writes dropped 0, DC live allocations 179 (areas 7)
+radeon_dcn: cursor flip: start: read-back ADDRESS 0x80_03800000 SIZE 0x00400040 CONTROL 0x03000205 CNVC 0x000000a5 POSITION 0x03c0021c HOT_SPOT 0x00000000 LOCK 0x0 (want buffer A 0x8003800000, 64x64, mode 2, enable 1, at 960,540 hot 0,0): verify PASS
+radeon_dcn: cursor flip 20: No error
+radeon_dcn: cursor flip: read-back ADDRESS 0x80_03800000 SIZE 0x00400040 CONTROL 0x03000204 CNVC 0x000000a4 POSITION 0x0240003c HOT_SPOT 0x00000000 LOCK 0x0 (want buffer A 0x8003800000, 64x64, mode 2, enable 0, at 576,60 hot 0,0): verify PASS
+radeon_dcn: cursor flip 60 Hz 20 s: ended by the clock; moves 1200 in 19983 ms (60.0/s), late 0, skipped busy 0; flips 200 (slowest 75 us); writes per move 5..5; hidden -> No error
+radeon_dcn: cursor flip 60 Hz: per move us p50 21 p90 22 p99 25 max 64 (n 1200, over 2047 us 0); buckets <25:1162 <50:37 <100:1 <200:0 <500:0 <1000:0 <2000:0 >=2000:0; budget p99 <= 200 us and max <= 2000 us: met
+radeon_dcn: cursor flip 60 Hz: refused 0, writes dropped 0, DMUB 0; underflow optc 0 hubp 0 (raw 0x13e28=0x00000000, 0xeacc=0x000f0400) (before 0x0); poller missed 0; lit snapshot differs 0 (before 0); DC live allocations 179 (areas 7); verify PASS: PASS
+radeon_dcn: --- cursor on 30: head 0 at 1920x1080; before: underflow optc 0 hubp 0 (raw 0x13e28=0x00000000, 0xeacc=0x000f0408), lit snapshot differs 0, poller missed 0, writes dropped 0; CURSOR_MEM_PWR_STATUS 0x00000000 (R8, before the first enable)
+radeon_dcn: cursor on: shape 64x64 in buffer B, at 960,540 -> No error; attribute call 17 writes, position call 5
+radeon_dcn: cursor on: first enable: read-back ADDRESS 0x80_03840000 SIZE 0x00400040 CONTROL 0x03000205 CNVC 0x000000a5 POSITION 0x03c0021c HOT_SPOT 0x00000000 LOCK 0x0 (want buffer B 0x8003840000, 64x64, mode 2, enable 1, at 960,540 hot 0,0): verify PASS
+radeon_dcn: cursor on: after the first enable: CURSOR_MEM_PWR_STATUS 0x00000000 (R8)
+radeon_dcn: cursor on 30: No error
+radeon_dcn: cursor on: move 10: read-back ADDRESS 0x80_03840000 SIZE 0x00400040 CONTROL 0x03000205 CNVC 0x000000a5 POSITION 0x00000000 HOT_SPOT 0x00000000 LOCK 0x0 (want buffer B 0x8003840000, 64x64, mode 2, enable 1, at 0,0 hot 0,0): verify PASS
+radeon_dcn: cursor on: at top-left 0,0: move No error, 5 writes, verify PASS
+radeon_dcn: cursor on: move 20: read-back ADDRESS 0x80_03840000 SIZE 0x00400040 CONTROL 0x03000205 CNVC 0x000000a5 POSITION 0x03a00000 HOT_SPOT 0x00000000 LOCK 0x0 (want buffer B 0x8003840000, 64x64, mode 2, enable 1, at 928,0 hot 0,0): verify PASS
+radeon_dcn: cursor on: at top 928,0: move No error, 5 writes, verify PASS
+radeon_dcn: cursor on: move 30: read-back ADDRESS 0x80_03840000 SIZE 0x00400040 CONTROL 0x03000205 CNVC 0x000000a5 POSITION 0x07400000 HOT_SPOT 0x00000000 LOCK 0x0 (want buffer B 0x8003840000, 64x64, mode 2, enable 1, at 1856,0 hot 0,0): verify PASS
+radeon_dcn: cursor on: at top-right 1856,0: move No error, 5 writes, verify PASS
+radeon_dcn: cursor on: move 40: read-back ADDRESS 0x80_03840000 SIZE 0x00400040 CONTROL 0x03000205 CNVC 0x000000a5 POSITION 0x074001fc HOT_SPOT 0x00000000 LOCK 0x0 (want buffer B 0x8003840000, 64x64, mode 2, enable 1, at 1856,508 hot 0,0): verify PASS
+radeon_dcn: cursor on: at right 1856,508: move No error, 5 writes, verify PASS
+radeon_dcn: cursor on: move 50: read-back ADDRESS 0x80_03840000 SIZE 0x00400040 CONTROL 0x03000205 CNVC 0x000000a5 POSITION 0x074003f8 HOT_SPOT 0x00000000 LOCK 0x0 (want buffer B 0x8003840000, 64x64, mode 2, enable 1, at 1856,1016 hot 0,0): verify PASS
+radeon_dcn: cursor on: at bottom-right 1856,1016: move No error, 5 writes, verify PASS
+radeon_dcn: cursor on: move 60: read-back ADDRESS 0x80_03840000 SIZE 0x00400040 CONTROL 0x03000205 CNVC 0x000000a5 POSITION 0x03a003f8 HOT_SPOT 0x00000000 LOCK 0x0 (want buffer B 0x8003840000, 64x64, mode 2, enable 1, at 928,1016 hot 0,0): verify PASS
+radeon_dcn: cursor on: at bottom 928,1016: move No error, 5 writes, verify PASS
+radeon_dcn: cursor on: move 70: read-back ADDRESS 0x80_03840000 SIZE 0x00400040 CONTROL 0x03000205 CNVC 0x000000a5 POSITION 0x000003f8 HOT_SPOT 0x00000000 LOCK 0x0 (want buffer B 0x8003840000, 64x64, mode 2, enable 1, at 0,1016 hot 0,0): verify PASS
+radeon_dcn: cursor on: at bottom-left 0,1016: move No error, 5 writes, verify PASS
+radeon_dcn: cursor on: move 80: read-back ADDRESS 0x80_03840000 SIZE 0x00400040 CONTROL 0x03000205 CNVC 0x000000a5 POSITION 0x000001fc HOT_SPOT 0x00000000 LOCK 0x0 (want buffer B 0x8003840000, 64x64, mode 2, enable 1, at 0,508 hot 0,0): verify PASS
+radeon_dcn: cursor on: at left 0,508: move No error, 5 writes, verify PASS
+radeon_dcn: cursor on: move 90: read-back ADDRESS 0x80_03840000 SIZE 0x00400040 CONTROL 0x03000205 CNVC 0x000000a5 POSITION 0x00000000 HOT_SPOT 0x00000000 LOCK 0x0 (want buffer B 0x8003840000, 64x64, mode 2, enable 1, at 0,0 hot 0,0): verify PASS
+radeon_dcn: cursor on: at top-left 0,0: move No error, 5 writes, verify PASS
+radeon_dcn: cursor on: move 100: read-back ADDRESS 0x80_03840000 SIZE 0x00400040 CONTROL 0x03000205 CNVC 0x000000a5 POSITION 0x03a00000 HOT_SPOT 0x00000000 LOCK 0x0 (want buffer B 0x8003840000, 64x64, mode 2, enable 1, at 928,0 hot 0,0): verify PASS
+radeon_dcn: cursor on: at top 928,0: move No error, 5 writes, verify PASS
+radeon_dcn: cursor on: move 110: read-back ADDRESS 0x80_03840000 SIZE 0x00400040 CONTROL 0x03000205 CNVC 0x000000a5 POSITION 0x07400000 HOT_SPOT 0x00000000 LOCK 0x0 (want buffer B 0x8003840000, 64x64, mode 2, enable 1, at 1856,0 hot 0,0): verify PASS
+radeon_dcn: cursor on: at top-right 1856,0: move No error, 5 writes, verify PASS
+radeon_dcn: cursor on: move 120: read-back ADDRESS 0x80_03840000 SIZE 0x00400040 CONTROL 0x03000205 CNVC 0x000000a5 POSITION 0x074001fc HOT_SPOT 0x00000000 LOCK 0x0 (want buffer B 0x8003840000, 64x64, mode 2, enable 1, at 1856,508 hot 0,0): verify PASS
+radeon_dcn: cursor on: at right 1856,508: move No error, 5 writes, verify PASS
+radeon_dcn: cursor on: move 130: read-back ADDRESS 0x80_03840000 SIZE 0x00400040 CONTROL 0x03000205 CNVC 0x000000a5 POSITION 0x074003f8 HOT_SPOT 0x00000000 LOCK 0x0 (want buffer B 0x8003840000, 64x64, mode 2, enable 1, at 1856,1016 hot 0,0): verify PASS
+radeon_dcn: cursor on: at bottom-right 1856,1016: move No error, 5 writes, verify PASS
+radeon_dcn: cursor on: move 140: read-back ADDRESS 0x80_03840000 SIZE 0x00400040 CONTROL 0x03000205 CNVC 0x000000a5 POSITION 0x03a003f8 HOT_SPOT 0x00000000 LOCK 0x0 (want buffer B 0x8003840000, 64x64, mode 2, enable 1, at 928,1016 hot 0,0): verify PASS
+radeon_dcn: cursor on: at bottom 928,1016: move No error, 5 writes, verify PASS
+radeon_dcn: cursor on: move 150: read-back ADDRESS 0x80_03840000 SIZE 0x00400040 CONTROL 0x03000205 CNVC 0x000000a5 POSITION 0x000003f8 HOT_SPOT 0x00000000 LOCK 0x0 (want buffer B 0x8003840000, 64x64, mode 2, enable 1, at 0,1016 hot 0,0): verify PASS
+radeon_dcn: cursor on: at bottom-left 0,1016: move No error, 5 writes, verify PASS
+radeon_dcn: cursor on: move 160: read-back ADDRESS 0x80_03840000 SIZE 0x00400040 CONTROL 0x03000205 CNVC 0x000000a5 POSITION 0x000001fc HOT_SPOT 0x00000000 LOCK 0x0 (want buffer B 0x8003840000, 64x64, mode 2, enable 1, at 0,508 hot 0,0): verify PASS
+radeon_dcn: cursor on: at left 0,508: move No error, 5 writes, verify PASS
+radeon_dcn: cursor on: move 170: read-back ADDRESS 0x80_03840000 SIZE 0x00400040 CONTROL 0x03000205 CNVC 0x000000a5 POSITION 0x00000000 HOT_SPOT 0x00000000 LOCK 0x0 (want buffer B 0x8003840000, 64x64, mode 2, enable 1, at 0,0 hot 0,0): verify PASS
+radeon_dcn: cursor on: at top-left 0,0: move No error, 5 writes, verify PASS
+radeon_dcn: cursor on: move 180: read-back ADDRESS 0x80_03840000 SIZE 0x00400040 CONTROL 0x03000205 CNVC 0x000000a5 POSITION 0x03a00000 HOT_SPOT 0x00000000 LOCK 0x0 (want buffer B 0x8003840000, 64x64, mode 2, enable 1, at 928,0 hot 0,0): verify PASS
+radeon_dcn: cursor on: at top 928,0: move No error, 5 writes, verify PASS
+radeon_dcn: cursor on: move 190: read-back ADDRESS 0x80_03840000 SIZE 0x00400040 CONTROL 0x03000205 CNVC 0x000000a5 POSITION 0x07400000 HOT_SPOT 0x00000000 LOCK 0x0 (want buffer B 0x8003840000, 64x64, mode 2, enable 1, at 1856,0 hot 0,0): verify PASS
+radeon_dcn: cursor on: at top-right 1856,0: move No error, 5 writes, verify PASS
+radeon_dcn: cursor on: move 200: read-back ADDRESS 0x80_03840000 SIZE 0x00400040 CONTROL 0x03000205 CNVC 0x000000a5 POSITION 0x074001fc HOT_SPOT 0x00000000 LOCK 0x0 (want buffer B 0x8003840000, 64x64, mode 2, enable 1, at 1856,508 hot 0,0): verify PASS
+radeon_dcn: cursor on: at right 1856,508: move No error, 5 writes, verify PASS
+radeon_dcn: cursor on: move 210: read-back ADDRESS 0x80_03840000 SIZE 0x00400040 CONTROL 0x03000205 CNVC 0x000000a5 POSITION 0x074003f8 HOT_SPOT 0x00000000 LOCK 0x0 (want buffer B 0x8003840000, 64x64, mode 2, enable 1, at 1856,1016 hot 0,0): verify PASS
+radeon_dcn: cursor on: at bottom-right 1856,1016: move No error, 5 writes, verify PASS
+radeon_dcn: cursor on: move 220: read-back ADDRESS 0x80_03840000 SIZE 0x00400040 CONTROL 0x03000205 CNVC 0x000000a5 POSITION 0x03a003f8 HOT_SPOT 0x00000000 LOCK 0x0 (want buffer B 0x8003840000, 64x64, mode 2, enable 1, at 928,1016 hot 0,0): verify PASS
+radeon_dcn: cursor on: at bottom 928,1016: move No error, 5 writes, verify PASS
+radeon_dcn: cursor on: off: read-back ADDRESS 0x80_03840000 SIZE 0x00400040 CONTROL 0x03000204 CNVC 0x000000a4 POSITION 0x017303f8 HOT_SPOT 0x00000000 LOCK 0x0 (want buffer B 0x8003840000, 64x64, mode 2, enable 0, at 371,1016 hot 0,0): verify PASS
+radeon_dcn: cursor on: off by the dead-man -> No error (7 writes); moves 226 (writes per move 5..5), skipped busy 0, verify failures 0; refused 0, writes dropped 0, DMUB 0; underflow optc 0 hubp 0 (raw 0x13e28=0x00000000, 0xeacc=0x000f0400) (before 0x0); poller missed 0; lit snapshot differs 0 (before 0); CURSOR_MEM_PWR_STATUS 0x00000000: PASS
+radeon_dcn: --- cursor on 30: head 0 at 1920x1080; before: underflow optc 0 hubp 0 (raw 0x13e28=0x00000000, 0xeacc=0x000f0408), lit snapshot differs 0, poller missed 0, writes dropped 0; CURSOR_MEM_PWR_STATUS 0x00000000 (R8, before the first enable)
+radeon_dcn: cursor on: shape 64x64 in buffer A, at 960,540 -> No error; attribute call 10 writes, position call 7
+radeon_dcn: cursor on: first enable: read-back ADDRESS 0x80_03800000 SIZE 0x00400040 CONTROL 0x03000205 CNVC 0x000000a5 POSITION 0x03c0021c HOT_SPOT 0x00000000 LOCK 0x0 (want buffer A 0x8003800000, 64x64, mode 2, enable 1, at 960,540 hot 0,0): verify PASS
+radeon_dcn: cursor on: after the first enable: CURSOR_MEM_PWR_STATUS 0x00000000 (R8)
+radeon_dcn: cursor on 30: No error
+radeon_dcn: cursor on: move 10: read-back ADDRESS 0x80_03800000 SIZE 0x00400040 CONTROL 0x03000205 CNVC 0x000000a5 POSITION 0x00000000 HOT_SPOT 0x00000000 LOCK 0x0 (want buffer A 0x8003800000, 64x64, mode 2, enable 1, at 0,0 hot 0,0): verify PASS
+radeon_dcn: cursor on: at top-left 0,0: move No error, 5 writes, verify PASS
+radeon_dcn: cursor on: move 20: read-back ADDRESS 0x80_03800000 SIZE 0x00400040 CONTROL 0x03000205 CNVC 0x000000a5 POSITION 0x03a00000 HOT_SPOT 0x00000000 LOCK 0x0 (want buffer A 0x8003800000, 64x64, mode 2, enable 1, at 928,0 hot 0,0): verify PASS
+radeon_dcn: cursor on: at top 928,0: move No error, 5 writes, verify PASS
+radeon_dcn: cursor on: move 30: read-back ADDRESS 0x80_03800000 SIZE 0x00400040 CONTROL 0x03000205 CNVC 0x000000a5 POSITION 0x07400000 HOT_SPOT 0x00000000 LOCK 0x0 (want buffer A 0x8003800000, 64x64, mode 2, enable 1, at 1856,0 hot 0,0): verify PASS
+radeon_dcn: cursor on: at top-right 1856,0: move No error, 5 writes, verify PASS
+radeon_dcn: cursor on: move 40: read-back ADDRESS 0x80_03800000 SIZE 0x00400040 CONTROL 0x03000205 CNVC 0x000000a5 POSITION 0x074001fc HOT_SPOT 0x00000000 LOCK 0x0 (want buffer A 0x8003800000, 64x64, mode 2, enable 1, at 1856,508 hot 0,0): verify PASS
+radeon_dcn: cursor on: at right 1856,508: move No error, 5 writes, verify PASS
+radeon_dcn: cursor on: move 50: read-back ADDRESS 0x80_03800000 SIZE 0x00400040 CONTROL 0x03000205 CNVC 0x000000a5 POSITION 0x074003f8 HOT_SPOT 0x00000000 LOCK 0x0 (want buffer A 0x8003800000, 64x64, mode 2, enable 1, at 1856,1016 hot 0,0): verify PASS
+radeon_dcn: cursor on: at bottom-right 1856,1016: move No error, 5 writes, verify PASS
+radeon_dcn: cursor on: move 60: read-back ADDRESS 0x80_03800000 SIZE 0x00400040 CONTROL 0x03000205 CNVC 0x000000a5 POSITION 0x03a003f8 HOT_SPOT 0x00000000 LOCK 0x0 (want buffer A 0x8003800000, 64x64, mode 2, enable 1, at 928,1016 hot 0,0): verify PASS
+radeon_dcn: cursor on: at bottom 928,1016: move No error, 5 writes, verify PASS
+radeon_dcn: cursor on: move 70: read-back ADDRESS 0x80_03800000 SIZE 0x00400040 CONTROL 0x03000205 CNVC 0x000000a5 POSITION 0x000003f8 HOT_SPOT 0x00000000 LOCK 0x0 (want buffer A 0x8003800000, 64x64, mode 2, enable 1, at 0,1016 hot 0,0): verify PASS
+radeon_dcn: cursor on: at bottom-left 0,1016: move No error, 5 writes, verify PASS
+radeon_dcn: cursor on: move 80: read-back ADDRESS 0x80_03800000 SIZE 0x00400040 CONTROL 0x03000205 CNVC 0x000000a5 POSITION 0x000001fc HOT_SPOT 0x00000000 LOCK 0x0 (want buffer A 0x8003800000, 64x64, mode 2, enable 1, at 0,508 hot 0,0): verify PASS
+radeon_dcn: cursor on: at left 0,508: move No error, 5 writes, verify PASS
+radeon_dcn: cursor on: move 90: read-back ADDRESS 0x80_03800000 SIZE 0x00400040 CONTROL 0x03000205 CNVC 0x000000a5 POSITION 0x00000000 HOT_SPOT 0x00000000 LOCK 0x0 (want buffer A 0x8003800000, 64x64, mode 2, enable 1, at 0,0 hot 0,0): verify PASS
+radeon_dcn: cursor on: at top-left 0,0: move No error, 5 writes, verify PASS
+radeon_dcn: cursor on: move 100: read-back ADDRESS 0x80_03800000 SIZE 0x00400040 CONTROL 0x03000205 CNVC 0x000000a5 POSITION 0x03a00000 HOT_SPOT 0x00000000 LOCK 0x0 (want buffer A 0x8003800000, 64x64, mode 2, enable 1, at 928,0 hot 0,0): verify PASS
+radeon_dcn: cursor on: at top 928,0: move No error, 5 writes, verify PASS
+radeon_dcn: cursor on: move 110: read-back ADDRESS 0x80_03800000 SIZE 0x00400040 CONTROL 0x03000205 CNVC 0x000000a5 POSITION 0x07400000 HOT_SPOT 0x00000000 LOCK 0x0 (want buffer A 0x8003800000, 64x64, mode 2, enable 1, at 1856,0 hot 0,0): verify PASS
+radeon_dcn: cursor on: at top-right 1856,0: move No error, 5 writes, verify PASS
+radeon_dcn: cursor on: move 120: read-back ADDRESS 0x80_03800000 SIZE 0x00400040 CONTROL 0x03000205 CNVC 0x000000a5 POSITION 0x074001fc HOT_SPOT 0x00000000 LOCK 0x0 (want buffer A 0x8003800000, 64x64, mode 2, enable 1, at 1856,508 hot 0,0): verify PASS
+radeon_dcn: cursor on: at right 1856,508: move No error, 5 writes, verify PASS
+radeon_dcn: cursor on: move 130: read-back ADDRESS 0x80_03800000 SIZE 0x00400040 CONTROL 0x03000205 CNVC 0x000000a5 POSITION 0x074003f8 HOT_SPOT 0x00000000 LOCK 0x0 (want buffer A 0x8003800000, 64x64, mode 2, enable 1, at 1856,1016 hot 0,0): verify PASS
+radeon_dcn: cursor on: at bottom-right 1856,1016: move No error, 5 writes, verify PASS
+radeon_dcn: cursor on: move 140: read-back ADDRESS 0x80_03800000 SIZE 0x00400040 CONTROL 0x03000205 CNVC 0x000000a5 POSITION 0x03a003f8 HOT_SPOT 0x00000000 LOCK 0x0 (want buffer A 0x8003800000, 64x64, mode 2, enable 1, at 928,1016 hot 0,0): verify PASS
+radeon_dcn: cursor on: at bottom 928,1016: move No error, 5 writes, verify PASS
+radeon_dcn: cursor on: move 150: read-back ADDRESS 0x80_03800000 SIZE 0x00400040 CONTROL 0x03000205 CNVC 0x000000a5 POSITION 0x000003f8 HOT_SPOT 0x00000000 LOCK 0x0 (want buffer A 0x8003800000, 64x64, mode 2, enable 1, at 0,1016 hot 0,0): verify PASS
+radeon_dcn: cursor on: at bottom-left 0,1016: move No error, 5 writes, verify PASS
+radeon_dcn: cursor on: move 160: read-back ADDRESS 0x80_03800000 SIZE 0x00400040 CONTROL 0x03000205 CNVC 0x000000a5 POSITION 0x000001fc HOT_SPOT 0x00000000 LOCK 0x0 (want buffer A 0x8003800000, 64x64, mode 2, enable 1, at 0,508 hot 0,0): verify PASS
+radeon_dcn: cursor on: at left 0,508: move No error, 5 writes, verify PASS
+radeon_dcn: cursor on: move 170: read-back ADDRESS 0x80_03800000 SIZE 0x00400040 CONTROL 0x03000205 CNVC 0x000000a5 POSITION 0x00000000 HOT_SPOT 0x00000000 LOCK 0x0 (want buffer A 0x8003800000, 64x64, mode 2, enable 1, at 0,0 hot 0,0): verify PASS
+radeon_dcn: cursor on: at top-left 0,0: move No error, 5 writes, verify PASS
+radeon_dcn: cursor on: move 180: read-back ADDRESS 0x80_03800000 SIZE 0x00400040 CONTROL 0x03000205 CNVC 0x000000a5 POSITION 0x03a00000 HOT_SPOT 0x00000000 LOCK 0x0 (want buffer A 0x8003800000, 64x64, mode 2, enable 1, at 928,0 hot 0,0): verify PASS
+radeon_dcn: cursor on: at top 928,0: move No error, 5 writes, verify PASS
+radeon_dcn: cursor on: move 190: read-back ADDRESS 0x80_03800000 SIZE 0x00400040 CONTROL 0x03000205 CNVC 0x000000a5 POSITION 0x07400000 HOT_SPOT 0x00000000 LOCK 0x0 (want buffer A 0x8003800000, 64x64, mode 2, enable 1, at 1856,0 hot 0,0): verify PASS
+radeon_dcn: cursor on: at top-right 1856,0: move No error, 5 writes, verify PASS
+radeon_dcn: cursor on: move 200: read-back ADDRESS 0x80_03800000 SIZE 0x00400040 CONTROL 0x03000205 CNVC 0x000000a5 POSITION 0x074001fc HOT_SPOT 0x00000000 LOCK 0x0 (want buffer A 0x8003800000, 64x64, mode 2, enable 1, at 1856,508 hot 0,0): verify PASS
+radeon_dcn: cursor on: at right 1856,508: move No error, 5 writes, verify PASS
+radeon_dcn: cursor on: move 210: read-back ADDRESS 0x80_03800000 SIZE 0x00400040 CONTROL 0x03000205 CNVC 0x000000a5 POSITION 0x074003f8 HOT_SPOT 0x00000000 LOCK 0x0 (want buffer A 0x8003800000, 64x64, mode 2, enable 1, at 1856,1016 hot 0,0): verify PASS
+radeon_dcn: cursor on: at bottom-right 1856,1016: move No error, 5 writes, verify PASS
+radeon_dcn: cursor on: move 220: read-back ADDRESS 0x80_03800000 SIZE 0x00400040 CONTROL 0x03000205 CNVC 0x000000a5 POSITION 0x03a003f8 HOT_SPOT 0x00000000 LOCK 0x0 (want buffer A 0x8003800000, 64x64, mode 2, enable 1, at 928,1016 hot 0,0): verify PASS
+radeon_dcn: cursor on: at bottom 928,1016: move No error, 5 writes, verify PASS
+radeon_dcn: cursor on: off: read-back ADDRESS 0x80_03800000 SIZE 0x00400040 CONTROL 0x03000204 CNVC 0x000000a4 POSITION 0x017303f8 HOT_SPOT 0x00000000 LOCK 0x0 (want buffer A 0x8003800000, 64x64, mode 2, enable 0, at 371,1016 hot 0,0): verify PASS
+radeon_dcn: cursor on: off by the dead-man -> No error (7 writes); moves 226 (writes per move 5..5), skipped busy 0, verify failures 0; refused 0, writes dropped 0, DMUB 0; underflow optc 0 hubp 0 (raw 0x13e28=0x00000000, 0xeacc=0x000f0400) (before 0x0); poller missed 0; lit snapshot differs 0 (before 0); CURSOR_MEM_PWR_STATUS 0x00000000: PASS
+radeon_dcn: retrace poller: t+1200 s: 36001 frames, 60.000 fps, period mean 16666559 ns, per edge 16451..16767 us, missed 0, wakeups 0; underflow OTG 0 HUBP 0 (sticky); CPU 0.0805 %: ok
+radeon_dcn: retrace poller: total 72010 frames, period mean 16666560 ns, missed 0; windows 11, bad 0: PASS

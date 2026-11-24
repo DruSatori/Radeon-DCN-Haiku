@@ -443,6 +443,8 @@ static struct {
 	area_id area;
 	uint32* map;		/* the two buffers, write-combined (decision 5) */
 } sCur = { .buf = -1, .area = -1 };
+/* P2c.6: every position call this boot (accelerant and dev moves, shows, hides), for cursor stats */
+static struct rdcn_hist sCurPosHist;
 
 static status_t
 bringup_run(struct bringup* b)
@@ -2741,6 +2743,8 @@ cur_call(bool attr, int buf, bool show)
 	sCur.dmub += dmub;
 	if (us > sCur.maxUs)
 		sCur.maxUs = us;
+	if (!attr)
+		rdcn_hist_add(&sCurPosHist, (uint32)us);
 	if (dmub)
 		atomic_set(&sMs.state, RDCN_MS_DEGRADED);	/* P2B decision 15 */
 	if (!clean) {
@@ -3718,6 +3722,13 @@ cur_stats(void)
 		sCur.lost ? "yes" : "no", sCur.frozen ? "yes" : "no", sCur.acc ? "accelerant" : "none",
 		sCur.w, sCur.h, sCur.hx, sCur.hy, sCur.buf < 0 ? '-' : 'A' + sCur.buf, sCur.x, sCur.y,
 		!sCur.armed ? "not armed" : sCur.shown ? "shown" : "hidden");
+	/* unlocked: a move landing mid-scan can skew a percentile by one sample */
+	const struct rdcn_hist* h = &sCurPosHist;
+	uint32 p99 = rdcn_hist_pct(h, 99);
+	report("cursor stats: per move us p50 %u p90 %u p99 %u max %u (n %u, over 2047 us %u);"
+		" budget p99 <= 200 us and max <= 2000 us: %s\n", rdcn_hist_pct(h, 50), rdcn_hist_pct(h, 90),
+		p99, h->max, h->n, h->over, h->n == 0 ? "no moves" : p99 <= 200 && h->max <= 2000 ? "met"
+		: "MISSED");
 	if (atomic_get(&sBu.state) != BU_UP)
 		return;	/* no read-back before the bring-up */
 	uint32 ctl = rd(GC_CURSOR_CONTROL);

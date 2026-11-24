@@ -22,6 +22,7 @@
 #define GC_SURFACE_HI		0x0ece8	/* CURSOR0_0_CURSOR_SURFACE_ADDRESS_HIGH */
 #define GC_SIZE			0x0ecec	/* CURSOR0_0_CURSOR_SIZE: width 24:16, height 8:0 */
 #define GC_POSITION		0x0ecf0	/* CURSOR0_0_CURSOR_POSITION: x 29:16, y 13:0 */
+#define GC_HOT_SPOT		0x0ecf4	/* CURSOR0_0_CURSOR_HOT_SPOT: x 23:16, y 7:0 */
 #define GC_MEM_PWR_STATUS	0x0ed04	/* CURSOR0_0_CURSOR_MEM_PWR_STATUS: read only (plan R8) */
 
 enum { GC_OK, GC_REFUSED };

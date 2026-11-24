@@ -1295,6 +1295,82 @@ cursor_cases(const char* dir)
 		check(ok, what);
 	}
 
+	/* P2c.3 test shapes: the size arrows in their own colours, the alpha square, the cross, A/B */
+	static const uint32 kSizeCol[4] = { 0xffff0000, 0xff00ff00, 0xff0000ff, 0xffffff00 };
+	uint32 w = 0;
+	for (uint32 k = 0, n = 16; k < 4; k++, n *= 2) {
+		rdcn_cursor_test(RDCN_TEST_SIZE, n, in, &w);
+		bool ok = w == n && in[0] == 0xff000000 && in[(n / 2 + 1) * n + 1] == kSizeCol[k]
+			&& in[(n - 1) * n + 1] == 0xff000000 && in[1] == 0 && in[(n / 2) * n + n - 1] == 0xffff0000
+			&& rdcn_cursor_convert(RDCN_SPACE_RGBA32, in, n * 4, n, n, 0, 0, out) == B_OK;
+		for (uint32 i = 0; ok && i < n * n; i++)
+			ok = in[i] != 0xffffffff;	/* no white fill left: the colour names the size */
+		snprintf(what, sizeof(what), "cursor: test shape size %u: the arrow filled 0x%08x, edge black,"
+			" ramp kept", n, kSizeCol[k]);
+		check(ok, what);
+	}
+	rdcn_cursor_test(RDCN_TEST_ALPHA, 0, in, &w);
+	check(w == 64 && in[0] == 0x00ffffff && in[63] == 0x00ffffff && in[64 * 64 - 1] == 0x00ffffff
+		&& in[64 + 1] == 0x11ffffff && in[64 * 7 + 30] == 0x77ffffff && in[64 * 15 + 30] == 0xffffffff
+		&& in[64 * 32 + 32] == 0xffffffff && in[64 * 32 + 62] == 0x11ffffff
+		&& rdcn_cursor_convert(RDCN_SPACE_RGBA32, in, 256, 64, 64, 0, 0, out) == B_OK && out[0] == 0
+		&& out[65] == 0x11111111 && out[64 * 32 + 32] == 0xffffffff,
+		"cursor: test shape alpha: 64x64 white, alpha 0 at the edge, +17 per pixel, opaque from 15 in;"
+		" premultiplied 0 at the edge");
+	rdcn_cursor_test(RDCN_TEST_CROSS, 0, in, &w);
+	uint32 set = 0;
+	for (uint32 i = 0; i < 33 * 33; i++)
+		set += in[i] != 0;
+	check(w == 33 && in[16 * 33 + 16] == 0xff000000 && in[16] == 0xffff00ff && in[16 * 33] == 0xffff00ff
+		&& in[16 * 33 + 32] == 0xffff00ff && in[32 * 33 + 16] == 0xffff00ff && in[15 * 33 + 16] == 0
+		&& in[16 * 33 + 17] == 0 && in[17 * 33 + 17] == 0 && in[0] == 0 && set == 4 * 15 + 1
+		&& rdcn_cursor_convert(RDCN_SPACE_RGBA32, in, 33 * 4, 33, 33, 16, 16, out) == B_OK
+		&& out[16 * 64 + 16] == 0xff000000 && out[16 * 64 + 33] == 0,
+		"cursor: test shape cross: 33x33, the black hotspot pixel at 16,16 alone in a 1-px gap, four"
+		" 15-px magenta arms, pitch 64 with hotspot 16,16");
+	rdcn_cursor_test(RDCN_TEST_A, 0, in, &w);
+	rdcn_cursor_test(RDCN_TEST_B, 0, out, &w);
+	check(w == 64 && in[0] == 0xff000000 && out[0] == 0xff000000 && in[63 * 64 + 63] == 0xff000000
+		&& in[32 * 64 + 32] == 0xffff0000 && out[32 * 64 + 32] == 0xff00ff00 && in[64 + 1] == 0xffff0000
+		&& out[62 * 64 + 62] == 0xff00ff00,
+		"cursor: test shapes A and B: 64x64 opaque red and green, black edge");
+	/* DC's off-plane rule (hubp2_cursor_set_position) at 1920x1080 */
+	check(rdcn_cursor_visible(1919, 1079, 0, 0, 64, 64, 1920, 1080)
+		&& rdcn_cursor_visible(0, 0, 63, 63, 64, 64, 1920, 1080)
+		&& rdcn_cursor_visible(-63, 540, 0, 0, 64, 64, 1920, 1080)
+		&& rdcn_cursor_visible(960, -63, 0, 0, 64, 64, 1920, 1080)
+		&& rdcn_cursor_visible(1950, 540, 32, 0, 64, 64, 1920, 1080)
+		&& !rdcn_cursor_visible(1920, 540, 0, 0, 64, 64, 1920, 1080)
+		&& !rdcn_cursor_visible(960, 1080, 0, 0, 64, 64, 1920, 1080)
+		&& !rdcn_cursor_visible(-64, 540, 0, 0, 64, 64, 1920, 1080)
+		&& !rdcn_cursor_visible(960, -64, 0, 0, 64, 64, 1920, 1080)
+		&& !rdcn_cursor_visible(-1, 540, 63, 0, 64, 64, 1920, 1080)
+		&& !rdcn_cursor_visible(1983, 540, 63, 0, 64, 64, 1920, 1080),
+		"cursor: visibility: the corner pixels and 1-px slivers shown; wholly off at each edge hidden");
+	/* the latency histogram: nearest rank, 1-us buckets, the overflow */
+	static struct rdcn_hist hg;
+	memset(&hg, 0, sizeof(hg));
+	bool h0 = rdcn_hist_pct(&hg, 50) == 0 && rdcn_hist_pct(&hg, 99) == 0 && hg.max == 0;
+	for (uint32 i = 1; i <= 100; i++)
+		rdcn_hist_add(&hg, i);
+	check(h0 && hg.n == 100 && rdcn_hist_pct(&hg, 50) == 50 && rdcn_hist_pct(&hg, 90) == 90
+		&& rdcn_hist_pct(&hg, 99) == 99 && rdcn_hist_pct(&hg, 100) == 100 && hg.max == 100
+		&& hg.over == 0, "cursor: histogram: empty 0; 1..100 us gives p50 50, p90 90, p99 99, max 100");
+	memset(&hg, 0, sizeof(hg));
+	rdcn_hist_add(&hg, 7);
+	bool h1 = rdcn_hist_pct(&hg, 50) == 7 && rdcn_hist_pct(&hg, 99) == 7;
+	memset(&hg, 0, sizeof(hg));
+	for (uint32 i = 0; i < 99; i++)
+		rdcn_hist_add(&hg, 10);
+	rdcn_hist_add(&hg, 5000);
+	bool h2 = rdcn_hist_pct(&hg, 99) == 10 && rdcn_hist_pct(&hg, 100) == 5000 && hg.over == 1
+		&& hg.max == 5000;
+	rdcn_hist_add(&hg, RDCN_HIST_US - 1);
+	rdcn_hist_add(&hg, 3000);	/* 102 samples: p99 is rank 101, in the overflow: max */
+	check(h1 && h2 && rdcn_hist_pct(&hg, 99) == 5000 && hg.b[RDCN_HIST_US - 1] == 1 && hg.over == 2,
+		"cursor: histogram: one sample; 99 x 10 us + 5000 us gives p99 10, p100 5000 (over 1); a rank"
+		" in the overflow reports max");
+
 	/* GATE_CURSOR: an attribute call (program_cursor_attributes: lock, HUBP, CNVC, white level,
 	 * unlock) and a position call (lock, POSITION, HOT_SPOT, DST_OFFSET, the enables, unlock) */
 	struct gc_call c = { 0x0000008000000000ull, RDCN_CURSOR_MAX, 0, 0, false };

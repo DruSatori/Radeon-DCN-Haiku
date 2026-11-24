@@ -1137,7 +1137,9 @@ static status_t dcb_cursor_pos(struct dcn_backend *b, uint32 crtc, int32 x, int3
 
 	if (crtc >= 2 || b->head[crtc].stream == NULL || b->head[crtc].plane == NULL)
 		return B_NO_INIT;
-	if (x < 0 || y < 0)
+	/* P2c.3 (the dev command cursor at): DC folds a negative position into the hotspot; down to
+	 * -128 the folded hotspot stays <= 255 (hotspot <= 127), the 8-bit HOT_SPOT field */
+	if (x < -128 || y < -128)
 		return B_BAD_VALUE;
 	c.conn = b->head[crtc].conn;
 	return on_worker(b, do_cursor_pos, &c);

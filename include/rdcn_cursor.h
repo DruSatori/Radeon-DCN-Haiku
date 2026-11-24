@@ -97,4 +97,77 @@ rdcn_cursor_arrow(uint32 n, uint32* px)
 				: x == 0 || x == y || y == n - 1 ? 0xff000000u : 0xffffffffu;
 }
 
+/*
+ * P2c.3 test shapes (dev commands, host tests), straight-alpha B_RGBA32, w x w, bpr w * 4, the
+ * width in *w. SIZE: the arrow of n with its white fill in one colour per size, so the user can
+ * name it (16 red, 32 green, 64 blue, 128 yellow); hotspot at the tip. ALPHA: 64x64 white, opaque
+ * inside, the outer 16 px ramping to alpha 0 at the edge (alpha 17 per pixel inwards). CROSS:
+ * 33x33, a 1-px magenta cross through (16, 16) with a 1-px gap round a black centre pixel: the
+ * hotspot pixel. A and B: 64x64 opaque red and green with a black edge (a torn flip shows both)
+ */
+enum { RDCN_TEST_SIZE, RDCN_TEST_ALPHA, RDCN_TEST_CROSS, RDCN_TEST_A, RDCN_TEST_B };
+
+static inline void
+rdcn_cursor_test(int kind, uint32 n, uint32* px, uint32* w)
+{
+	static const uint32 kSize[4] = { 0xffff0000u, 0xff00ff00u, 0xff0000ffu, 0xffffff00u };
+	if (kind == RDCN_TEST_SIZE) {
+		rdcn_cursor_arrow(n, px);
+		for (uint32 k = 0; k < n * n; k++)
+			px[k] = px[k] == 0xffffffffu ? kSize[n >= 128 ? 3 : n >= 64 ? 2 : n >= 32 ? 1 : 0] : px[k];
+		*w = n;
+		return;
+	}
+	*w = kind == RDCN_TEST_CROSS ? 33 : 64;
+	for (uint32 y = 0; y < *w; y++)
+		for (uint32 x = 0; x < *w; x++) {
+			uint32 e = x < y ? x : y, f = *w - 1 - (x > y ? x : y);	/* to the nearer edges */
+			uint32 d = e < f ? e : f, c = x == 16 || y == 16, r;	/* d: to the nearest edge */
+			if (kind == RDCN_TEST_ALPHA)
+				r = (d >= 15 ? 255u : d * 17) << 24 | 0xffffff;
+			else if (kind == RDCN_TEST_CROSS)
+				r = x == 16 && y == 16 ? 0xff000000u
+					: c && (x < 15 || x > 17 || y < 15 || y > 17) ? 0xffff00ffu : 0;
+			else
+				r = d == 0 ? 0xff000000u : kind == RDCN_TEST_A ? 0xffff0000u : 0xff00ff00u;
+			px[y * *w + x] = r;
+		}
+}
+
+/* a cursor at (x, y) with hotspot (hx, hy), w x h, shows on a W x H plane (DC's off-edge rules,
+ * hubp2_cursor_set_position) */
+static inline bool
+rdcn_cursor_visible(int32 x, int32 y, uint32 hx, uint32 hy, uint32 w, uint32 h, uint32 W, uint32 H)
+{
+	int32 sx = x - (int32)hx, sy = y - (int32)hy;
+	return sx < (int32)W && sx + (int32)w > 0 && sy < (int32)H && sy + (int32)h > 0;
+}
+
+/* P2c.3 per-move latency: 1-us buckets below RDCN_HIST_US, the rest counted over; nearest rank */
+#define RDCN_HIST_US	2048
+struct rdcn_hist { uint32 n, over, max, b[RDCN_HIST_US]; };
+
+static inline void
+rdcn_hist_add(struct rdcn_hist* h, uint32 us)
+{
+	h->n++;
+	h->max = us > h->max ? us : h->max;
+	if (us < RDCN_HIST_US)
+		h->b[us]++;
+	else
+		h->over++;
+}
+
+/* the smallest us with at least pct % of the samples at or below it (0: no samples); a rank in
+ * the overflow returns max, an upper bound */
+static inline uint32
+rdcn_hist_pct(const struct rdcn_hist* h, uint32 pct)
+{
+	uint64 need = ((uint64)h->n * pct + 99) / 100, c = 0;
+	for (uint32 i = 0; h->n != 0 && i < RDCN_HIST_US; i++)
+		if ((c += h->b[i]) >= need)
+			return i;
+	return h->max;
+}
+
 #endif	/* RDCN_CURSOR_H */

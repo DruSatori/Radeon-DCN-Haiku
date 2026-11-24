@@ -93,6 +93,12 @@
  * test arrow at the centre, a scripted path with a read-back verify per move,
  * then off from its thread: the dead-man); modeset 0 WxH@Hz <s> cursor-plans
  * (the 8 dry plans at that mode at the end of the hold, before the return).
+ * P2c.3: setting hw_cursor dev (dev only, default off) runs the kernel cursor
+ * path for the dev commands while RDCN_CURSOR_RESET/SET/MOVE stay refused, so
+ * app_server keeps the software cursor on radeon_dcn.accelerant (the retrace
+ * poller runs); dev commands cursor shape <16|32|64|128>, alpha, cross, at
+ * <x> <y> (unclamped), hide, flip <s>, cursor-test <hz> <s> (the latency
+ * histogram).
  * After each: the write trace (refused writes per register) and the state.
  * /dev/misc/radeon_dcn_trace reads back every kept write (trace_read).
  *
@@ -124,6 +130,7 @@ typedef enum bios_type_enum bios_type_enum;
 
 #include "../../driver/p1a/p1a_gate.h"
 #include "gate_cursor.h"
+#include "hdcn_os.h"
 #include "gate_modeset.h"
 #include "modeset.h"
 #include "rdcn_cursor.h"
@@ -420,6 +427,7 @@ static struct rdcn_modes sModeList;	/* head 0's, built once under the lock; vers
 enum { CUR_FAIL_NONE, CUR_FAIL_SET, CUR_FAIL_VERIFY, CUR_FAIL_MOVE };
 static struct {
 	bool on, tint;		/* settings hw_cursor, cursor_tint */
+	bool dev;		/* hw_cursor dev (P2c.3): the dev commands only; RDCN_CURSOR_* refused */
 	uint32 fail;		/* CUR_FAIL_*: fail_at cursor[-verify|-move], once per boot */
 	bool lost;		/* no more cursor writes this boot */
 	bool armed, shown;	/* a shape is programmed; the cursor is to be visible */
@@ -487,11 +495,16 @@ bringup_settings(void)
 				: strcmp(f, "cursor-move") == 0 ? CUR_FAIL_MOVE : CUR_FAIL_NONE) == CUR_FAIL_NONE)
 			report("settings: fail_at \"%s\" is not a step; ignored\n", f);
 	}
-	sCur.on = get_driver_boolean_parameter(set, "hw_cursor", false, true);
+	/* P2c.3: hw_cursor dev turns the kernel path on for the dev commands while the accelerant's
+	 * RDCN_CURSOR_RESET stays refused, so app_server keeps the software cursor */
+	const char* hc = get_driver_parameter(set, "hw_cursor", NULL, NULL);
+	sCur.dev = hc != NULL && strcmp(hc, "dev") == 0;
+	sCur.on = sCur.dev || get_driver_boolean_parameter(set, "hw_cursor", false, true);
 	sCur.tint = get_driver_boolean_parameter(set, "cursor_tint", false, true);
 	if (sCur.on || sCur.tint || sCur.fail != CUR_FAIL_NONE)
 		report("settings: hw_cursor %s, cursor_tint %s, fail_at cursor %u (1 set, 2 verify, 3 move)"
-			"%s\n", sCur.on ? "true" : "false", sCur.tint ? "true" : "false", sCur.fail,
+			"%s\n", sCur.dev ? "dev (dev commands only, no accelerant hooks)" : sCur.on ? "true"
+			: "false", sCur.tint ? "true" : "false", sCur.fail,
 			RDCN_CURSOR_LIVE ? "" : "; this build has no hardware cursor path");
 	const char* modes = get_driver_parameter(set, "modes", NULL, NULL);
 	for (int i = 0; modes != NULL && i < 3; i++)
@@ -2823,9 +2836,10 @@ cur_set(uint32 w, uint32 h, uint32 hx, uint32 hy)
 	return st;
 }
 
-/* the hotspot to (x, y), show or hide; no shape yet: only remembered */
+/* the hotspot to (x, y), show or hide; no shape yet: only remembered. clamp false (the dev
+ * command cursor at): the position as given, off the plane too */
 static status_t
-cur_move(int32 x, int32 y, bool show)
+cur_move(int32 x, int32 y, bool show, bool clamp)
 {
 	status_t st = cur_ready();
 	if (st != B_OK)
@@ -2833,7 +2847,8 @@ cur_move(int32 x, int32 y, bool show)
 	sCur.x = x;
 	sCur.y = y;
 	sCur.shown = show;
-	cur_clamp();
+	if (clamp)
+		cur_clamp();
 	if (!sCur.armed)
 		return B_OK;
 	if (sCur.fail == CUR_FAIL_MOVE) {
@@ -3309,8 +3324,9 @@ cmd_head(const char* cmd)
  * copy, which moves to the active one at OTG0's VUPDATE while CUR_VUPDATE_LOCK is 0, so a read
  * just after the call may show either copy. The call has returned (DC wrote the lock back to 0),
  * then two OTG0 frame-counter edges pass: at least one VUPDATE lies between, pending and active
- * agree, and the read is what scans out. on: the arrow visible at sCur.x, sCur.y (hotspot 0,0,
- * the plane 1:1 at 0,0, so POSITION is x << 16 | y as DC wrote it in the P2c.1 plans)
+ * agree, and the read is what scans out. on: the cursor to be shown at sCur.x, sCur.y (the plane
+ * 1:1 at 0,0). P2c.3: the enables are expected only when the shape is on the plane, and DC folds
+ * a negative position into the hotspot (dcn10_hwseq.c: x 0, hotspot + |x|)
  */
 static bool
 cur_verify(const char* s, bool on, bool quiet)
@@ -3321,15 +3337,21 @@ cur_verify(const char* s, bool on, bool quiet)
 	uint64 a = gHost.fb_mc_base + RDCN_CURSOR_BUF(sCur.buf);
 	uint32 hi = rd(GC_SURFACE_HI), lo = rd(GC_SURFACE), sz = rd(GC_SIZE), ctl = rd(GC_CURSOR_CONTROL);
 	uint32 cnvc = rd(GC_CNVC_CONTROL), pos = rd(GC_POSITION), lock = rd(GC_CURSOR_LOCK);
+	uint32 hot = rd(GC_HOT_SPOT);
+	uint32 px = sCur.x < 0 ? 0 : (uint32)sCur.x, py = sCur.y < 0 ? 0 : (uint32)sCur.y;
+	uint32 hx = sCur.hx + (sCur.x < 0 ? (uint32)-sCur.x : 0), hy = sCur.hy + (sCur.y < 0 ? (uint32)-sCur.y : 0);
+	on = on && rdcn_cursor_visible(sCur.x, sCur.y, sCur.hx, sCur.hy, sCur.w, sCur.h,
+		sMs.head[0].mode.hdisplay, sMs.head[0].mode.vdisplay);
 	bool ok = sCur.buf >= 0 && hi == (uint32)(a >> 32) && lo == (uint32)a
 		&& sz == (sCur.w << 16 | sCur.h) && (ctl >> 8 & 7) == 2 && (ctl & 1) == on
-		&& (cnvc >> 4 & 7) == 2 && (cnvc & 1) == on
-		&& (!on || pos == ((uint32)sCur.x << 16 | (uint32)sCur.y)) && (lock & 1) == 0;
+		&& (cnvc >> 4 & 7) == 2 && (cnvc & 1) == on && pos == (px << 16 | py)
+		&& hot == (hx << 16 | hy) && (lock & 1) == 0;
 	if (!quiet || !ok)
 		report("%s: read-back ADDRESS 0x%x_%08x SIZE 0x%08x CONTROL 0x%08x CNVC 0x%08x POSITION"
-			" 0x%08x LOCK 0x%x (want buffer %c 0x%llx, %ux%u, mode 2, enable %d, at %d,%d): verify"
-			" %s\n", s, hi, lo, sz, ctl, cnvc, pos, lock, 'A' + (sCur.buf > 0), (unsigned long long)a,
-			sCur.w, sCur.h, on, sCur.x, sCur.y, ok ? "PASS" : "FAIL");
+			" 0x%08x HOT_SPOT 0x%08x LOCK 0x%x (want buffer %c 0x%llx, %ux%u, mode 2, enable %d, at"
+			" %d,%d hot %u,%u): verify %s\n", s, hi, lo, sz, ctl, cnvc, pos, hot, lock,
+			'A' + (sCur.buf > 0), (unsigned long long)a, sCur.w, sCur.h, on, sCur.x, sCur.y, sCur.hx,
+			sCur.hy, ok ? "PASS" : "FAIL");
 	return ok;
 }
 
@@ -3387,7 +3409,7 @@ cursor_on_run(void* arg)
 			continue;
 		}
 		uint32 m0 = sCur.moves;
-		status_t st = cur_move(x, y, true);
+		status_t st = cur_move(x, y, true, true);
 		uint32 n = sCur.last;
 		cmd_unlock();
 		if (sCur.moves != m0) {
@@ -3450,7 +3472,7 @@ cursor_on(uint32 seconds, uint32* arrow)
 		arrow[k] = arrow[k] == 0xffffffffu ? 0xff00ff00u : arrow[k];
 	rdcn_cursor_convert(RDCN_SPACE_RGBA32, arrow, 64 * 4, 64, 64, 0, 0, sCurPx);
 	uint32 w0 = sCur.writes;
-	cur_move(m->hdisplay / 2, m->vdisplay / 2, true);	/* no shape yet: remembered */
+	cur_move(m->hdisplay / 2, m->vdisplay / 2, true, true);	/* no shape yet: remembered */
 	st = cur_set(64, 64, 0, 0);
 	report("cursor on: shape 64x64 in buffer %c, at %d,%d -> %s; attribute call %u writes, position"
 		" call %u\n", 'A' + (sCur.buf > 0), sCur.x, sCur.y, strerror(st), sCur.writes - w0 - sCur.last,
@@ -3481,17 +3503,186 @@ cursor_on(uint32 seconds, uint32* arrow)
 }
 
 /*
+ * P2c.3 cursor-test <hz> <s> and cursor flip <s>: this thread moves the cursor on a bouncing path
+ * at hz moves a second, each move timed round cur_move (the backend call on the DC worker: what
+ * app_server's RDCN_CURSOR_MOVE costs less the syscall) into the histogram. flip: 60 Hz, the shape
+ * swapped A/B every 6th move (10 a second, each a fill of the idle buffer and an attribute call
+ * under DC's cursor lock). The stop rule every 100 ms; at the end the cursor is hidden with its
+ * shape kept, or off and lost after a stop
+ */
+static struct { uint32 hz, seconds, flip; } sCurTest;
+static struct rdcn_hist sCurHist;
+
+static int32
+cursor_test_run(void* arg)
+{
+	static uint32 px[64 * 64];
+	static const uint32 kUpTo[] = { 25, 50, 100, 200, 500, 1000, 2000, ~0u };
+	const char* s = sCurTest.flip != 0 ? "cursor flip" : "cursor-test";
+	const dcn_mode* m = &sMs.head[0].mode;
+	uint32 hz = sCurTest.hz, d = hz < 480 ? 480 / hz : 1, every = hz / 10 ? hz / 10 : 1;
+	uint32 moves = 0, flips = 0, busy = 0, late = 0, wmin = ~0u, wmax = 0, blk, ar;
+	int32 x = sCur.x, y = sCur.y, dx = d, dy = d;
+	bigtime_t t0 = system_time(), end = t0 + (bigtime_t)sCurTest.seconds * 1000000, flipMax = 0;
+	status_t st = B_OK;
+	const char* stop = NULL;
+	memset(&sCurHist, 0, sizeof(sCurHist));
+	for (uint32 k = 0; stop == NULL && atomic_get(&sCurStop) == 0; k++) {
+		bigtime_t due = t0 + (bigtime_t)k * 1000000 / hz;
+		if (due >= end)
+			break;
+		snooze_until(due, B_SYSTEM_TIMEBASE);
+		late += system_time() - due > 1000000 / hz;	/* started more than a period late */
+		dx = x + dx < 0 || x + dx + (int32)sCur.w > (int32)m->hdisplay ? -dx : dx;
+		dy = y + dy < 0 || y + dy + (int32)sCur.h > (int32)m->vdisplay ? -dy : dy;
+		x += dx;
+		y += dy;
+		if (!cmd_lock()) {
+			busy++;
+			continue;
+		}
+		if (sCurTest.flip != 0 && k % sCurTest.flip == sCurTest.flip - 1) {
+			uint32 w;
+			rdcn_cursor_test(++flips & 1 ? RDCN_TEST_B : RDCN_TEST_A, 64, px, &w);
+			rdcn_cursor_convert(RDCN_SPACE_RGBA32, px, w * 4, w, w, 0, 0, sCurPx);
+			bigtime_t a = system_time();
+			st = cur_set(w, w, 0, 0);
+			a = system_time() - a;
+			flipMax = a > flipMax ? a : flipMax;
+		}
+		bigtime_t a = system_time();
+		if (st == B_OK)
+			st = cur_move(x, y, true, true);
+		uint32 us = (uint32)(system_time() - a), n = sCur.last;
+		cmd_unlock();
+		if (st != B_OK) {
+			stop = "a move or a flip failed";
+			break;
+		}
+		rdcn_hist_add(&sCurHist, us);
+		moves++;
+		wmin = n < wmin ? n : wmin;
+		wmax = n > wmax ? n : wmax;
+		if (k % every == 0) {
+			struct cur_watch w = cur_watch();
+			stop = cur_changed(&sCurW0, &w);
+		}
+	}
+	bigtime_t el = system_time() - t0;
+	if (stop != NULL)
+		report("%s: STOP RULE: %s (%s); the cursor goes off now\n", s, stop, strerror(st));
+	while (!cmd_lock())
+		snooze(10000);
+	bool armed = sCur.armed;	/* false: cursor off ran first */
+	status_t off = !armed ? B_OK : stop != NULL ? cur_off(true) : cur_move(x, y, false, true);
+	if (stop != NULL)
+		cur_lose("the stop rule of a cursor test");
+	cmd_unlock();
+	bool v = cur_verify(s, false, false);
+	struct cur_watch w = cur_watch();
+	struct uflags u = head_flags(0);
+	const char* ch = cur_changed(&sCurW0, &w);
+	hdcn_alloc_counts(&blk, &ar);
+	uint32 p50 = rdcn_hist_pct(&sCurHist, 50), p90 = rdcn_hist_pct(&sCurHist, 90);
+	uint32 p99 = rdcn_hist_pct(&sCurHist, 99), mx = sCurHist.max;
+	bool budget = moves > 0 && p99 <= 200 && mx <= 2000;
+	report("%s %u Hz %u s: ended by %s; moves %u in %lld ms (%llu.%llu/s), late %u, skipped busy %u;"
+		" flips %u (slowest %lld us); writes per move %u..%u; hidden -> %s\n", s, hz,
+		sCurTest.seconds, atomic_get(&sCurStop) ? "cursor off" : stop != NULL ? "the stop rule"
+		: "the clock", moves, (long long)(el / 1000), (unsigned long long)(moves * 10000000ull / el / 10),
+		(unsigned long long)(moves * 10000000ull / el % 10), late, busy, flips, (long long)flipMax,
+		moves ? wmin : 0, wmax, strerror(off));
+	char hist[160];
+	size_t hn = 0;
+	for (uint32 i = 0, lo = 0, c; i < sizeof(kUpTo) / sizeof(kUpTo[0]); lo = kUpTo[i++]) {
+		c = 0;
+		for (uint32 b = lo; b < RDCN_HIST_US && b < kUpTo[i]; b++)
+			c += sCurHist.b[b];
+		c += kUpTo[i] == ~0u ? sCurHist.over : 0;
+		hn += kUpTo[i] == ~0u ? snprintf(hist + hn, sizeof(hist) - hn, " >=%u:%u", lo, c)
+			: snprintf(hist + hn, sizeof(hist) - hn, " <%u:%u", kUpTo[i], c);
+	}
+	report("%s %u Hz: per move us p50 %u p90 %u p99 %u max %u (n %u, over 2047 us %u); buckets%s;"
+		" budget p99 <= 200 us and max <= 2000 us: %s\n", s, hz, p50, p90, p99, mx, sCurHist.n,
+		sCurHist.over, hist, budget ? "met" : "MISSED");
+	report("%s %u Hz: refused %u, writes dropped %u, DMUB %u; underflow " UF_FMT " (before 0x%x);"
+		" poller missed %d; lit snapshot differs %u (before %u); DC live allocations %u (areas %u);"
+		" verify %s: %s\n", s, hz, w.refused - sCurW0.refused, w.dropped - sCurW0.dropped,
+		w.dmub - sCurW0.dmub, UF_ARGS(u), sCurW0.uf, w.missed - sCurW0.missed, w.differ, sCurW0.differ,
+		blk, ar, v ? "PASS" : "FAIL", stop == NULL && ch == NULL && v && off == B_OK ? "PASS" : "FAIL");
+	atomic_set(&sCurRun, 0);
+	return 0;
+}
+
+/* cursor-test / cursor flip under the command lock: the start shape at the centre, then the
+ * thread (B_URGENT_DISPLAY_PRIORITY, about app_server's input thread) */
+static status_t
+cursor_test(uint32 hz, uint32 seconds, uint32 flip)
+{
+	static uint32 px[64 * 64];
+	const dcn_mode* m = &sMs.head[0].mode;
+	uint32 w, blk, ar;
+	status_t st = atomic_get(&sCurRun) != 0 ? B_BUSY : cur_ready();
+	if (st != B_OK)
+		return st;
+	sCurTest.hz = hz;
+	sCurTest.seconds = seconds;
+	sCurTest.flip = flip;
+	sCurW0 = cur_watch();
+	hdcn_alloc_counts(&blk, &ar);
+	struct uflags u = head_flags(0);
+	report("--- %s %u Hz %u s: head 0 at %ux%u; before: underflow " UF_FMT ", lit snapshot differs"
+		" %u, poller missed %d, writes dropped %u, DC live allocations %u (areas %u)\n",
+		flip ? "cursor flip" : "cursor-test", hz, seconds, m->hdisplay, m->vdisplay, UF_ARGS(u),
+		sCurW0.differ, sCurW0.missed, sCurW0.dropped, blk, ar);
+	rdcn_cursor_test(flip ? RDCN_TEST_A : RDCN_TEST_SIZE, 64, px, &w);
+	rdcn_cursor_convert(RDCN_SPACE_RGBA32, px, w * 4, w, w, 0, 0, sCurPx);
+	cur_move(m->hdisplay / 2, m->vdisplay / 2, true, true);
+	st = cur_set(w, w, 0, 0);
+	if (st == B_OK && !cur_verify(flip ? "cursor flip: start" : "cursor-test: start", true, false))
+		st = B_IO_ERROR;
+	if (st == B_OK) {
+		atomic_set(&sCurStop, 0);
+		atomic_set(&sCurRun, 1);
+		sCurThread = spawn_kernel_thread(cursor_test_run, DRIVER_NAME " cursor test",
+			B_URGENT_DISPLAY_PRIORITY, NULL);
+		st = sCurThread < 0 ? sCurThread : resume_thread(sCurThread);
+		if (st != B_OK)
+			atomic_set(&sCurRun, 0);
+	}
+	if (st != B_OK && sCur.armed)
+		cur_off(true);
+	return st;
+}
+
+/* a signed number (the dev command cursor at) */
+static int32
+parse_int(const char** p)
+{
+	bool neg = **p == '-';
+	*p += neg;
+	int32 v = (int32)parse_num(p);
+	return neg ? -v : v;
+}
+
+/*
  * P2c 2.7 dev commands: cursor off (disabled and lost: restart app_server for the software
- * cursor; it also stops cursor on), cursor on <1..600> (P2c.2), cursor shape <16|32|64|128> (the
- * test arrow, hotspot at its tip), cursor move <x> <y>. shortcut: cursor-test is P2c.3
+ * cursor; it also stops cursor on and the tests), cursor on <1..600> (P2c.2), cursor move <x> <y>
+ * (clamped to the mode). P2c.3: cursor shape <16|32|64|128> (the arrow of that size in its own
+ * colour, hotspot at the tip), cursor alpha (the alpha-edge square), cursor cross (the 1-px
+ * hotspot at 16,16), cursor at <x> <y> (not clamped: -128..4096, partly or wholly off the plane),
+ * cursor hide, cursor flip <1..600>, cursor-test <1..1000 Hz> <1..600 s>. Each shape, move or hide
+ * is read back and the stop rule's state compared over it
  */
 static status_t
 cmd_cursor(const char* cmd)
 {
 	static uint32 arrow[RDCN_CURSOR_MAX * RDCN_CURSOR_MAX];
 	const char* p = cmd + 7;
-	bool off = strcmp(p, "off") == 0, locked;
+	bool off = strcmp(p, "off") == 0, locked, step = false;
 	status_t st;
+	uint32 w = 0, hot = 0;
+	struct cur_watch w0 = cur_watch();
 	if (off)
 		atomic_set(&sCurStop, 1);
 	locked = cmd_lock();
@@ -3512,23 +3703,56 @@ cmd_cursor(const char* cmd)
 		p += 3;
 		uint32 s = parse_num(&p);
 		st = s < 1 || s > 600 || *p != '\0' ? B_BAD_VALUE : cursor_on(s, arrow);
-	} else if (strncmp(p, "shape ", 6) == 0) {
-		p += 6;
-		uint32 n = parse_num(&p);
-		st = (n != 16 && n != 32 && n != 64 && n != 128) || *p != '\0' ? B_BAD_VALUE
-			: (rdcn_cursor_arrow(n, arrow), rdcn_cursor_convert(RDCN_SPACE_RGBA32, arrow, n * 4,
-				n, n, 0, 0, sCurPx));
-		if (st == B_OK)
-			st = cur_set(n, n, 0, 0);
-	} else {
+	} else if (strncmp(p, "flip ", 5) == 0) {
 		p += 5;
-		uint32 x = parse_num(&p);
+		uint32 s = parse_num(&p);
+		st = s < 1 || s > 600 || *p != '\0' ? B_BAD_VALUE : cursor_test(60, s, 6);
+	} else if (strncmp(cmd, "cursor-test ", 12) == 0) {
+		p = cmd + 12;
+		uint32 hz = parse_num(&p);
 		p += *p == ' ';
-		uint32 y = parse_num(&p);
-		st = *p != '\0' ? B_BAD_VALUE : cur_move(x, y, true);
-	}
+		uint32 s = parse_num(&p);
+		st = hz < 1 || hz > 1000 || s < 1 || s > 600 || *p != '\0' ? B_BAD_VALUE
+			: cursor_test(hz, s, 0);
+	} else if (strncmp(p, "shape ", 6) == 0 || strcmp(p, "alpha") == 0 || strcmp(p, "cross") == 0) {
+		uint32 n = p[0] == 's' ? (p += 6, parse_num(&p)) : (p += strlen(p), 64);
+		int kind = cmd[7] == 's' ? RDCN_TEST_SIZE : cmd[7] == 'a' ? RDCN_TEST_ALPHA : RDCN_TEST_CROSS;
+		st = (n != 16 && n != 32 && n != 64 && n != 128) || *p != '\0' ? B_BAD_VALUE
+			: (rdcn_cursor_test(kind, n, arrow, &w), hot = kind == RDCN_TEST_CROSS ? 16 : 0,
+				rdcn_cursor_convert(RDCN_SPACE_RGBA32, arrow, w * 4, w, w, hot, hot, sCurPx));
+		if (st == B_OK && atomic_get(&sCurRun) != 0)
+			st = B_BUSY;
+		else if (st == B_OK)
+			st = cur_set(w, w, hot, hot);
+		step = st == B_OK;
+	} else if (strncmp(p, "move ", 5) == 0 || strncmp(p, "at ", 3) == 0) {
+		bool clamp = p[0] == 'm';
+		p += clamp ? 5 : 3;
+		int32 x = parse_int(&p);
+		p += *p == ' ';
+		int32 y = parse_int(&p);
+		st = *p != '\0' || x < -128 || y < -128 || x > 4096 || y > 4096 ? B_BAD_VALUE
+			: atomic_get(&sCurRun) != 0 ? B_BUSY : cur_move(x, y, true, clamp);
+		step = st == B_OK;
+	} else if (strcmp(p, "hide") == 0) {
+		st = atomic_get(&sCurRun) != 0 ? B_BUSY : cur_move(sCur.x, sCur.y, false, false);
+		step = st == B_OK;
+	} else
+		st = B_BAD_VALUE;
 	cmd_unlock();
 	report("%s: %s\n", cmd, strerror(st));
+	if (step && sCur.armed) {	/* P2c.3: what the hardware has now, and the stop rule's state */
+		struct cur_watch w1 = cur_watch();
+		const char* ch = cur_changed(&w0, &w1);
+		bool v = cur_verify(cmd, sCur.shown, false);
+		report("%s: shape %ux%u hot %u,%u in buffer %c at %d,%d, %s; %u writes; refused %u, DMUB %u,"
+			" underflow 0x%x (before 0x%x), lit snapshot differs %u (before %u): %s\n", cmd, sCur.w,
+			sCur.h, sCur.hx, sCur.hy, 'A' + (sCur.buf > 0), sCur.x, sCur.y, sCur.shown ? "shown"
+			: "hidden", sCur.last, w1.refused - w0.refused, w1.dmub - w0.dmub, w1.uf, w0.uf, w1.differ,
+			w0.differ, v && ch == NULL ? "PASS" : "FAIL");
+		if (ch != NULL)
+			report("%s: STOP RULE: %s; send cursor off\n", cmd, ch);
+	}
 	return st;
 }
 
@@ -3767,6 +3991,8 @@ rdcn_control(void* cookie, uint32 op, void* arg, size_t len)
 		case RDCN_CURSOR_SET:
 		{
 			struct rdcn_cursor_shape c;
+			if (sCur.dev)
+				return B_UNSUPPORTED;	/* hw_cursor dev: app_server keeps the software cursor */
 			if (len < sizeof(c))
 				return B_BAD_VALUE;
 			if (user_memcpy(&c, arg, sizeof(c)) != B_OK)
@@ -3786,18 +4012,22 @@ rdcn_control(void* cookie, uint32 op, void* arg, size_t len)
 		case RDCN_CURSOR_MOVE:
 		{
 			struct rdcn_cursor_move c;
+			if (sCur.dev)
+				return B_UNSUPPORTED;
 			if (len < sizeof(c))
 				return B_BAD_VALUE;
 			if (user_memcpy(&c, arg, sizeof(c)) != B_OK)
 				return B_BAD_ADDRESS;
 			if (!cmd_lock())
 				return B_BUSY;
-			status_t st = cur_move(c.x, c.y, (c.flags & RDCN_CURSOR_SHOW) != 0);
+			status_t st = cur_move(c.x, c.y, (c.flags & RDCN_CURSOR_SHOW) != 0, true);
 			cmd_unlock();
 			return st;
 		}
 		case RDCN_CURSOR_RESET:
 		{
+			if (sCur.dev)
+				return B_UNSUPPORTED;	/* no hooks for the accelerant (P2c.3) */
 			if (!cmd_lock())
 				return B_BUSY;
 			status_t st = cur_ready();
@@ -3876,9 +4106,7 @@ rdcn_write(void* cookie, off_t pos, const void* buf, size_t* len)
 		rdcn_ms_selftest(report);
 		return B_OK;
 	}
-	if (strcmp(cmd, "cursor off") == 0 || strncmp(cmd, "cursor shape ", 13) == 0
-		|| strncmp(cmd, "cursor on ", 10) == 0
-		|| strncmp(cmd, "cursor move ", 12) == 0) {
+	if (strncmp(cmd, "cursor ", 7) == 0 || strncmp(cmd, "cursor-test ", 12) == 0) {
 		status_t st = cmd_cursor(cmd);
 		if (st != B_OK)
 			*len = 0;

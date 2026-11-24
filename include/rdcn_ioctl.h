@@ -24,6 +24,27 @@ enum {
 	 * refuses (head 0 stuck, the geometry lock), B_BUSY, or a failed step's error after the
 	 * revert to the previous mode */
 	RDCN_SET_MODE,
+	/* P2c (docs/AMDGPU-P2C-PLAN.md 2.5): head 0's hardware cursor. B_UNSUPPORTED: no hardware
+	 * cursor (setting hw_cursor off, or this build); B_NOT_ALLOWED: head 0 DEAD, the bring-up
+	 * DEGRADED, or the cursor lost; B_BUSY: a head command runs (the call is dropped) */
+	/* in: struct rdcn_cursor_shape; B_BAD_VALUE: not a shape rdcn_cursor_ok takes */
+	RDCN_CURSOR_SET,
+	/* in: struct rdcn_cursor_move; the position is clamped to the published mode */
+	RDCN_CURSOR_MOVE,
+	/* no argument: the cursor off, its shape forgotten; B_OK = the accelerant may offer the
+	 * cursor hooks (its INIT_ACCELERANT) */
+	RDCN_CURSOR_RESET,
+};
+
+/* pitch * height premultiplied ARGB8888 pixels, rows padded with 0 (rdcn_cursor_convert) */
+struct rdcn_cursor_shape {
+	uint16 width, height, hot_x, hot_y, pitch, reserved;
+	const uint32* bits;
+};
+enum { RDCN_CURSOR_SHOW = 1 << 0 };
+struct rdcn_cursor_move {
+	uint16 x, y;	/* the hotspot, as app_server's move_cursor */
+	uint32 flags;	/* RDCN_CURSOR_* */
 };
 
 #define RDCN_MODES_VERSION	1

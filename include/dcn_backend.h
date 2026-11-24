@@ -44,7 +44,7 @@ typedef int64 bigtime_t;
 extern "C" {
 #endif
 
-#define DCN_BACKEND_ABI	2
+#define DCN_BACKEND_ABI	3	/* P2c decision 10: cursor_attr and cursor_pos replace set_cursor */
 
 /* ---- backend-neutral types: Haiku ints only ---- */
 enum { DCN_MODE_PHSYNC = 1 << 0, DCN_MODE_PVSYNC = 1 << 1, DCN_MODE_INTERLACE = 1 << 2 };
@@ -79,6 +79,8 @@ typedef struct {
 } dcn_event;
 
 enum { DCN_FLIP_VSYNC = 1 << 0, DCN_FLIP_IMMEDIATE = 1 << 1 };
+/* cursor_attr formats: premultiplied ARGB8888 (CURSOR_MODE 2) only */
+enum { DCN_CURSOR_PREMUL = 1 };
 enum { DCN_DPMS_ON, DCN_DPMS_STANDBY, DCN_DPMS_SUSPEND, DCN_DPMS_OFF };
 
 /* PSP-loaded DMUB firmware, as the host's firmware loading phase left it */
@@ -138,7 +140,7 @@ typedef struct dcn_host_ops {		/* host -> backend */
 	void (*dmub_cmd)(void* h, const uint32* cmd);
 } dcn_host_ops;
 
-typedef struct dcn_backend_ops {	/* core -> backend; 20 ops */
+typedef struct dcn_backend_ops {	/* core -> backend; 21 ops */
 	uint32 abi;
 	const char* name;
 	status_t (*create)(const dcn_host_ops* ops, void* host, struct dcn_backend** out);
@@ -160,8 +162,12 @@ typedef struct dcn_backend_ops {	/* core -> backend; 20 ops */
 	 * check is then meaningless (hubp2_is_flip_pending, dcn20_hubp.c) */
 	status_t (*flip_status)(struct dcn_backend* b, uint32 crtc, uint64* addr_in_use,
 		bool* pending);
-	status_t (*set_cursor)(struct dcn_backend* b, uint32 crtc, const void* argb64x64,
-		int32 x, int32 y, bool on);
+	/* the crtc's cursor shape: w x h at VRAM offset `offset`, pitch pixels, the hotspot (kept for
+	 * cursor_pos), DCN_CURSOR_*; DC programs it under its cursor lock, the enable is cursor_pos's */
+	status_t (*cursor_attr)(struct dcn_backend* b, uint32 crtc, uint64 offset, uint32 w, uint32 h,
+		uint32 pitch, uint32 hot_x, uint32 hot_y, uint32 format);
+	/* the hotspot at (x, y) of the crtc's stream (x, y >= 0); show 0: the cursor off */
+	status_t (*cursor_pos)(struct dcn_backend* b, uint32 crtc, int32 x, int32 y, bool show);
 	status_t (*set_dpms)(struct dcn_backend* b, uint32 conn, uint32 mode);
 	status_t (*set_backlight)(struct dcn_backend* b, uint32 conn, uint32 level_q16);
 	status_t (*get_vblank)(struct dcn_backend* b, uint32 crtc, uint64* count, uint64* ts_ns);

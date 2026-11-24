@@ -1,0 +1,37 @@
+/*
+ * Copyright 2026 Druware. Distributed under the terms of the MIT License.
+ *
+ * GATE_CURSOR (docs/AMDGPU-P2C-PLAN.md 2.3, decision 3): the writes one cursor
+ * call on head 0 may make. Its own class, never nested in GATE_COMMIT or
+ * GATE_MODESET (their tables are not edited). Portable C on the backend types,
+ * so the kernel gate (trace.c) and the host replay (tests/host_selftest.c) run
+ * the same rules. Every DMUB command and every SMU or DMCUB register is
+ * refused.
+ */
+#ifndef RDCN_GATE_CURSOR_H
+#define RDCN_GATE_CURSOR_H
+
+#include "dcn_backend.h"
+
+#define GC_WRITE_BUDGET	16	/* per call; one position call is 12-14 by the code read (I) */
+/* MPC CUR_VUPDATE_LOCK_SET0 (OPP0): seg3 0x9000 + 0x513 dwords (dcn_3_1_4_offset.h) */
+#define GC_CURSOR_LOCK	0x2544c
+#define GC_CURSOR_CONTROL	0x0ece0	/* HUBP0 CURSOR0_0_CURSOR_CONTROL */
+#define GC_CNVC_CONTROL		0x106c4	/* CNVC_CUR0_CURSOR0_CONTROL */
+
+enum { GC_OK, GC_REFUSED };
+
+/* one cursor call: begin resets the per-call part; addr persists (the programmed surface) */
+struct gc_call {
+	uint64 mc_base;		/* fb_mc_base: the buffers' MC addresses */
+	uint32 max;		/* the SIZE limit per axis */
+	uint32 addr;		/* the SURFACE_ADDRESS low dword last accepted; 0: none */
+	uint32 writes;		/* in this call */
+	bool locked;		/* the MPC cursor lock is set (a 1 without its 0 yet) */
+};
+
+void gc_begin(struct gc_call* c);
+/* a write (BAR5 dword offset, as gm_reg_class): GC_OK or GC_REFUSED (the call then aborts) */
+int gc_reg_class(struct gc_call* c, uint32 dword, uint32 v);
+
+#endif	/* RDCN_GATE_CURSOR_H */

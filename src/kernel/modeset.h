@@ -33,6 +33,9 @@ enum { RDCN_REAL_HEAD0_ANY = 1 << 2 };
  * for the head (dc_mode) stays, so only the front end is rebuilt (P2b.6) */
 enum { RDCN_STEP_DRY = 1 << 0, RDCN_STEP_FAIL = 1 << 1, RDCN_STEP_REVERT = 1 << 2,
 	RDCN_STEP_FRONTEND = 1 << 3 };
+/* the cursor step (docs/AMDGPU-P2C-PLAN.md 2.4): QUIESCE before every commit (enable 0, the shape
+ * kept), REARM after head 0's publish (the clean revert's too) */
+enum { RDCN_CUR_QUIESCE = 1, RDCN_CUR_REARM = 2 };
 /* injected failures (settings fail_at modeset[1][-verify]) */
 enum { RDCN_FAIL_NONE, RDCN_FAIL_COMMIT, RDCN_FAIL_VERIFY };
 
@@ -44,6 +47,8 @@ struct rdcn_ms_ops {
 	status_t (*verify)(void* c, int head, const dcn_mode* m, const dcn_surface* s, uint32 f);
 	void (*publish)(void* c, int head, const dcn_mode* m, const dcn_surface* s);
 	void (*log)(const char* fmt, ...) __attribute__((format(printf, 1, 2)));
+	/* RDCN_CUR_*; may be NULL. Never part of the verdict: a failure is logged only */
+	status_t (*cursor)(void* c, int head, uint32 how);
 };
 
 struct rdcn_ms_head {

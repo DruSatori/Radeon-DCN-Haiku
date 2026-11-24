@@ -82,6 +82,12 @@
  * first) and RDCN_SET_MODE (the sink's range, then rdcn_modeset head 0, no
  * hold, no return); both and the head commands share one command lock
  * (B_BUSY to the loser).
+ * P2c.0b (docs/AMDGPU-P2C-PLAN.md 2.1-2.7): head 0's hardware cursor behind the
+ * setting hw_cursor (default false): RDCN_CURSOR_SET/MOVE/RESET, the machine's
+ * quiesce/rearm, the dev commands cursor off|shape <n>|move <x> <y>, settings
+ * cursor_tint and fail_at cursor|cursor-verify|cursor-move, GATE_CURSOR. In
+ * this build (RDCN_CURSOR_LIVE 0) every cursor call returns B_UNSUPPORTED
+ * before the backend: no cursor write and no VRAM write is reachable.
  * After each: the write trace (refused writes per register) and the state.
  * /dev/misc/radeon_dcn_trace reads back every kept write (trace_read).
  *
@@ -114,6 +120,7 @@ typedef enum bios_type_enum bios_type_enum;
 #include "../../driver/p1a/p1a_gate.h"
 #include "gate_modeset.h"
 #include "modeset.h"
+#include "rdcn_cursor.h"
 #include "rdcn_ioctl.h"
 #include "rdcn_dmode.h"
 #include "rdcn_pattern.h"
@@ -403,6 +410,22 @@ static int sModes = RDCN_LIST_DEFAULT;	/* setting modes: the policy of the accel
  */
 static int32 sCmdLock;
 static struct rdcn_modes sModeList;	/* head 0's, built once under the lock; version 0: not yet */
+/* P2c: head 0's hardware cursor (its code is below the modeset steps) */
+enum { CUR_FAIL_NONE, CUR_FAIL_SET, CUR_FAIL_VERIFY, CUR_FAIL_MOVE };
+static struct {
+	bool on, tint;		/* settings hw_cursor, cursor_tint */
+	uint32 fail;		/* CUR_FAIL_*: fail_at cursor[-verify|-move], once per boot */
+	bool lost;		/* no more cursor writes this boot */
+	bool armed, shown;	/* a shape is programmed; the cursor is to be visible */
+	bool acc;		/* the accelerant owns it (RDCN_CURSOR_RESET): dev shapes refused */
+	int buf;		/* the buffer the hardware scans (0 A, 1 B), -1: none */
+	uint32 w, h, pitch, hx, hy;
+	int32 x, y;		/* the hotspot's position (clamped to the published mode) */
+	uint32 shapes, moves, writes, refused, moveFails;
+	bigtime_t maxUs;	/* the slowest backend call */
+	area_id area;
+	uint32* map;		/* the two buffers, write-combined (decision 5) */
+} sCur = { .buf = -1, .area = -1 };
 
 static status_t
 bringup_run(struct bringup* b)
@@ -451,9 +474,18 @@ bringup_settings(void)
 		sBu.failAt = -1;
 		if (strncmp(f, "modeset", 7) == 0 && (*r == '\0' || strcmp(r, "-verify") == 0))
 			sMs.fail[h] = *r == '\0' ? RDCN_FAIL_COMMIT : RDCN_FAIL_VERIFY;
-		else
+		/* P2c 2.7: fail_at cursor, cursor-verify, cursor-move */
+		else if ((sCur.fail = strcmp(f, "cursor") == 0 ? CUR_FAIL_SET
+				: strcmp(f, "cursor-verify") == 0 ? CUR_FAIL_VERIFY
+				: strcmp(f, "cursor-move") == 0 ? CUR_FAIL_MOVE : CUR_FAIL_NONE) == CUR_FAIL_NONE)
 			report("settings: fail_at \"%s\" is not a step; ignored\n", f);
 	}
+	sCur.on = get_driver_boolean_parameter(set, "hw_cursor", false, true);
+	sCur.tint = get_driver_boolean_parameter(set, "cursor_tint", false, true);
+	if (sCur.on || sCur.tint || sCur.fail != CUR_FAIL_NONE)
+		report("settings: hw_cursor %s, cursor_tint %s, fail_at cursor %u (1 set, 2 verify, 3 move)"
+			"%s\n", sCur.on ? "true" : "false", sCur.tint ? "true" : "false", sCur.fail,
+			RDCN_CURSOR_LIVE ? "" : "; this build has no hardware cursor path");
 	const char* modes = get_driver_parameter(set, "modes", NULL, NULL);
 	for (int i = 0; modes != NULL && i < 3; i++)
 		if (strcmp(modes, kModes[i]) == 0)
@@ -758,6 +790,10 @@ report_state(const char* s)
 		" refused %u out-of-BAR %u\n", s, worker_stack_high_water(), gHost.writes_done,
 		gHost.writes_dropped, gHost.oob);
 	report("%s: scanout gate after: %s\n", s, scanout_gate(&g) ? "PASS" : "FAIL");
+	report("%s: cursor: shapes %u moves %u writes %u refused %u move failures %u max %lld us"
+		" lost %s owner %s\n", s, sCur.shapes, sCur.moves, sCur.writes, sCur.refused,
+		sCur.moveFails, (long long)sCur.maxUs, sCur.lost ? "yes" : "no",
+		sCur.acc ? "accelerant" : "none");
 }
 
 /* P1c.1a: PSP firmware load, then dmub_srv takes over (no DC) */
@@ -2624,8 +2660,207 @@ ms_publish(void* c, int head, const dcn_mode* m, const dcn_surface* s)
 		" at %u +- 2 frames/s\n", n, (uint32)(sizeof(sSnapRegs) / sizeof(sSnapRegs[0])), sLitFps);
 }
 
+/*
+ * P2c (docs/AMDGPU-P2C-PLAN.md 2.1-2.7): head 0's hardware cursor. Every call runs under the
+ * command lock, opens GATE_CURSOR only over GATE_CLOSED and closes it on every path; any refusal
+ * makes the cursor lost for the boot (2.3 safe failure), a refused DMUB command also DEGRADED.
+ */
+static uint32 sCurPx[RDCN_CURSOR_MAX * RDCN_CURSOR_MAX];	/* the shape copied in (64 KiB) */
+
+static status_t
+cur_ready(void)
+{
+	if (!RDCN_CURSOR_LIVE || !sCur.on)
+		return B_UNSUPPORTED;	/* the setting off (and this build): the path is never entered */
+	if (atomic_get(&sBu.state) != BU_UP || atomic_get(&sMs.state) != RDCN_MS_UP
+		|| !sMs.head[0].live || sCur.lost)
+		return B_NOT_ALLOWED;	/* decision 7: DEAD or DEGRADED; stuck is allowed */
+	return B_OK;
+}
+
+static void
+cur_lose(const char* why)
+{
+	if (!sCur.lost)
+		report("cursor: lost for the boot: %s\n", why);
+	sCur.lost = true;
+	sCur.armed = sCur.shown = false;
+	trace_cursor_forget();
+}
+
+/* one backend call under GATE_CURSOR: attr (the shape in buffer buf) or the position */
+static status_t
+cur_call(bool attr, int buf, bool show)
+{
+	const struct dcn_backend_ops* k = kBackends[0];
+	if (sCur.lost)
+		return B_NOT_ALLOWED;
+	if (gHost.gate != GATE_CLOSED)
+		return B_BUSY;
+	bigtime_t t0 = system_time();
+	gHost.gate = GATE_CURSOR;
+	trace_cursor_begin(gHost.fb_mc_base, !attr);
+	status_t st = attr ? k->cursor_attr(sBackend, 0, RDCN_CURSOR_BUF(buf), sCur.w, sCur.h,
+			sCur.pitch, sCur.hx, sCur.hy, DCN_CURSOR_PREMUL)
+		: k->cursor_pos(sBackend, 0, sCur.x, sCur.y, show);
+	uint32 n;
+	bool dmub, clean = trace_cursor_end(&n, &dmub);
+	gHost.gate = GATE_CLOSED;
+	bigtime_t us = system_time() - t0;
+	sCur.writes += n;
+	if (us > sCur.maxUs)
+		sCur.maxUs = us;
+	if (dmub)
+		atomic_set(&sMs.state, RDCN_MS_DEGRADED);	/* P2B decision 15 */
+	if (!clean) {
+		sCur.refused++;
+		cur_lose(dmub ? "a DMUB command under GATE_CURSOR" : "a write refused by GATE_CURSOR");
+		return B_NOT_ALLOWED;
+	}
+	return st;
+}
+
+/* the hotspot inside the published mode (plan 2.2) */
+static void
+cur_clamp(void)
+{
+	const dcn_mode* m = &sMs.head[0].mode;
+	sCur.x = sCur.x < 0 ? 0 : sCur.x >= (int32)m->hdisplay ? (int32)m->hdisplay - 1 : sCur.x;
+	sCur.y = sCur.y < 0 ? 0 : sCur.y >= (int32)m->vdisplay ? (int32)m->vdisplay - 1 : sCur.y;
+}
+
+/* the cursor off; the shape is forgotten (reset) or kept (the machine's quiesce) */
+static status_t
+cur_off(bool forget)
+{
+	status_t st = sCur.armed ? cur_call(false, 0, false) : B_OK;
+	if (forget) {
+		sCur.armed = sCur.shown = false;
+		trace_cursor_forget();
+	}
+	return st;
+}
+
+/*
+ * sCurPx (pitch x h, premultiplied) -> the idle buffer, read back, then its attributes and the
+ * position: the hardware switches shape and surface in one frame (DC's cursor lock). An error
+ * leaves the cursor off and the shape not kept (2.6)
+ */
+static status_t
+cur_set(uint32 w, uint32 h, uint32 hx, uint32 hy)
+{
+	status_t st = cur_ready();
+	uint32 pitch = rdcn_cursor_pitch(w);
+	if (st != B_OK)
+		return st;
+	if (!rdcn_cursor_ok(w, h, pitch, hx, hy))
+		return B_BAD_VALUE;
+	if (sCur.fail == CUR_FAIL_SET) {
+		sCur.fail = CUR_FAIL_NONE;
+		report("cursor: fail_at cursor (driver settings): shape refused before any write\n");
+		cur_off(true);
+		return B_ERROR;
+	}
+	if (sCur.map == NULL) {
+		void* virt;
+		sCur.area = sBar0Size < RDCN_CURSOR_VRAM + RDCN_CURSOR_MAP_BYTES ? B_BAD_VALUE
+			: map_physical_memory(DRIVER_NAME " cursor", sBar0 + RDCN_CURSOR_VRAM,
+				RDCN_CURSOR_MAP_BYTES, B_ANY_KERNEL_ADDRESS | B_WRITE_COMBINING_MEMORY,
+				B_KERNEL_READ_AREA | B_KERNEL_WRITE_AREA, &virt);
+		if (sCur.area < 0) {
+			report("cursor: map VRAM [56, 56.5) MiB: %s\n", strerror(sCur.area));
+			return sCur.area;
+		}
+		sCur.map = virt;
+	}
+	int i = rdcn_cursor_idle(sCur.buf);
+	volatile uint32* d = sCur.map + (size_t)i * RDCN_CURSOR_BUF_BYTES / 4;
+	uint32 n = pitch * h, bad = 0;
+	for (uint32 k = 0; k < n; k++) {	/* cursor_tint: red and blue swapped, to tell it by eye */
+		uint32 p = sCurPx[k];
+		d[k] = sCurPx[k] = sCur.tint ? (p & 0xff00ff00u) | (p >> 16 & 0xff) | (p & 0xff) << 16 : p;
+	}
+	__asm__ __volatile__("sfence" ::: "memory");
+	for (uint32 k = 0; k < n; k += n / 8 + 1)	/* as ms_fill: a few dwords back */
+		bad += d[k] != sCurPx[k];
+	if (bad != 0) {
+		report("cursor: buffer %c read-back: %u mismatches\n", 'A' + i, bad);
+		cur_off(true);
+		return B_IO_ERROR;
+	}
+	sCur.w = w;
+	sCur.h = h;
+	sCur.pitch = pitch;
+	sCur.hx = hx;
+	sCur.hy = hy;
+	st = cur_call(true, i, false);
+	if (st == B_OK && sCur.fail == CUR_FAIL_VERIFY) {
+		sCur.fail = CUR_FAIL_NONE;
+		report("cursor: fail_at cursor-verify (driver settings): the programmed shape fails\n");
+		st = B_ERROR;
+	}
+	if (st == B_OK) {
+		sCur.buf = i;
+		sCur.armed = true;
+		sCur.shapes++;
+		st = cur_call(false, 0, sCur.shown);
+	}
+	if (st != B_OK) {
+		report("cursor: shape %ux%u hot %u,%u in buffer %c: %s; the cursor is off\n", w, h, hx, hy,
+			'A' + i, strerror(st));
+		sCur.armed = true;	/* the hardware has an address: the off goes through DC */
+		cur_off(true);
+	}
+	return st;
+}
+
+/* the hotspot to (x, y), show or hide; no shape yet: only remembered */
+static status_t
+cur_move(int32 x, int32 y, bool show)
+{
+	status_t st = cur_ready();
+	if (st != B_OK)
+		return st;
+	sCur.x = x;
+	sCur.y = y;
+	sCur.shown = show;
+	cur_clamp();
+	if (!sCur.armed)
+		return B_OK;
+	if (sCur.fail == CUR_FAIL_MOVE) {
+		sCur.fail = CUR_FAIL_NONE;
+		report("cursor: fail_at cursor-move (driver settings): this move fails\n");
+		st = B_ERROR;
+	} else
+		st = cur_call(false, 0, show);
+	sCur.moves++;
+	if (st != B_OK && ++sCur.moveFails >= 3)	/* decision 6: frozen, lost after 3 */
+		cur_lose("3 failed moves");
+	else if (st != B_OK)
+		report("cursor: move to %d,%d failed (%s); frozen, %u of 3\n", sCur.x, sCur.y,
+			strerror(st), sCur.moveFails);
+	return st;
+}
+
+/* the machine's step (2.4): head 0 only, and only with a shape */
+static status_t
+ms_cursor(void* c, int head, uint32 how)
+{
+	if (head != 0 || !sCur.armed || cur_ready() != B_OK)
+		return B_OK;
+	if (how == RDCN_CUR_QUIESCE)
+		return cur_off(false);
+	cur_clamp();	/* the new stream: its attributes again, then the clamped position */
+	status_t st = cur_call(true, sCur.buf, false);
+	if (st == B_OK)
+		st = cur_call(false, 0, sCur.shown);
+	if (st != B_OK)
+		cur_lose("rearm failed");
+	return st;
+}
+
 static const struct rdcn_ms_ops kMsOps = { ms_validate, ms_fill, ms_commit, ms_verify, ms_publish,
-	report };
+	report, ms_cursor };
 
 /* after the first UP of a bring-up machine: head 0 runs the adopted mode on the GOP surface */
 static void
@@ -3020,6 +3255,46 @@ cmd_head(const char* cmd)
 	return st;
 }
 
+/*
+ * P2c 2.7 dev commands: cursor off (disabled and lost: restart app_server for the software
+ * cursor), cursor shape <16|32|64|128> (the test arrow, hotspot at its tip), cursor move <x> <y>.
+ * shortcut: cursor on <s>, cursor-plan and cursor-test are P2c.1-P2c.3
+ */
+static status_t
+cmd_cursor(const char* cmd)
+{
+	static uint32 arrow[RDCN_CURSOR_MAX * RDCN_CURSOR_MAX];
+	const char* p = cmd + 7;
+	status_t st;
+	if (!cmd_lock()) {
+		report("%s: refused: another head command or an accelerant call runs\n", cmd);
+		return B_BUSY;
+	}
+	if (strcmp(p, "off") == 0) {
+		st = sCur.armed ? cur_off(true) : B_OK;
+		cur_lose("dev command cursor off");
+	} else if (sCur.acc)
+		st = B_NOT_ALLOWED;	/* the accelerant owns the cursor */
+	else if (strncmp(p, "shape ", 6) == 0) {
+		p += 6;
+		uint32 n = parse_num(&p);
+		st = (n != 16 && n != 32 && n != 64 && n != 128) || *p != '\0' ? B_BAD_VALUE
+			: (rdcn_cursor_arrow(n, arrow), rdcn_cursor_convert(RDCN_SPACE_RGBA32, arrow, n * 4,
+				n, n, 0, 0, sCurPx));
+		if (st == B_OK)
+			st = cur_set(n, n, 0, 0);
+	} else {
+		p += 5;
+		uint32 x = parse_num(&p);
+		p += *p == ' ';
+		uint32 y = parse_num(&p);
+		st = *p != '\0' ? B_BAD_VALUE : cur_move(x, y, true);
+	}
+	cmd_unlock();
+	report("%s: %s\n", cmd, strerror(st));
+	return st;
+}
+
 /* P2b.9, under the command lock: head 0's list for the accelerant, once (D2, D5) */
 static status_t
 modes_build(void)
@@ -3166,6 +3441,50 @@ rdcn_control(void* cookie, uint32 op, void* arg, size_t len)
 				strerror(st));
 			return st;
 		}
+		/* P2c 2.5: the command lock, B_BUSY to the loser (app_server holds its own write lock) */
+		case RDCN_CURSOR_SET:
+		{
+			struct rdcn_cursor_shape c;
+			if (len < sizeof(c))
+				return B_BAD_VALUE;
+			if (user_memcpy(&c, arg, sizeof(c)) != B_OK)
+				return B_BAD_ADDRESS;
+			status_t st = cur_ready();
+			if (st != B_OK)
+				return st;
+			if (!rdcn_cursor_ok(c.width, c.height, c.pitch, c.hot_x, c.hot_y))
+				return B_BAD_VALUE;
+			if (!cmd_lock())
+				return B_BUSY;
+			st = user_memcpy(sCurPx, c.bits, (size_t)c.pitch * c.height * 4) != B_OK
+				? B_BAD_ADDRESS : cur_set(c.width, c.height, c.hot_x, c.hot_y);
+			cmd_unlock();
+			return st;
+		}
+		case RDCN_CURSOR_MOVE:
+		{
+			struct rdcn_cursor_move c;
+			if (len < sizeof(c))
+				return B_BAD_VALUE;
+			if (user_memcpy(&c, arg, sizeof(c)) != B_OK)
+				return B_BAD_ADDRESS;
+			if (!cmd_lock())
+				return B_BUSY;
+			status_t st = cur_move(c.x, c.y, (c.flags & RDCN_CURSOR_SHOW) != 0);
+			cmd_unlock();
+			return st;
+		}
+		case RDCN_CURSOR_RESET:
+		{
+			if (!cmd_lock())
+				return B_BUSY;
+			status_t st = cur_ready();
+			if (st == B_OK)
+				st = cur_off(true);
+			sCur.acc = sCur.acc || st == B_OK;
+			cmd_unlock();
+			return st;
+		}
 	}
 	return B_DEV_INVALID_IOCTL;
 }
@@ -3234,6 +3553,13 @@ rdcn_write(void* cookie, off_t pos, const void* buf, size_t* len)
 		trace_selftest();
 		rdcn_ms_selftest(report);
 		return B_OK;
+	}
+	if (strcmp(cmd, "cursor off") == 0 || strncmp(cmd, "cursor shape ", 13) == 0
+		|| strncmp(cmd, "cursor move ", 12) == 0) {
+		status_t st = cmd_cursor(cmd);
+		if (st != B_OK)
+			*len = 0;
+		return st;
 	}
 	if (strncmp(cmd, "validate ", 9) == 0 || strncmp(cmd, "plan-modeset ", 13) == 0
 		|| strncmp(cmd, "modeset ", 8) == 0 || strncmp(cmd, "stream-off ", 11) == 0) {

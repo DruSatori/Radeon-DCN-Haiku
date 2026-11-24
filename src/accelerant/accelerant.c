@@ -15,6 +15,10 @@
  * of another timing is RDCN_SET_MODE (the frame buffer stays the GOP surface
  * at its pitch; P2b.9a: listed modes only, run as listed), the pixel-clock
  * limits span the size's listed refresh rates at the caller's totals.
+ * P2c (docs/AMDGPU-P2C-PLAN.md 2.5): the cursor hooks B_SET_CURSOR_BITMAP,
+ * B_MOVE_CURSOR, B_SHOW_CURSOR, offered only when the driver's
+ * RDCN_CURSOR_RESET at INIT_ACCELERANT succeeds (setting hw_cursor on, the
+ * bring-up UP); otherwise NULL and app_server draws the cursor in software.
  */
 #include <Accelerant.h>
 #include <OS.h>
@@ -28,6 +32,7 @@ typedef enum bios_type_enum bios_type_enum;
 #include <unistd.h>
 
 #include "rdcn_ioctl.h"
+#include "rdcn_cursor.h"
 #include "rdcn_dmode.h"
 
 #include <errno.h>
@@ -41,7 +46,11 @@ static struct {
 	sem_id retrace;
 	struct rdcn_modes modes;	/* count 0: the live mode alone */
 	display_mode mode;	/* what SET_DISPLAY_MODE accepted (app_server compares it) */
+	bool cursor;		/* the driver offers the hardware cursor (primary only) */
+	struct rdcn_cursor_move pos;	/* the last position, kept across failed moves */
 } sInfo = { -1, false, -1, -1, NULL, NULL, -1 };
+
+_Static_assert((int)B_RGB32 == RDCN_SPACE_RGB32 && (int)B_RGBA32 == RDCN_SPACE_RGBA32, "color spaces");
 
 /* the primary and every clone */
 static status_t
@@ -93,6 +102,8 @@ rdcn_init_accelerant(int device)
 	}
 	sInfo.fb_area = info.area;
 	sInfo.fb = info.address;
+	/* a crashed app_server's cursor is replaced, not inherited (2.1); B_OK only when offered */
+	sInfo.cursor = ioctl(device, RDCN_CURSOR_RESET, NULL, 0) == 0;
 	return B_OK;
 }
 
@@ -161,8 +172,10 @@ rdcn_get_mode_list(display_mode* modes)
 {
 	if (sInfo.modes.count == 0)
 		modes[0] = sInfo.shared->current_mode;
-	for (uint32 i = 0; i < sInfo.modes.count; i++)
+	for (uint32 i = 0; i < sInfo.modes.count; i++) {
 		modes[i] = rdcn_display_mode(&sInfo.modes.modes[i]);
+		modes[i].flags |= sInfo.cursor ? B_HARDWARE_CURSOR : 0;	/* decision 9 (app_server ignores it) */
+	}
 	return B_OK;
 }
 
@@ -246,6 +259,35 @@ rdcn_get_edid_info(void* info, size_t size, uint32* version)
 	return B_OK;
 }
 
+/* any error: app_server draws this cursor in software (P2c 1.1) */
+static status_t
+rdcn_set_cursor_bitmap(uint16 w, uint16 h, uint16 hx, uint16 hy, color_space space, uint16 bpr,
+	const uint8* bits)
+{
+	static uint32 px[RDCN_CURSOR_MAX * RDCN_CURSOR_MAX];
+	status_t st = rdcn_cursor_convert(space, bits, bpr, w, h, hx, hy, px);
+	if (st != B_OK)
+		return st;
+	struct rdcn_cursor_shape c = { w, h, hx, hy, rdcn_cursor_pitch(w), 0, px };
+	return ioctl(sInfo.device, RDCN_CURSOR_SET, &c, sizeof(c)) == 0 ? B_OK : errno;
+}
+
+/* void hooks: a failure is dropped, the position kept for the next event (2.6) */
+static void
+rdcn_move_cursor(uint16 x, uint16 y)
+{
+	sInfo.pos.x = x;
+	sInfo.pos.y = y;
+	ioctl(sInfo.device, RDCN_CURSOR_MOVE, &sInfo.pos, sizeof(sInfo.pos));
+}
+
+static void
+rdcn_show_cursor(bool visible)
+{
+	sInfo.pos.flags = visible ? RDCN_CURSOR_SHOW : 0;
+	ioctl(sInfo.device, RDCN_CURSOR_MOVE, &sInfo.pos, sizeof(sInfo.pos));
+}
+
 void*
 get_accelerant_hook(uint32 feature, void* data)
 {
@@ -278,6 +320,13 @@ get_accelerant_hook(uint32 feature, void* data)
 			return (void*)rdcn_get_frame_buffer_config;
 		case B_GET_PIXEL_CLOCK_LIMITS:
 			return (void*)rdcn_get_pixel_clock_limits;
+		/* B_SET_CURSOR_SHAPE omitted (decision 4): every cursor reaches the bitmap hook */
+		case B_SET_CURSOR_BITMAP:
+			return sInfo.cursor ? (void*)rdcn_set_cursor_bitmap : NULL;
+		case B_MOVE_CURSOR:
+			return sInfo.cursor ? (void*)rdcn_move_cursor : NULL;
+		case B_SHOW_CURSOR:
+			return sInfo.cursor ? (void*)rdcn_show_cursor : NULL;
 	}
 	return NULL;
 }

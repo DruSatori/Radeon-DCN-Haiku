@@ -9,10 +9,12 @@
  *   P1c.3   detect (no link training), read_edid
  *   P1d.0   adopt_boot (registers only, also on a PROBE backend at load),
  *           validate_mode, set_mode (ADOPT: seamless takeover, plan 2.3),
- *           set_surface (flip), flip_status, get_vblank, set_cursor(off)
+ *           set_surface (flip), flip_status, get_vblank
  *   P2b.0   two heads (P2B plan 2.4): head 0 the adopted link, head 1 any
  *           other; a non-ADOPT set_mode commits a new stream beside the live
  *           ones; set_dpms OFF is stream-off
+ *   P2c.0b  cursor_attr, cursor_pos (ABI 3): DC's own program_cursor_* (not the
+ *           dc_stream_program_* wrappers: no z10 restore, no DMUB lock)
  *   later   dpms on, backlight, events, suspend/resume: B_UNSUPPORTED
  * At load only a PROBE backend exists (no DC); everything else runs from a
  * host command.
@@ -42,6 +44,7 @@ struct dcn_backend {
 		struct dc_stream_state *stream;
 		struct dc_plane_state *plane;
 		uint32 conn;
+		uint32 hot_x, hot_y;	/* the cursor shape's hotspot (cursor_attr) */
 	} head[2];
 	uint32 dml_runs, dml_hash, dml_mismatch;
 };
@@ -553,6 +556,11 @@ struct mcall {
 	uint64 *addr, *count;
 	bool *pending;
 	status_t st;
+	/* cursor_attr / cursor_pos */
+	uint64 cur_off;
+	uint32 cur_w, cur_h, cur_pitch, cur_hx, cur_hy;
+	int32 cur_x, cur_y;
+	bool cur_show;
 };
 
 static status_t on_worker(struct dcn_backend *b, void (*fn)(void *), struct mcall *c)
@@ -1064,10 +1072,75 @@ static status_t dcb_get_vblank(struct dcn_backend *b, uint32 crtc, uint64 *count
 	return on_worker(b, do_vblank, &c);
 }
 
-static status_t dcb_set_cursor(struct dcn_backend *b, uint32 crtc, const void *img, int32 x,
-	int32 y, bool on)
+/* P2c plan 1.2: DC's lower cursor calls on the worker; the host's GATE_CURSOR sees every write */
+static void do_cursor_attr(void *arg)
 {
-	return on ? B_UNSUPPORTED : B_OK;	/* the cursor is never enabled in P1d (plan 5.1) */
+	struct mcall *c = arg;
+	struct head *hd = &c->b->head[c->crtc];
+	struct dc_cursor_attributes a;
+
+	memset(&a, 0, sizeof(a));
+	a.address.quad_part = c->b->dm.ops->fb_mc_base + c->cur_off;
+	a.pitch = c->cur_pitch;
+	a.width = c->cur_w;
+	a.height = c->cur_h;
+	a.color_format = CURSOR_MODE_COLOR_PRE_MULTIPLIED_ALPHA;
+	a.rotation_angle = ROTATION_ANGLE_0;
+	c->st = B_BAD_VALUE;
+	if (!dc_stream_set_cursor_attributes(hd->stream, &a))
+		return;
+	program_cursor_attributes(c->b->dc, hd->stream);
+	/* a front-end rebuild reprograms a stream's cursor when it has an address (dcn10_hwseq.c
+	 * :3168): the host's quiesce/rearm owns the cursor across a modeset (plan 2.4) */
+	hd->stream->cursor_attributes.address.quad_part = 0;
+	hd->hot_x = c->cur_hx;
+	hd->hot_y = c->cur_hy;
+	c->st = B_OK;
+}
+
+static void do_cursor_pos(void *arg)
+{
+	struct mcall *c = arg;
+	struct head *hd = &c->b->head[c->crtc];
+	struct dc_cursor_position p;
+
+	memset(&p, 0, sizeof(p));
+	p.x = c->cur_x;
+	p.y = c->cur_y;
+	p.x_hotspot = hd->hot_x;
+	p.y_hotspot = hd->hot_y;
+	p.enable = c->cur_show;
+	c->st = B_BAD_VALUE;
+	if (!dc_stream_set_cursor_position(hd->stream, &p))
+		return;
+	program_cursor_position(c->b->dc, hd->stream);
+	c->st = B_OK;
+}
+
+static status_t dcb_cursor_attr(struct dcn_backend *b, uint32 crtc, uint64 offset, uint32 w,
+	uint32 h, uint32 pitch, uint32 hot_x, uint32 hot_y, uint32 format)
+{
+	struct mcall c = { .crtc = crtc, .cur_off = offset, .cur_w = w, .cur_h = h,
+		.cur_pitch = pitch, .cur_hx = hot_x, .cur_hy = hot_y };
+
+	if (crtc >= 2 || b->head[crtc].stream == NULL || b->head[crtc].plane == NULL)
+		return B_NO_INIT;
+	if (format != DCN_CURSOR_PREMUL)
+		return B_BAD_VALUE;
+	c.conn = b->head[crtc].conn;
+	return on_worker(b, do_cursor_attr, &c);
+}
+
+static status_t dcb_cursor_pos(struct dcn_backend *b, uint32 crtc, int32 x, int32 y, bool show)
+{
+	struct mcall c = { .crtc = crtc, .cur_x = x, .cur_y = y, .cur_show = show };
+
+	if (crtc >= 2 || b->head[crtc].stream == NULL || b->head[crtc].plane == NULL)
+		return B_NO_INIT;
+	if (x < 0 || y < 0)
+		return B_BAD_VALUE;
+	c.conn = b->head[crtc].conn;
+	return on_worker(b, do_cursor_pos, &c);
 }
 
 /* state summary for the report (P1c.1b exit criteria, plan 8 table) */
@@ -1271,7 +1344,8 @@ const dcn_backend_ops dcn_backend_dc = {
 	.set_mode = dcb_set_mode,
 	.set_surface = dcb_set_surface,
 	.flip_status = dcb_flip_status,
-	.set_cursor = dcb_set_cursor,
+	.cursor_attr = dcb_cursor_attr,
+	.cursor_pos = dcb_cursor_pos,
 	.set_dpms = dcb_set_dpms,
 	.set_backlight = dcb_set_backlight,
 	.get_vblank = dcb_get_vblank,

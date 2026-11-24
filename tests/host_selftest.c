@@ -8,10 +8,11 @@
  * kernel's selftest command runs), and (P2b.3b) the P2b.3 dry plans replayed
  * through GATE_MODESET with mutated writes and DMUB commands; (P2b.9) the
  * accelerant's list, SET policy, display_mode conversion and pixel-clock
- * limits on the Samsung fixture. Built and run by
- * tools/check_build.sh:
+ * limits on the Samsung fixture; (P2c.0a) the cursor layout, shape checks,
+ * converter, A/B choice, GATE_CURSOR and the machine's quiesce/rearm. Built and
+ * run by tools/check_build.sh:
  *   cc -Iinclude -Isrc/kernel tests/host_selftest.c src/kernel/modeset.c
- *     src/kernel/gate_modeset.c
+ *     src/kernel/gate_modeset.c src/kernel/gate_cursor.c
  *   ./a.out docs/trace
  */
 #include <stdarg.h>
@@ -22,7 +23,9 @@
 #include "rdcn_edid.h"
 #include "rdcn_pattern.h"
 #include "gate_modeset.h"
+#include "gate_cursor.h"
 #include "modeset.h"
+#include "rdcn_cursor.h"
 #define P1A_HOST_TYPES
 #include "../driver/p1a/p1a_gate.h"
 
@@ -1169,6 +1172,221 @@ gop_cases(void)
 	}
 }
 
+/*
+ * P2c.0a (docs/AMDGPU-P2C-PLAN.md 2.1, 2.3, 2.5): the cursor surface layout, the shape checks,
+ * the converter, the A/B choice and GATE_CURSOR on the write sequences DC's cursor code makes
+ * (by the code read: the dry plans of P2c.1 replace them), with the mutations of 2.3
+ */
+static uint32
+gc_run(struct gc_call* c, const uint32 (*w)[2], uint32 n)
+{
+	uint32 refused = 0;
+	gc_begin(c);
+	for (uint32 i = 0; i < n; i++)
+		refused += gc_reg_class(c, w[i][0] / 4, w[i][1]) == GC_REFUSED;
+	return refused;
+}
+
+/* one write after a clean attribute call (the address programmed) */
+static int
+gc_one(const struct gc_call* base, uint32 b, uint32 v)
+{
+	struct gc_call c = *base;
+	gc_begin(&c);
+	return gc_reg_class(&c, b / 4, v);
+}
+
+/* the P2b dry plans: every write to HUBP0's cursor block or CNVC_CUR0 keeps the value (so the
+ * optional same-value hardening of decision 3 would replay at 0 refused); -1: no fixture */
+static int
+fixture_cursor_changes(const char* dir, const char* name)
+{
+	char path[512], line[256];
+	snprintf(path, sizeof(path), "%s/%s", dir, name);
+	FILE* f = fopen(path, "r");
+	int n = 0;
+	if (f == NULL)
+		return -1;
+	while (fgets(line, sizeof(line), f) != NULL) {
+		unsigned seq, b, v, o;
+		if (sscanf(line, "%u g6 R 0x%x new 0x%x old 0x%x", &seq, &b, &v, &o) == 4 && v != o
+			&& ((b >= 0x0ece0 && b <= 0x0ed20) || (b >= 0x106c4 && b <= 0x106d0)))
+			n++;
+	}
+	fclose(f);
+	return n;
+}
+
+static void
+cursor_cases(const char* dir)
+{
+	static uint32 in[RDCN_CURSOR_MAX * RDCN_CURSOR_MAX], out[RDCN_CURSOR_MAX * RDCN_CURSOR_MAX];
+	char what[160];
+	/* 2.1 layout */
+	check(RDCN_CURSOR_BUF(0) == RDCN_SLOT_RESERVE && RDCN_CURSOR_BUF(1) == RDCN_SLOT_RESERVE + (256 << 10)
+		&& RDCN_CURSOR_BUF_BYTES == 256 * 256 * 4 && RDCN_CURSOR_MAP_BYTES == 512 << 10
+		&& RDCN_CURSOR_BUF(0) % 4096 == 0 && RDCN_CURSOR_BUF(1) % 4096 == 0
+		&& RDCN_CURSOR_BUF(1) + RDCN_CURSOR_BUF_BYTES <= (64ull << 20),
+		"cursor: A at 56 MiB, B at 56.25 MiB, 256 KiB each (256x256x4), 4 KiB aligned, in the reserve");
+	/* the A/B choice: the first shape A, then each new one the buffer not scanned */
+	int buf = -1, seq[4];
+	for (int i = 0; i < 4; i++)
+		seq[i] = buf = rdcn_cursor_idle(buf);
+	check(seq[0] == 0 && seq[1] == 1 && seq[2] == 0 && seq[3] == 1,
+		"cursor: A/B buffer choice A B A B (the idle one each time)");
+	/* pitch and the shape checks (size <= 128, pitch 64/128/256, hotspot) */
+	check(rdcn_cursor_pitch(0) == 0 && rdcn_cursor_pitch(1) == 64 && rdcn_cursor_pitch(64) == 64
+		&& rdcn_cursor_pitch(65) == 128 && rdcn_cursor_pitch(128) == 128
+		&& rdcn_cursor_pitch(129) == 256 && rdcn_cursor_pitch(256) == 256
+		&& rdcn_cursor_pitch(257) == 0, "cursor: pitch 64/128/256 by width, 0 above 256");
+	check(rdcn_cursor_ok(16, 16, 64, 0, 0) && rdcn_cursor_ok(128, 128, 128, 127, 127)
+		&& rdcn_cursor_ok(1, 128, 64, 0, 127) && rdcn_cursor_ok(65, 1, 128, 64, 0),
+		"cursor: shapes 16x16 hot 0,0, 128x128 hot 127,127, 1x128, 65x1 accepted");
+	check(!rdcn_cursor_ok(129, 16, 256, 0, 0) && !rdcn_cursor_ok(16, 129, 64, 0, 0)
+		&& !rdcn_cursor_ok(0, 16, 0, 0, 0) && !rdcn_cursor_ok(16, 0, 64, 0, 0)
+		&& !rdcn_cursor_ok(256, 256, 256, 0, 0) && !rdcn_cursor_ok(64, 64, 96, 0, 0)
+		&& !rdcn_cursor_ok(64, 64, 128, 0, 0) && !rdcn_cursor_ok(65, 16, 64, 0, 0)
+		&& !rdcn_cursor_ok(16, 16, 64, 16, 0) && !rdcn_cursor_ok(16, 16, 64, 0, 16)
+		&& !rdcn_cursor_ok(128, 128, 128, 128, 0),
+		"cursor: refused: 129 wide or high, 0, 256x256 (decision 4), pitch 96 or not the width's,"
+		" hotspot outside the shape");
+	/* straight to premultiplied: rounding at alpha 0, 1, 127, 254, 255 */
+	check(rdcn_premul(0x00ffffff) == 0 && rdcn_premul(0x01ff807f) == 0x01010100
+		&& rdcn_premul(0x7fff8001) == 0x7f7f4000 && rdcn_premul(0xfeff8001) == 0xfefe7f01
+		&& rdcn_premul(0xff123456) == 0xff123456,
+		"cursor: premultiplied rounding at alpha 0, 1, 127, 254, 255");
+	/* B_RGB32 forced opaque, B_RGBA32 premultiplied, rows padded to the pitch with 0 */
+	for (uint32 i = 0; i < 16 * 16; i++)
+		in[i] = 0x00102030 + i;
+	memset(out, 0xee, sizeof(out));
+	bool pad = rdcn_cursor_convert(RDCN_SPACE_RGB32, in, 64, 16, 16, 0, 0, out) == B_OK;
+	for (uint32 y = 0; pad && y < 16; y++)
+		for (uint32 x = 0; x < 64; x++)
+			pad = pad && out[y * 64 + x] == (x < 16 ? (0xff102030 + y * 16 + x) : 0);
+	check(pad && out[16 * 64] == 0xeeeeeeee, "cursor: B_RGB32 16x16 opaque, rows padded to pitch 64,"
+		" nothing past pitch x height");
+	in[0] = 0x80ff0000;	/* half-transparent red, a wider source row (bpr 80) */
+	check(rdcn_cursor_convert(RDCN_SPACE_RGBA32, in, 80, 16, 2, 0, 0, out) == B_OK
+		&& out[0] == 0x80800000 && out[64] == rdcn_premul(in[20]),
+		"cursor: B_RGBA32 premultiplied, rows read at bytes-per-row 80");
+	check(rdcn_cursor_convert(0x0005, in, 64, 16, 16, 0, 0, out) == B_BAD_VALUE
+		&& rdcn_cursor_convert(0x0004, in, 64, 16, 16, 0, 0, out) == B_BAD_VALUE
+		&& rdcn_cursor_convert(RDCN_SPACE_RGBA32, NULL, 64, 16, 16, 0, 0, out) == B_BAD_VALUE
+		&& rdcn_cursor_convert(RDCN_SPACE_RGBA32, in, 60, 16, 16, 0, 0, out) == B_BAD_VALUE
+		&& rdcn_cursor_convert(RDCN_SPACE_RGBA32, in, 1024, 256, 16, 0, 0, out) == B_BAD_VALUE
+		&& rdcn_cursor_convert(RDCN_SPACE_RGBA32, in, 64, 16, 16, 16, 0, out) == B_BAD_VALUE,
+		"cursor: converter refuses other spaces (RGB16, CMAP8), no bits, a short row, 256 wide,"
+		" a hotspot outside");
+	/* the fixtures: the test arrows with hotspots at the tip, near it, the centre and the corner */
+	static const uint32 kShape[][3] = { { 16, 0, 0 }, { 32, 1, 1 }, { 64, 31, 31 }, { 128, 127, 127 } };
+	for (uint32 k = 0; k < 4; k++) {
+		uint32 n = kShape[k][0], p = rdcn_cursor_pitch(n);
+		rdcn_cursor_arrow(n, in);
+		bool ok = rdcn_cursor_convert(RDCN_SPACE_RGBA32, in, n * 4, n, n, kShape[k][1], kShape[k][2],
+			out) == B_OK && out[0] == 0xff000000 && out[(n - 1) * p + 1] == 0xff000000
+			&& out[(n / 2 + 1) * p + 1] == 0xffffffff && out[1] == 0 && (p == n || out[n] == 0);
+		/* the alpha edge: right of the arrow, bottom half, straight red ramp x * 255 / (n - 1) */
+		uint32 x = 3 * n / 4, y = n / 2, a = x * 255 / (n - 1);
+		ok = ok && out[y * p + n - 1] == 0xffff0000 && out[y * p + x] == rdcn_premul(a << 24 | 0xff0000)
+			&& (out[y * p + x] >> 16 & 0xff) == (255 * a + 127) / 255;
+		snprintf(what, sizeof(what), "cursor: fixture arrow %ux%u hot %u,%u: edge, fill, alpha ramp,"
+			" padding", n, n, kShape[k][1], kShape[k][2]);
+		check(ok, what);
+	}
+
+	/* GATE_CURSOR: an attribute call (program_cursor_attributes: lock, HUBP, CNVC, white level,
+	 * unlock) and a position call (lock, POSITION, HOT_SPOT, DST_OFFSET, the enables, unlock) */
+	struct gc_call c = { 0x0000008000000000ull, RDCN_CURSOR_MAX, 0, 0, false };
+	uint32 lo = (uint32)(c.mc_base + RDCN_CURSOR_BUF(1)), hi = (uint32)(c.mc_base >> 32);
+	const uint32 attr[][2] = { { GC_CURSOR_LOCK, 1 }, { 0x0ece8, hi }, { 0x0ece4, lo },
+		{ 0x0ecec, 64 << 16 | 64 }, { GC_CURSOR_CONTROL, 0x01000204 }, { 0x0ec70, 0x300 },
+		{ GC_CNVC_CONTROL, 0x00000024 }, { 0x106d0, 0x3c000000 }, { GC_CURSOR_LOCK, 0 } };
+	const uint32 pos[][2] = { { GC_CURSOR_LOCK, 1 }, { 0x0ecf0, 960 << 16 | 540 },
+		{ 0x0ecf4, 0 }, { 0x0ecfc, 0 }, { GC_CURSOR_CONTROL, 0x01000205 },
+		{ GC_CNVC_CONTROL, 0x00000025 }, { GC_CURSOR_LOCK, 0 } };
+	check(gc_run(&c, pos, 7) == 2 && c.addr == 0, "gate cursor: both enables before any address"
+		" refused");
+	check(gc_run(&c, attr, 9) == 0 && c.addr == lo && !c.locked && gc_run(&c, pos, 7) == 0
+		&& !c.locked, "gate cursor: attribute call (9 writes) then position call (7): 0 refused");
+	struct gc_call cA = c;	/* buffer A too */
+	check(gc_one(&cA, 0x0ece4, (uint32)(c.mc_base + RDCN_CURSOR_BUF(0))) == GC_OK,
+		"gate cursor: buffer A's address accepted");
+	static const struct { uint32 b, v; const char* what; } kMut[] = {
+		{ GC_CURSOR_CONTROL + 0x370, 0x01000205, "another pipe's CURSOR_CONTROL" },
+		{ 0x0ece4, (uint32)(0x0000008000000000ull + (40u << 20)), "an address outside [56, 64) MiB" },
+		{ 0x0ece4, (uint32)(0x0000008000000000ull + RDCN_CURSOR_BUF(0) + 4096), "an address inside"
+			" A but not its start" },
+		{ 0x0ece8, 0x81, "SURFACE_ADDRESS_HIGH != the MC base" },
+		{ GC_CURSOR_CONTROL, 0x01000305, "CURSOR_MODE 3 (un-premultiplied)" },
+		{ GC_CURSOR_CONTROL, 0x01000005, "CURSOR_MODE 0 (mono)" },
+		{ GC_CURSOR_CONTROL, 0x01030205, "pitch field 3 (no such pitch, as 96)" },
+		{ GC_CURSOR_CONTROL, 0x01000215, "2x magnify" },
+		{ GC_CURSOR_CONTROL, 0x01100205, "rotation/mirroring bypass" },
+		{ GC_CNVC_CONTROL, 0x00000035, "CNVC CUR0_MODE 3" },
+		{ 0x0ecec, 129 << 16 | 64, "SIZE 129 wide" },
+		{ 0x0ecec, 64 << 16, "SIZE 0 high" },
+		{ 0x0ecf0, 0x4000, "POSITION outside 14 bits" },
+		{ 0x0ecf4, 0x100, "HOT_SPOT 256" },
+		{ 0x0ecfc, 0x2000, "DST_OFFSET outside its field" },
+		{ GC_CURSOR_LOCK + 0x14, 1, "the lock of OPP1" },
+		{ GC_CURSOR_LOCK, 2, "the lock register with 2" },
+		{ 0x0ed00, 0, "CURSOR_MEM_PWR_CTRL" },
+		{ 0x0da58, 0x300, "DMCUB_INBOX1_WPTR" },
+		{ 0x0da54, 0, "a DMCUB inbox register" },
+		{ 0x58a0c, 0x04, "the SMU message C2PMSG_67" },
+		{ 0x14004, 0, "OTG0_OTG_CONTROL" },
+	};
+	uint32 caught = 0;
+	for (uint32 i = 0; i < sizeof(kMut) / sizeof(kMut[0]); i++) {
+		bool r = gc_one(&c, kMut[i].b, kMut[i].v) == GC_REFUSED;
+		caught += r;
+		if (!r)
+			printf("     not refused: %s\n", kMut[i].what);
+	}
+	snprintf(what, sizeof(what), "gate cursor: %u mutations refused (another pipe, address, HIGH,"
+		" mode, pitch, magnify, bypass, size, fields, OPP1 lock, MEM_PWR, DMUB, SMU, OTG)", caught);
+	check(caught == sizeof(kMut) / sizeof(kMut[0]), what);
+	struct gc_call c0 = c;
+	c0.addr = 0;	/* forgotten (reset, lost) */
+	check(gc_one(&c0, GC_CURSOR_CONTROL, 0x01000205) == GC_REFUSED
+		&& gc_one(&c0, GC_CNVC_CONTROL, 0x25) == GC_REFUSED
+		&& gc_one(&c0, GC_CURSOR_CONTROL, 0x01000204) == GC_OK,
+		"gate cursor: enable with address 0 refused (HUBP and CNVC), disable allowed");
+	uint32 many[17][2];
+	for (int i = 0; i < 17; i++) {
+		many[i][0] = 0x0ecf0;
+		many[i][1] = i;
+	}
+	struct gc_call cb = c;
+	check(gc_run(&cb, many, 16) == 0 && gc_run(&cb, many, 17) == 1
+		&& gc_reg_class(&cb, 0x0ecf0 / 4, 0) == GC_REFUSED,
+		"gate cursor: 16 writes per call allowed, the 17th refused");
+	/* an MC base whose buffers would cross a 4 GiB line: no address is accepted */
+	struct gc_call cx = { 0x00000080ffc00000ull, RDCN_CURSOR_MAX, 0, 0, false };
+	check(gc_one(&cx, 0x0ece4, (uint32)(cx.mc_base + RDCN_CURSOR_BUF(0))) == GC_REFUSED,
+		"gate cursor: buffers across a 4 GiB line refused");
+	/* decision 3 hardening precondition, the tables unchanged: the P2b dry plans never change the
+	 * HUBP0 cursor block or CNVC_CUR0 */
+	static const char* const kPlans[] = { "p2b3-head0-plan.txt", "p2b3-head1-plan.txt",
+		"p2b6-head0-plan.txt", "p2b7-head0-p50-plan.txt", "p2b7-head0-return-plan.txt",
+		"p2b7-head0-p50-plan-v10.txt", "p2b7-head0-return-plan-v10.txt",
+		"p2b9b-head0-1050p60-plan.txt", "p2b9b-head0-1050p60-return-plan.txt",
+		"p2b9b-head0-480p60-plan.txt", "p2b9b-head0-480p60-return-plan.txt",
+		"p2b9b-head0-576p50-plan.txt", "p2b9b-head0-576p50-return-plan.txt",
+		"p2b9b-head0-600p60-plan.txt", "p2b9b-head0-600p60-return-plan.txt",
+		"p2b9b-head0-720p60-plan.txt", "p2b9b-head0-720p60-return-plan.txt",
+		"p2b9b-head0-768p60-plan.txt", "p2b9b-head0-768p60-return-plan.txt" };
+	int changed = 0, files = 0;
+	for (uint32 i = 0; i < sizeof(kPlans) / sizeof(kPlans[0]); i++) {
+		int k = fixture_cursor_changes(dir, kPlans[i]);
+		files += k >= 0;
+		changed += k > 0 ? k : 0;
+	}
+	snprintf(what, sizeof(what), "cursor: %d P2b dry plans write the HUBP0 cursor block and CNVC_CUR0"
+		" only with the same value (%d changes)", files, changed);
+	check(files == (int)(sizeof(kPlans) / sizeof(kPlans[0])) && changed == 0, what);
+}
+
 int
 main(int argc, char** argv)
 {
@@ -1210,6 +1428,7 @@ main(int argc, char** argv)
 	check(rdcn_ms_selftest(say), "modeset machine and slots");
 	accel_cases(dir);
 	gop_cases();
+	cursor_cases(dir);
 	printf("host selftest: %s (%d failed)\n", sBad == 0 ? "PASS" : "FAIL", sBad);
 	return sBad != 0;
 }

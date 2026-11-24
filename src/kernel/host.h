@@ -35,7 +35,11 @@ enum {
 	GATE_PLAN,	/* P1d.1 modeset plan: every write dropped and recorded (old, new) */
 	GATE_COMMIT,	/* P1d.2 seamless commit: lit path by class (trace.c commit_class) */
 	GATE_MODESET,	/* P2b.3b full modeset of one head (gate_modeset.c), any refusal aborts */
+	GATE_CURSOR,	/* P2c one cursor call on head 0 (gate_cursor.c), only over GATE_CLOSED */
 };
+/* P2c.0b: 0 = no cursor call reaches the backend and GATE_CURSOR refuses every write; P2c.2
+ * (the first real cursor, a U stage) sets 1 */
+#define RDCN_CURSOR_LIVE	0
 
 struct host {
 	pci_info pci;
@@ -96,6 +100,13 @@ void trace_modeset_begin(const struct gm_scope* s);
 bool trace_modeset_clean(void);
 /* a dry plan's writes [from, to) classified as GATE_MODESET would (simulated old values) */
 bool trace_modeset_report(uint32 from, uint32 to, const char* s);
+/* P2c GATE_CURSOR: one cursor call (gate_cursor.c); quiet: a position call, its allowed writes
+ * counted, not kept in the ring. End: false when a write or DMUB command was refused (the call
+ * aborted; the MPC lock and both enables put back); *writes the call's, *dmub a DMUB refusal */
+void trace_cursor_begin(uint64 mc_base, bool quiet);
+bool trace_cursor_end(uint32* writes, bool* dmub);
+/* the cursor surface is forgotten (reset, lost): an enable needs a new address first */
+void trace_cursor_forget(void);
 /* dcn_host_ops.dmub_cmd: the commit's DMUB command allowlist */
 void host_dmub_cmd(void* h, const uint32* cmd);
 

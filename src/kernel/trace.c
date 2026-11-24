@@ -9,6 +9,8 @@
  */
 #include "host.h"
 #include "gate_modeset.h"
+#include "gate_cursor.h"
+#include "rdcn_cursor.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -217,6 +219,9 @@ static struct gm_scope sGm;	/* GATE_MODESET's head (trace_modeset_begin) */
 static bool sGmActive;		/* a modeset stage: its DMUB commands follow sGm, dry ones too */
 
 static const char* denied(uint32 dword);
+/* P2c GATE_CURSOR: the call (gate_cursor.c), its abort, a quiet (position) call, a DMUB refusal */
+static struct gc_call sGc = { .max = RDCN_CURSOR_MAX };
+static bool sGcAbort, sGcQuiet, sGcDmub;
 
 /* OTG0 V_TOTAL_MIN/MAX/CONTROL at the no-DRR values P1d.1 read (all 0) */
 static bool
@@ -351,6 +356,12 @@ void
 host_dmub_cmd(void* hp, const uint32* c)
 {
 	struct host* h = hp;
+	if (h->gate == GATE_CURSOR) {	/* none expected (plan 1.2): every one refused, inbox closed */
+		sDmubVeto = sDmubStale = sGcAbort = sGcDmub = true;
+		report("dmub gate: cmd type %u sub_type %u under GATE_CURSOR -> REFUSED (inbox closed"
+			" until reboot)\n", c[0] & 0xff, (c[0] >> 8) & 0xff);
+		return;
+	}
 	bool gm = sGmActive && (h->gate == GATE_MODESET || h->gate == GATE_PLAN);
 	if (h->gate != GATE_COMMIT && h->gate != GATE_PLAN && h->gate != GATE_MODESET)
 		return;
@@ -589,6 +600,15 @@ allowed(struct host* h, uint32 dword, uint32 v)
 			trace_commit_abort("a write outside GATE_MODESET");
 			return false;
 		}
+		case GATE_CURSOR:
+			if (!RDCN_CURSOR_LIVE || sGcAbort)
+				return false;
+			if (gc_reg_class(&sGc, dword, v) == GC_OK)
+				return true;
+			sGcAbort = true;
+			report("cursor: [0x%05x] <- 0x%08x REFUSED (GATE_CURSOR, write %u of the call)\n",
+				dword * 4, v, sGc.writes);
+			return false;
 		case GATE_OPEN:
 		{
 			const char* what = denied(dword);
@@ -649,7 +669,8 @@ host_wr32(void* hp, uint32 dword, uint32 v, const char* who)
 		sTrace = calloc(TRACE_ENTRIES, sizeof(*sTrace));
 	bool noread = read_sensitive(dword);
 	uint32 old = noread ? 0 : h->mmio[dword];
-	record(h, dword, v, old, ok, noread, who);
+	if (!ok || h->gate != GATE_CURSOR || !sGcQuiet)	/* positions: counted only (plan 2.3) */
+		record(h, dword, v, old, ok, noread, who);
 	if (dword == C2PMSG_83)
 		sSmuParam = v;
 	if (dword == C2PMSG_67 && h->gate != GATE_DMUB)
@@ -663,6 +684,37 @@ host_wr32(void* hp, uint32 dword, uint32 v, const char* who)
 	}
 	h->writes_done++;
 	h->mmio[dword] = v;
+}
+
+void
+trace_cursor_begin(uint64 mc_base, bool quiet)
+{
+	sGc.mc_base = mc_base;
+	gc_begin(&sGc);
+	sGcAbort = sGcDmub = false;
+	sGcQuiet = quiet;
+}
+
+bool
+trace_cursor_end(uint32* writes, bool* dmub)
+{
+	*writes = sGc.writes;
+	*dmub = sGcDmub;
+	if (!sGcAbort)
+		return true;
+	/* safe failure (plan 2.3): the lock released, both enables cleared past the gate */
+	if (sGc.locked)
+		host_revert_wr32(GC_CURSOR_LOCK / 4, 0);
+	host_revert_wr32(GC_CURSOR_CONTROL / 4, gHost.mmio[GC_CURSOR_CONTROL / 4] & ~1u);
+	host_revert_wr32(GC_CNVC_CONTROL / 4, gHost.mmio[GC_CNVC_CONTROL / 4] & ~1u);
+	sGc.addr = 0;
+	return false;
+}
+
+void
+trace_cursor_forget(void)
+{
+	sGc.addr = 0;
 }
 
 uint32

@@ -19,6 +19,9 @@
  *     the lit head disturbed (lit_changed). Returns the original error.
  * A dry run (RDCN_MS_DRY) stops after 6, logs a read-only verify of the
  * unchanged hardware and marks the boot planned.
+ * P2c (docs/AMDGPU-P2C-PLAN.md 2.4): the cursor step quiesces the head's cursor
+ * before its commit (dry too) and re-arms head 0's after each publish (also the
+ * revert's); its result never changes the modeset's.
  */
 #include "modeset.h"
 #include "rdcn_edid.h"
@@ -84,6 +87,15 @@ rdcn_gop_plan(const dcn_mode* m, const dcn_surface* gop, uint32 fbw, uint32 fbh,
 	return RDCN_GOP_REBUILD;
 }
 
+static void
+cursor(struct rdcn_ms* ms, int head, uint32 how)
+{
+	if (ms->ops->cursor != NULL && ms->ops->cursor(ms->ctx, head, how) != B_OK
+		&& how == RDCN_CUR_REARM)
+		ms->ops->log("modeset: head %d cursor rearm failed: the cursor stays off; the modeset"
+			" result is unchanged\n", head);
+}
+
 /* step 9: the original error stays the result. reread: verify only, no rebuild of the lit pipe.
  * Head 0 is stuck for the boot after any revert (decision 4: no second try) */
 static void
@@ -104,6 +116,7 @@ revert(struct rdcn_ms* ms, int head, bool reread)
 	if (ok && head == 0) {
 		h->live = true;
 		o->publish(ms->ctx, 0, m, s);
+		cursor(ms, 0, RDCN_CUR_REARM);
 	} else if (ok)
 		h->live = false;
 	else if (head == 0)
@@ -158,6 +171,7 @@ run(struct rdcn_ms* ms, int head, const dcn_mode* m, uint32 flags)
 	uint32 f = (dry ? RDCN_STEP_DRY : 0)
 		| (!dry && ms->fail[head] == RDCN_FAIL_COMMIT ? RDCN_STEP_FAIL : 0)
 		| (head == 0 && same_timing(m, &h->dc_mode) ? RDCN_STEP_FRONTEND : 0);
+	cursor(ms, head, RDCN_CUR_QUIESCE);
 	st = o->commit(ms->ctx, head, m, m != NULL ? &s : NULL, f);
 	bool committed = st == B_OK;
 	if (committed && m != NULL)
@@ -183,8 +197,10 @@ run(struct rdcn_ms* ms, int head, const dcn_mode* m, uint32 flags)
 		h->mode = *m;
 		h->surf = s;
 	}
-	if (head == 0)
+	if (head == 0) {
 		o->publish(ms->ctx, 0, m, &s);
+		cursor(ms, 0, RDCN_CUR_REARM);
+	}
 	return B_OK;
 }
 
@@ -308,8 +324,17 @@ quiet(const char* fmt, ...)
 {
 }
 
+/* q quiesce, a rearm */
+static status_t
+fake_cursor(void* c, int head, uint32 how)
+{
+	return fake(how == RDCN_CUR_QUIESCE ? 'q' : 'a', 0);
+}
+
 static const struct rdcn_ms_ops kFake = { fake_validate, fake_fill, fake_commit, fake_verify,
 	fake_publish, quiet };
+static const struct rdcn_ms_ops kFakeCur = { fake_validate, fake_fill, fake_commit, fake_verify,
+	fake_publish, quiet, fake_cursor };
 static const dcn_mode kNative = { 148500, 1920, 2008, 2052, 2200, 1080, 1084, 1089, 1125, 3 };
 static const dcn_mode kX = { 74250, 1280, 1390, 1430, 1650, 720, 725, 730, 750, 3 };
 static const dcn_mode kY = { 65000, 1024, 1048, 1184, 1344, 768, 771, 777, 806, 0 };
@@ -593,10 +618,32 @@ rdcn_ms_selftest(void (*log)(const char* fmt, ...))
 	tall.vsync_end = 1205;
 	tall.vtotal = 1235;
 	CASE(!rdcn_slot_pick(&ms, 0, &tall, &s));
+	/* P2c 2.4: quiesce (q) before every commit, dry too; rearm (a) after head 0's publish and a
+	 * clean revert's, none after DEAD or on head 1; a failed rearm leaves the result and state */
+	fake_reset(&ms, true);
+	ms.ops = &kFakeCur;
+	CASE(fake_case(&ms, 0, &kNative, RDCN_MS_FORCE, 0, B_OK, "VFqCYPa", RDCN_MS_UP));
+	CASE(fake_case(&ms, 0, &kX, 0, 1u << 6, B_OK, "VFqCYPa", RDCN_MS_UP) && ms.head[0].live
+		&& !ms.head[0].stuck && same_timing(&ms.head[0].mode, &kX));
+	CASE(fake_case(&ms, 0, &kY, 0, 1u << 4, B_ERROR, "VFqCYRrPa", RDCN_MS_UP) && ms.head[0].stuck
+		&& same_timing(&ms.head[0].mode, &kX));
+	fake_reset(&ms, true);
+	ms.ops = &kFakeCur;
+	CASE(fake_case(&ms, 0, &kX, 0, 1u << 3, B_ERROR, "VFqCrPa", RDCN_MS_UP) && ms.head[0].stuck);
+	fake_reset(&ms, true);
+	ms.ops = &kFakeCur;
+	CASE(fake_case(&ms, 0, &kX, 0, 1u << 4 | 1u << 6, B_ERROR, "VFqCYRr", RDCN_MS_DEAD));
+	CASE(fake_case(&ms, 0, &kNative, 0, 0, B_NOT_ALLOWED, "", RDCN_MS_DEAD));
+	fake_reset(&ms, true);
+	ms.ops = &kFakeCur;
+	CASE(fake_case(&ms, 1, &kX, 0, 0, B_OK, "VFqCY", RDCN_MS_UP));
+	CASE(fake_case(&ms, 1, NULL, 0, 0, B_OK, "qcy", RDCN_MS_UP));
+	CASE(fake_case(&ms, 0, &kX, RDCN_MS_DRY, 0, B_OK, "VFqDE", RDCN_MS_UP));
 #undef CASE
 	log("selftest: modeset machine (fake steps: gates, dry plan, success, a failure at every"
 		" step, revert, DEAD, head-1 stuck, B_BUSY, fail_at, negatives, head 0 native geometry,"
-		" frontend by DC's mode, revert rule, revert to the previous mode, SET no-op) and"
+		" frontend by DC's mode, revert rule, revert to the previous mode, SET no-op, cursor"
+		" quiesce/rearm) and"
 		" surfaces GOP/head 1:"
 		" %u cases, wrong %u: %s\n", n, bad, bad == 0 ? "PASS" : "FAIL");
 	return bad == 0;

@@ -1,0 +1,180 @@
+From 97fdbd1bff6f8b27108e3e482b740eb7f94b611d Mon Sep 17 00:00:00 2001
+From: Dru Satori <dru@druware.com>
+Date: Tue, 24 Nov 2026 13:28:54 -0500
+Subject: [PATCH 3/4] app_server: show drag bitmaps with a bitmap hardware
+ cursor
+
+AccelerantHWInterface only ever passed the plain cursor to the
+accelerant, and the software cursor, which is the only place the
+cursor and drag bitmap composite was drawn, is suppressed while the
+hardware cursor is enabled. With an accelerant that accepts every
+cursor through B_SET_CURSOR_BITMAP, drag images were therefore never
+shown.
+
+When the accelerant has B_SET_CURSOR_BITMAP, let HWInterface build the
+composite first and push CursorAndDragBitmap() to the hardware, from
+SetCursor() and from a new SetDragBitmap() override, like
+RemoteHWInterface already does (see 82873c6ece). If the accelerant
+refuses the composite (for example because it is larger than the
+hardware cursor), fall back to the software cursor and draw it, and go
+back to the hardware cursor once the drag ends. fHardwareCursorEnabled
+is now set under the exclusive lock, since the desktop and event
+dispatcher threads can both update the cursor. Sizes and the hotspot
+are checked before they are cast to uint16.
+
+Accelerants without B_SET_CURSOR_BITMAP, which is every one in the
+tree, keep the previous code path.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../interface/local/AccelerantHWInterface.cpp | 93 +++++++++++++++++--
+ .../interface/local/AccelerantHWInterface.h   |  4 +
+ 2 files changed, 89 insertions(+), 8 deletions(-)
+
+diff --git a/src/servers/app/drawing/interface/local/AccelerantHWInterface.cpp b/src/servers/app/drawing/interface/local/AccelerantHWInterface.cpp
+index 2cc739fe1a..463f9aea35 100644
+--- a/src/servers/app/drawing/interface/local/AccelerantHWInterface.cpp
++++ b/src/servers/app/drawing/interface/local/AccelerantHWInterface.cpp
+@@ -1231,12 +1231,93 @@ void
+ AccelerantHWInterface::SetCursor(ServerCursor* cursor)
+ {
+ 	// cursor should never be NULL, but let us be safe!!
+-	if (cursor == NULL || LockExclusiveAccess() == false)
++	if (cursor == NULL)
+ 		return;
+ 
++	if (fAccSetCursorBitmap != NULL) {
++		// Let HWInterface adopt the cursor first, so that the hardware gets
++		// it composed with the drag bitmap, if there is one.
++		HWInterface::SetCursor(cursor);
++		_UpdateHardwareCursor();
++		return;
++	}
++
++	if (LockExclusiveAccess() == false)
++		return;
++
++	bool cursorSet = _SetHardwareCursor(cursor);
++
++	UnlockExclusiveAccess();
++
++	fHardwareCursorEnabled = cursorSet;
++
++	HWInterface::SetCursor(cursor);
++		// HWInterface claims ownership of cursor.
++}
++
++
++void
++AccelerantHWInterface::SetDragBitmap(const ServerBitmap* bitmap,
++	const BPoint& offsetFromCursor)
++{
++	HWInterface::SetDragBitmap(bitmap, offsetFromCursor);
++
++	if (fAccSetCursorBitmap != NULL)
++		_UpdateHardwareCursor();
++}
++
++
++/*!	Pushes the cursor, composed with the drag bitmap if any, to the
++	hardware, or falls back to the software cursor if it is refused.
++*/
++void
++AccelerantHWInterface::_UpdateHardwareCursor()
++{
++	if (LockExclusiveAccess() == false)
++		return;
++
++	// every composite rebuild is followed by its own update under the
++	// exclusive lock, so the last push carries the newest composite
++	ServerCursorReference cursor = CursorAndDragBitmap();
++	if (!cursor.IsSet()) {
++		UnlockExclusiveAccess();
++		return;
++	}
++
++	bool wasEnabled = fHardwareCursorEnabled;
++	bool cursorSet = _SetHardwareCursor(cursor.Get());
++	fHardwareCursorEnabled = cursorSet;
++		// set under the lock, so an older update cannot overwrite it
++
++	UnlockExclusiveAccess();
++
++	if (wasEnabled && !cursorSet && LockParallelAccess()) {
++		// HWInterface did not draw the software cursor while the hardware
++		// cursor was enabled, so draw it now.
++		if (fFloatingOverlaysLock.Lock()) {
++			IntRect r = _CursorFrame();
++			_DrawCursor(r);
++			Invalidate(r);
++			fFloatingOverlaysLock.Unlock();
++		}
++		UnlockParallelAccess();
++	}
++}
++
++
++/*!	The exclusive access lock must be held. Returns whether the hardware
++	cursor shows \a cursor; the caller sets fHardwareCursorEnabled.
++*/
++bool
++AccelerantHWInterface::_SetHardwareCursor(ServerCursor* cursor)
++{
+ 	bool cursorSet = false;
+ 
+-	if (fAccSetCursorBitmap != NULL) {
++	// the hook takes uint16 sizes, a large drag image would wrap
++	if (fAccSetCursorBitmap != NULL && cursor->Width() <= 0xffff
++		&& cursor->Height() <= 0xffff && cursor->BytesPerRow() <= 0xffff
++		&& cursor->GetHotSpot().x >= 0 && cursor->GetHotSpot().x <= 0xffff
++		&& cursor->GetHotSpot().y >= 0 && cursor->GetHotSpot().y <= 0xffff) {
+ 		// Bitmap cursor
+ 		// TODO are x and y switched for this, too?
+ 		uint16 xHotSpot = (uint16)cursor->GetHotSpot().x;
+@@ -1253,6 +1334,7 @@ AccelerantHWInterface::SetCursor(ServerCursor* cursor)
+ 
+ 	if (!cursorSet && cursor->CursorData() != NULL && fAccSetCursorShape != NULL) {
+ 		// BeOS BCursor, 16x16 monochrome
++		// (a drag composite has no CursorData(), so never gets here)
+ 		uint8 size = cursor->CursorData()[0];
+ 		// CursorData()[1] is color depth (always monochrome)
+ 		// x and y are switched
+@@ -1308,12 +1390,7 @@ AccelerantHWInterface::SetCursor(ServerCursor* cursor)
+ 	if (fAccShowCursor != NULL)
+ 		fAccShowCursor(cursorSet);
+ 
+-	UnlockExclusiveAccess();
+-
+-	fHardwareCursorEnabled = cursorSet;
+-
+-	HWInterface::SetCursor(cursor);
+-		// HWInterface claims ownership of cursor.
++	return cursorSet;
+ }
+ 
+ 
+diff --git a/src/servers/app/drawing/interface/local/AccelerantHWInterface.h b/src/servers/app/drawing/interface/local/AccelerantHWInterface.h
+index 7717b03f8e..05fda5fb86 100644
+--- a/src/servers/app/drawing/interface/local/AccelerantHWInterface.h
++++ b/src/servers/app/drawing/interface/local/AccelerantHWInterface.h
+@@ -80,6 +80,8 @@ public:
+ 	virtual	void				SetCursor(ServerCursor* cursor);
+ 	virtual	void				SetCursorVisible(bool visible);
+ 	virtual	void				MoveCursorTo(float x, float y);
++	virtual	void				SetDragBitmap(const ServerBitmap* bitmap,
++									const BPoint& offsetFromCursor);
+ 
+ 	// frame buffer access
+ 	virtual	RenderingBuffer*	FrontBuffer() const;
+@@ -103,6 +105,8 @@ private:
+ 			void				_RegionToRectParams(/*const*/ BRegion* region,
+ 									uint32* count) const;
+ 			uint32				_NativeColor(const rgb_color& color) const;
++			void				_UpdateHardwareCursor();
++			bool				_SetHardwareCursor(ServerCursor* cursor);
+ 			status_t			_FindBestMode(const display_mode& compareMode,
+ 									float compareAspectRatio,
+ 									display_mode& modeFound,
+-- 
+2.43.0
+

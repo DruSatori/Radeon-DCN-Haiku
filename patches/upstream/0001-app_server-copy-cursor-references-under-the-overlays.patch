@@ -1,0 +1,46 @@
+From f5f7a7ef6a85334185f1254064e0f4cf71a8cc1a Mon Sep 17 00:00:00 2001
+From: Dru Satori <dru@druware.com>
+Date: Tue, 24 Nov 2026 13:28:54 -0500
+Subject: [PATCH 1/4] app_server: copy cursor references under the overlays
+ lock
+
+HWInterface::Cursor() and CursorAndDragBitmap() released
+fFloatingOverlaysLock before the returned reference was copied, so
+the copy could race with SetCursor() or _AdoptDragBitmap() replacing
+the member and acquire a reference to a cursor that was just freed.
+Take the copy while the lock is held.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/servers/app/drawing/HWInterface.cpp | 6 ++++--
+ 1 file changed, 4 insertions(+), 2 deletions(-)
+
+diff --git a/src/servers/app/drawing/HWInterface.cpp b/src/servers/app/drawing/HWInterface.cpp
+index 675116a9c6..329488b757 100644
+--- a/src/servers/app/drawing/HWInterface.cpp
++++ b/src/servers/app/drawing/HWInterface.cpp
+@@ -150,8 +150,9 @@ HWInterface::Cursor() const
+ 	if (!fFloatingOverlaysLock.Lock())
+ 		return ServerCursorReference(NULL);
+ 
++	ServerCursorReference cursor = fCursor;
+ 	fFloatingOverlaysLock.Unlock();
+-	return fCursor;
++	return cursor;
+ }
+ 
+ 
+@@ -161,8 +162,9 @@ HWInterface::CursorAndDragBitmap() const
+ 	if (!fFloatingOverlaysLock.Lock())
+ 		return ServerCursorReference(NULL);
+ 
++	ServerCursorReference cursor = fCursorAndDragBitmap;
+ 	fFloatingOverlaysLock.Unlock();
+-	return fCursorAndDragBitmap;
++	return cursor;
+ }
+ 
+ 
+-- 
+2.43.0
+

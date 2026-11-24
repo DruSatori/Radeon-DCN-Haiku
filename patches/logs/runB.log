@@ -1,0 +1,12 @@
+== runB Tue Nov 24 17:35:09 EST 2026
+# drag retest r2
+hw_cursor true
+cursor_tint true
+63d51903123a05ac5400088cfa2603ef  app_server-r2
+KERN: radeon_dcn: settings: hw_cursor true, cursor_tint true, fail_at cursor 0 (1 set, 2 verify, 3 move, 4 refuse)
+/boot/system/Tracker                                 143        8    0    0 
+/boot/system/Deskbar                                 145        5    0    0 
+./app_server-r2                                      486       29    0    0 
+== syslog cursor stats
+KERN: radeon_dcn: cursor stats: shapes 0 moves 0 writes 0 refused 0 move failures 0 DMUB 0 max 0 us lost no frozen no owner none; shape 0x0 hot 0,0 buffer - at 0,0 not armed
+== U: checks 1-7 all pass

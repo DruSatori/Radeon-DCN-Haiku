@@ -1,0 +1,9 @@
+== runA Tue Nov 24 17:06:58 EST 2026
+# P2b.9a: EDID mode list
+63d51903123a05ac5400088cfa2603ef  app_server-r2
+/boot/system/Tracker                                 141        8    0    0 
+/boot/system/Deskbar                                 145        5    0    0 
+/boot/system/Tracker                                 141        8    0    0 
+/boot/system/Deskbar                                 145        5    0    0 
+/bin/bash -c cd ~/drag-test && chmod +x app_server-r2 && (nohup   768        1    0    0 
+./app_server-r2                                      771       29    0    0 

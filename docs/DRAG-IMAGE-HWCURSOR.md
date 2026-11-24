@@ -272,3 +272,8 @@ Notes:
 - The P2c.6 `hw_cursor` default needs either this patch in the user's app_server or
   acceptance of the limitation (blank drag images with a hardware cursor). See
   `docs/AMDGPU-P2C-PLAN.md` section 8e.
+
+## 6. Review (2026-11-24)
+
+See `DRAG-IMAGE-HWCURSOR-REVIEW.md`: patch split into 4 commits, findings F1-F5, accepted
+items, retest plan.

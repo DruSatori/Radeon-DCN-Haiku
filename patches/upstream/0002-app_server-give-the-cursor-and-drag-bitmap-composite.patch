@@ -1,0 +1,38 @@
+From cda3b6f9cf0222a64a64578f90be926037079287 Mon Sep 17 00:00:00 2001
+From: Dru Satori <dru@druware.com>
+Date: Tue, 24 Nov 2026 13:28:54 -0500
+Subject: [PATCH 2/4] app_server: give the cursor and drag bitmap composite an
+ alpha space
+
+_AdoptDragBitmap() created the composite with the drag bitmap's color
+space. The composite always carries alpha: the cursor is alpha-blended
+into it, the padding around cursor and bitmap is transparent and the
+whole buffer is premultiplied. Labelling it B_RGB32 for a B_RGB32 drag
+bitmap tells a consumer such as an accelerant's B_SET_CURSOR_BITMAP
+hook to treat it as opaque, which shows the padding black. The
+software cursor ignores the color space, so it is not affected.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/servers/app/drawing/HWInterface.cpp | 4 +++-
+ 1 file changed, 3 insertions(+), 1 deletion(-)
+
+diff --git a/src/servers/app/drawing/HWInterface.cpp b/src/servers/app/drawing/HWInterface.cpp
+index 329488b757..53374ea054 100644
+--- a/src/servers/app/drawing/HWInterface.cpp
++++ b/src/servers/app/drawing/HWInterface.cpp
+@@ -952,8 +952,10 @@ HWInterface::_AdoptDragBitmap()
+ 			cursorFrame.OffsetBy(shift);
+ 			bitmapFrame.OffsetBy(shift);
+ 
++			// the composite always has (premultiplied) alpha, even if the drag
++			// bitmap has none: the padding around both must stay transparent
+ 			fCursorAndDragBitmap.SetTo(new(std::nothrow) ServerCursor(combindedBounds,
+-				fDragBitmap->ColorSpace(), 0, shift), true);
++				B_RGBA32, 0, shift), true);
+ 
+ 			uint8* dst = fCursorAndDragBitmap ? (uint8*)fCursorAndDragBitmap->Bits() : NULL;
+ 			if (dst == NULL) {
+-- 
+2.43.0
+

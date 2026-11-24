@@ -1,0 +1,43 @@
+From be1d5b261d863b401a58122c3d061ce4d51f5f44 Mon Sep 17 00:00:00 2001
+From: Dru Satori <dru@druware.com>
+Date: Tue, 24 Nov 2026 13:28:54 -0500
+Subject: [PATCH 4/4] app_server: do not unhide a hidden cursor on a cursor
+ change
+
+AccelerantHWInterface showed the hardware cursor whenever a new cursor
+was accepted, even while it was hidden (BApplication::HideCursor()) or
+obscured by typing, so a cursor change, or now the end of a drag,
+made it reappear. Only show it if it is visible; SetCursorVisible()
+shows it again when it becomes visible.
+
+This also affects accelerants that only have B_SET_CURSOR_SHAPE.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../app/drawing/interface/local/AccelerantHWInterface.cpp      | 3 ++-
+ 1 file changed, 2 insertions(+), 1 deletion(-)
+
+diff --git a/src/servers/app/drawing/interface/local/AccelerantHWInterface.cpp b/src/servers/app/drawing/interface/local/AccelerantHWInterface.cpp
+index 463f9aea35..60a7794c91 100644
+--- a/src/servers/app/drawing/interface/local/AccelerantHWInterface.cpp
++++ b/src/servers/app/drawing/interface/local/AccelerantHWInterface.cpp
+@@ -1307,6 +1307,7 @@ AccelerantHWInterface::_UpdateHardwareCursor()
+ 
+ /*!	The exclusive access lock must be held. Returns whether the hardware
+ 	cursor shows \a cursor; the caller sets fHardwareCursorEnabled.
++	A hidden or obscured cursor stays hidden; SetCursorVisible() shows it.
+ */
+ bool
+ AccelerantHWInterface::_SetHardwareCursor(ServerCursor* cursor)
+@@ -1388,7 +1389,7 @@ AccelerantHWInterface::_SetHardwareCursor(ServerCursor* cursor)
+ 	}
+ 
+ 	if (fAccShowCursor != NULL)
+-		fAccShowCursor(cursorSet);
++		fAccShowCursor(cursorSet && fCursorVisible);
+ 
+ 	return cursorSet;
+ }
+-- 
+2.43.0
+

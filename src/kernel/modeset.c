@@ -324,6 +324,15 @@ quiet(const char* fmt, ...)
 {
 }
 
+/* the cursor cases' log: counts the machine's rearm-failure lines */
+static uint32 sRearmLogs;
+
+static void
+rearm_log(const char* fmt, ...)
+{
+	sRearmLogs += strstr(fmt, "cursor rearm failed") != NULL;
+}
+
 /* q quiesce, a rearm */
 static status_t
 fake_cursor(void* c, int head, uint32 how)
@@ -334,7 +343,7 @@ fake_cursor(void* c, int head, uint32 how)
 static const struct rdcn_ms_ops kFake = { fake_validate, fake_fill, fake_commit, fake_verify,
 	fake_publish, quiet };
 static const struct rdcn_ms_ops kFakeCur = { fake_validate, fake_fill, fake_commit, fake_verify,
-	fake_publish, quiet, fake_cursor };
+	fake_publish, rearm_log, fake_cursor };
 static const dcn_mode kNative = { 148500, 1920, 2008, 2052, 2200, 1080, 1084, 1089, 1125, 3 };
 static const dcn_mode kX = { 74250, 1280, 1390, 1430, 1650, 720, 725, 730, 750, 3 };
 static const dcn_mode kY = { 65000, 1024, 1048, 1184, 1344, 768, 771, 777, 806, 0 };
@@ -622,14 +631,23 @@ rdcn_ms_selftest(void (*log)(const char* fmt, ...))
 	 * clean revert's, none after DEAD or on head 1; a failed rearm leaves the result and state */
 	fake_reset(&ms, true);
 	ms.ops = &kFakeCur;
-	CASE(fake_case(&ms, 0, &kNative, RDCN_MS_FORCE, 0, B_OK, "VFqCYPa", RDCN_MS_UP));
+	sRearmLogs = 0;
+	CASE(fake_case(&ms, 0, &kNative, RDCN_MS_FORCE, 0, B_OK, "VFqCYPa", RDCN_MS_UP)
+		&& sRearmLogs == 0);
 	CASE(fake_case(&ms, 0, &kX, 0, 1u << 6, B_OK, "VFqCYPa", RDCN_MS_UP) && ms.head[0].live
-		&& !ms.head[0].stuck && same_timing(&ms.head[0].mode, &kX));
+		&& !ms.head[0].stuck && same_timing(&ms.head[0].mode, &kX) && sRearmLogs == 1);
 	CASE(fake_case(&ms, 0, &kY, 0, 1u << 4, B_ERROR, "VFqCYRrPa", RDCN_MS_UP) && ms.head[0].stuck
 		&& same_timing(&ms.head[0].mode, &kX));
 	fake_reset(&ms, true);
 	ms.ops = &kFakeCur;
 	CASE(fake_case(&ms, 0, &kX, 0, 1u << 3, B_ERROR, "VFqCrPa", RDCN_MS_UP) && ms.head[0].stuck);
+	/* the revert's rearm fails: the modeset's own error, the previous mode, UP, logged */
+	fake_reset(&ms, true);
+	ms.ops = &kFakeCur;
+	sRearmLogs = 0;
+	CASE(fake_case(&ms, 0, &kX, 0, 1u << 4 | 1u << 8, B_ERROR, "VFqCYRrPa", RDCN_MS_UP)
+		&& ms.head[0].live && ms.head[0].stuck && same_timing(&ms.head[0].mode, &kNative)
+		&& sRearmLogs == 1);
 	fake_reset(&ms, true);
 	ms.ops = &kFakeCur;
 	CASE(fake_case(&ms, 0, &kX, 0, 1u << 4 | 1u << 6, B_ERROR, "VFqCYRr", RDCN_MS_DEAD));

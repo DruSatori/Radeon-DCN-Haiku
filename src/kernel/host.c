@@ -428,7 +428,7 @@ enum { CUR_FAIL_NONE, CUR_FAIL_SET, CUR_FAIL_VERIFY, CUR_FAIL_MOVE };
 static struct {
 	bool on, tint;		/* settings hw_cursor, cursor_tint */
 	bool dev;		/* hw_cursor dev (P2c.3): the dev commands only; RDCN_CURSOR_* refused */
-	uint32 fail;		/* CUR_FAIL_*: fail_at cursor[-verify|-move], once per boot */
+	uint32 fail;		/* CUR_FAIL_*: fail_at cursor[-verify] once, -move every move until lost */
 	bool lost;		/* no more cursor writes this boot */
 	bool armed, shown;	/* a shape is programmed; the cursor is to be visible */
 	bool acc;		/* the accelerant owns it (RDCN_CURSOR_RESET): dev shapes refused */
@@ -2851,8 +2851,7 @@ cur_move(int32 x, int32 y, bool show, bool clamp)
 		cur_clamp();
 	if (!sCur.armed)
 		return B_OK;
-	if (sCur.fail == CUR_FAIL_MOVE) {
-		sCur.fail = CUR_FAIL_NONE;
+	if (sCur.fail == CUR_FAIL_MOVE) {	/* every move until lost (cur_ready refuses then) */
 		report("cursor: fail_at cursor-move (driver settings): this move fails\n");
 		st = B_ERROR;
 	} else

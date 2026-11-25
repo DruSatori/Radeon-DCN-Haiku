@@ -1,30 +1,31 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Dru Satori <dru@druware.com>
 Date: Wed, 25 Nov 2026 12:00:00 -0500
-Subject: [PATCH 3/10] app_server: drive radeon_dcn's second output beside the first
+Subject: [PATCH 3/11] app_server: drive radeon_dcn's second output beside the first
 
 With the radeon_dcn driver's head1_node setting, the second head is a
 graphics node of its own, "<first node>_1". AccelerantHWInterface opens it
-by path after the first output has its mode (the driver refuses a head-0
-timing change while head 1 is lit), with a second image of the same
-accelerant, and lights it at its largest listed mode (the fastest of that
-size). The back buffer spans both outputs, the second to the right of the
-first; Frame() reports the span and _CopyToFront() splits each rectangle
-at the seam. The second node has no hardware cursor, so the cursor is
-software on both outputs while it is attached. DPMS requests go to both,
-the second one off first and on last (the driver makes no head-1 call
-while head 0 sleeps); the getters report the first output.
+by path after the first output has its mode (the driver refuses a timing
+change of the first output while the second is lit), with a second image
+of the same accelerant, and lights it at its largest listed mode (the
+fastest of that size). The back buffer spans both outputs, the second to
+the right of the first; Frame() reports the span and _CopyToFront() splits
+each rectangle at the seam. The second node has no hardware cursor, so the
+cursor is software on both outputs while it is attached. DPMS requests go
+to both, the second one off first and on last (the driver takes no call
+for the second output while the first one is off); the getters report the
+first output.
 
 Only radeon_dcn nodes are probed; other drivers are unchanged.
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 ---
- .../interface/local/AccelerantHWInterface.cpp | 263 +++++++++++++++++-
+ .../interface/local/AccelerantHWInterface.cpp | 268 +++++++++++++++++-
  .../interface/local/AccelerantHWInterface.h   |  16 ++
- 2 files changed, 270 insertions(+), 9 deletions(-)
+ 2 files changed, 275 insertions(+), 9 deletions(-)
 
 diff --git a/src/servers/app/drawing/interface/local/AccelerantHWInterface.cpp b/src/servers/app/drawing/interface/local/AccelerantHWInterface.cpp
-index 2cc739fe1a..fad9afaa47 100644
+index 2cc739fe1a..3e717f910c 100644
 --- a/src/servers/app/drawing/interface/local/AccelerantHWInterface.cpp
 +++ b/src/servers/app/drawing/interface/local/AccelerantHWInterface.cpp
 @@ -20,6 +20,7 @@
@@ -103,8 +104,8 @@ index 2cc739fe1a..fad9afaa47 100644
  
 -	// update backbuffer if necessary
 +	// The second output goes live only after the first one has its mode:
-+	// radeon_dcn refuses a head-0 mode change while head 1 is live
-+	// (P3 decision 12), so the initial switch must come first.
++	// radeon_dcn refuses a timing change of the first output while the
++	// second one is lit, so the initial switch must come first.
 +	if (_AttachSecondOutput() != B_OK)
 +		syslog(LOG_INFO, "app_server: no second output on %s\n",
 +			fCardPath.String());
@@ -131,7 +132,7 @@ index 2cc739fe1a..fad9afaa47 100644
  
  		status = fBackBuffer.IsSet()
  			? fBackBuffer->InitCheck() : B_NO_MEMORY;
-@@ -685,6 +733,157 @@ AccelerantHWInterface::GetMode(display_mode* mode)
+@@ -685,6 +733,161 @@ AccelerantHWInterface::GetMode(display_mode* mode)
  }
  
  
@@ -171,9 +172,9 @@ index 2cc739fe1a..fad9afaa47 100644
 +}
 +
 +
-+/*!	Opens radeon_dcn's head-1 node "<head-0 node>_1" by path (P3 2.3) with
-+	its own accelerant image, and lights it at its largest mode. The
-+	caller holds the write lock.
++/*!	Opens radeon_dcn's node for the second output, "<first node>_1", by
++	path with its own accelerant image, and lights it at its largest mode.
++	The caller holds the write lock.
 +*/
 +status_t
 +AccelerantHWInterface::_AttachSecondOutput()
@@ -229,9 +230,11 @@ index 2cc739fe1a..fad9afaa47 100644
 +		return B_ERROR;
 +	}
 +
-+	// The largest listed mode, the fastest of that size (P3 decision 24).
-+	// shortcut: no stored configuration per output (one Screen, one
-+	// configuration); upgrade when Screen preferences can set the output
++	// The largest listed mode, the fastest of that size: a monitor or a
++	// capture device without a preferred mode would otherwise come up at
++	// the first listed mode, often the smallest.
++	// TODO: there is no stored configuration for this output (one Screen,
++	// one configuration), and Screen preferences cannot set its mode.
 +	uint32 count = getModeCount();
 +	if (count == 0)
 +		return B_ERROR;
@@ -268,8 +271,10 @@ index 2cc739fe1a..fad9afaa47 100644
 +	if (status != B_OK)
 +		return status;
 +
-+	// shortcut: the head-1 node has no hardware cursor (P3 decision 10), so
-+	// one software cursor serves both outputs; mixing is P3.4d
++	// The second output's node has no hardware cursor, so one software
++	// cursor serves both outputs.
++	// TODO: keep the first output's hardware cursor and switch to the
++	// software one only while the cursor is on the second output.
 +	if (fHardwareCursorEnabled) {
 +		if (fAccShowCursor != NULL)
 +			fAccShowCursor(false);
@@ -289,14 +294,15 @@ index 2cc739fe1a..fad9afaa47 100644
  status_t
  AccelerantHWInterface::_UpdateModeList()
  {
-@@ -1014,7 +1213,19 @@ AccelerantHWInterface::SetDPMSMode(uint32 state)
+@@ -1014,7 +1217,20 @@ AccelerantHWInterface::SetDPMSMode(uint32 state)
  	if (!fAccSetDPMSMode)
  		return B_UNSUPPORTED;
  
 -	return fAccSetDPMSMode(state);
 +	// Every output follows, the first one off last and on first: radeon_dcn
-+	// makes no head-1 call while head 0 sleeps. The first output's result is
-+	// the answer (DPMSMode() and DPMSCapabilities() report it only).
++	// takes no call for the second output while the first one is off. The
++	// first output's result is the answer (DPMSMode() and
++	// DPMSCapabilities() report it only).
 +	bool second = fSecondOutput.IsSet() && fSecondOutput->setDPMSMode != NULL;
 +	if (second && state != B_DPMS_ON)
 +		fSecondOutput->setDPMSMode(state);
@@ -310,7 +316,7 @@ index 2cc739fe1a..fad9afaa47 100644
  }
  
  
-@@ -1235,8 +1446,11 @@ AccelerantHWInterface::SetCursor(ServerCursor* cursor)
+@@ -1235,8 +1451,11 @@ AccelerantHWInterface::SetCursor(ServerCursor* cursor)
  		return;
  
  	bool cursorSet = false;
@@ -323,7 +329,7 @@ index 2cc739fe1a..fad9afaa47 100644
  		// Bitmap cursor
  		// TODO are x and y switched for this, too?
  		uint16 xHotSpot = (uint16)cursor->GetHotSpot().x;
-@@ -1251,7 +1465,8 @@ AccelerantHWInterface::SetCursor(ServerCursor* cursor)
+@@ -1251,7 +1470,8 @@ AccelerantHWInterface::SetCursor(ServerCursor* cursor)
  			cursor->Bits()) == B_OK;
  	}
  
@@ -333,7 +339,7 @@ index 2cc739fe1a..fad9afaa47 100644
  		// BeOS BCursor, 16x16 monochrome
  		uint8 size = cursor->CursorData()[0];
  		// CursorData()[1] is color depth (always monochrome)
-@@ -1394,6 +1609,36 @@ AccelerantHWInterface::_DrawCursor(IntRect area) const
+@@ -1394,6 +1614,36 @@ AccelerantHWInterface::_DrawCursor(IntRect area) const
  }
  
  

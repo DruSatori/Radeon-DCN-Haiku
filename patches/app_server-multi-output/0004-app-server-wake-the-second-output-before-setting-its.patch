@@ -1,0 +1,44 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Dru Satori <dru@druware.com>
+Date: Wed, 25 Nov 2026 12:00:00 -0500
+Subject: [PATCH 4/11] app_server: wake the second output before setting its mode
+
+radeon_dcn sets no mode on a head that DPMS turned off: only a DPMS ON
+wakes it, at the mode it had. The driver keeps that state when the node
+is closed, so an app_server that went away while the outputs were off
+(the screen blanker had turned them off, then app_server was killed or
+crashed) left the second output asleep, and the next app_server could not
+light it: setting the same mode is a no-op in the accelerant, and another
+mode is refused. Turn the second output on before setting its mode when
+it is attached. On an output that is on already, or dark, the ON is a
+no-op.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../drawing/interface/local/AccelerantHWInterface.cpp  | 10 ++++++++++
+ 1 file changed, 10 insertions(+)
+
+diff --git a/src/servers/app/drawing/interface/local/AccelerantHWInterface.cpp b/src/servers/app/drawing/interface/local/AccelerantHWInterface.cpp
+index 3e717f910c..986456ffea 100644
+--- a/src/servers/app/drawing/interface/local/AccelerantHWInterface.cpp
++++ b/src/servers/app/drawing/interface/local/AccelerantHWInterface.cpp
+@@ -853,6 +853,16 @@ AccelerantHWInterface::_AttachSecondOutput()
+ 			output->mode = mode;
+ 	}
+ 
++	// radeon_dcn sets no mode on an output that DPMS turned off until it is
++	// turned on again, and keeps that state when the node is closed: a
++	// previous app_server may have gone while the outputs were off. On an
++	// output that is on, or dark, this is a no-op.
++	if (output->setDPMSMode != NULL) {
++		status = output->setDPMSMode(B_DPMS_ON);
++		if (status != B_OK)
++			return status;
++	}
++
+ 	status = setMode(&output->mode);
+ 	if (status != B_OK)
+ 		return status;
+-- 
+2.43.0
+

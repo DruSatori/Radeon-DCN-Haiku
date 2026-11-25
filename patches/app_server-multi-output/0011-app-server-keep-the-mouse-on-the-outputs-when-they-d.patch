@@ -1,0 +1,303 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Dru Satori <dru@druware.com>
+Date: Wed, 25 Nov 2026 12:00:00 -0500
+Subject: [PATCH 11/11] app_server: keep the mouse on the outputs when they differ in height
+
+With two outputs side by side the desktop spans (w0 + w1) x max(h0, h1),
+so below the shorter output there is an area no output shows. The
+input_server keeps the mouse inside a rectangle only, so the cursor could
+go there and disappear, and drag windows' tabs along into it.
+
+Add HWInterface::OutputRegion(), the parts of Frame() that an output
+shows (the outputs' rectangles for AccelerantHWInterface), and use it for
+the Desktop's screen region, so nothing is drawn into that area. The
+EventDispatcher moves a mouse position outside the region to the nearest
+point on an output, in the events and for the cursor, and sends the new
+position to the input_server (IS_SET_MOUSE_POSITION) so that it does not
+keep going in the area. With outputs of the same height the region is the
+frame and nothing changes.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/servers/app/Desktop.cpp                   |  9 ++-
+ src/servers/app/EventDispatcher.cpp           | 59 ++++++++++++++++++-
+ src/servers/app/EventDispatcher.h             |  6 ++
+ src/servers/app/EventStream.cpp               | 16 +++++
+ src/servers/app/EventStream.h                 |  2 +
+ src/servers/app/drawing/HWInterface.h         |  3 +
+ .../interface/local/AccelerantHWInterface.cpp | 21 +++++++
+ .../interface/local/AccelerantHWInterface.h   |  1 +
+ 8 files changed, 113 insertions(+), 4 deletions(-)
+
+diff --git a/src/servers/app/Desktop.cpp b/src/servers/app/Desktop.cpp
+index 14a9446fbb..a8195874d5 100644
+--- a/src/servers/app/Desktop.cpp
++++ b/src/servers/app/Desktop.cpp
+@@ -618,7 +618,8 @@ Desktop::Init()
+ 
+ 	// draw the background
+ 
+-	fScreenRegion = fVirtualScreen.Frame();
++	fScreenRegion = fVirtualScreen.HWInterface()->OutputRegion();
++	fEventDispatcher.SetOutputRegion(fScreenRegion);
+ 
+ 	BRegion stillAvailableOnScreen;
+ 	_RebuildClippingForAllWindows(stillAvailableOnScreen);
+@@ -3859,8 +3860,10 @@ Desktop::_ScreenChanged(Screen* screen)
+ 	// operating on an all new buffer in memory
+ 	BRegion dirty(screen->Frame());
+ 
+-	// update our cached screen region
+-	fScreenRegion.Set(screen->Frame());
++	// update our cached screen region: only what the outputs show, while the
++	// input_server keeps the mouse inside the frame (it takes a rectangle)
++	fScreenRegion = screen->HWInterface()->OutputRegion();
++	fEventDispatcher.SetOutputRegion(fScreenRegion);
+ 	gInputManager->UpdateScreenBounds(screen->Frame());
+ 
+ 	BRegion background;
+diff --git a/src/servers/app/EventDispatcher.cpp b/src/servers/app/EventDispatcher.cpp
+index 4e129f24a2..43317339d2 100644
+--- a/src/servers/app/EventDispatcher.cpp
++++ b/src/servers/app/EventDispatcher.cpp
+@@ -599,6 +599,20 @@ EventDispatcher::SetHWInterface(HWInterface* interface)
+ }
+ 
+ 
++/*!	\brief Sets the parts of the desktop that outputs show.
++		The input_server keeps the mouse inside a rectangle. With outputs of
++		different heights that rectangle also holds an area below the
++		shorter output that shows nowhere; the mouse is kept out of it here.
++*/
++void
++EventDispatcher::SetOutputRegion(const BRegion& region)
++{
++	BAutolock _(fCursorLock);
++
++	fOutputRegion = region;
++}
++
++
+ void
+ EventDispatcher::SetDragMessage(BMessage& message,
+ 	ServerBitmap* bitmap, const BPoint& offsetFromCursor)
+@@ -762,6 +776,21 @@ EventDispatcher::_EventLoop()
+ 		bool keyboardEvent = false;
+ 		bool addedTokens = false;
+ 
++		BPoint position;
++		if ((event->what == B_MOUSE_MOVED || event->what == B_MOUSE_DOWN
++				|| event->what == B_MOUSE_UP)
++			&& event->FindPoint("where", &position) == B_OK) {
++			BAutolock _(fCursorLock);
++
++			BPoint constrained = _ConstrainToOutputs(position);
++			if (constrained != position) {
++				// move the input_server's position there as well, or it
++				// keeps going in the area no output shows
++				event->ReplacePoint("where", constrained);
++				fStream->SetMousePosition(constrained);
++			}
++		}
++
+ 		switch (event->what) {
+ 			case kFakeMouseMoved:
+ 				_SendFakeMouseMoved(event);
+@@ -1005,8 +1034,10 @@ EventDispatcher::_CursorLoop()
+ 			mouseIdleSent = false;
+ 			BAutolock _(fCursorLock);
+ 
+-			if (fHWInterface != NULL)
++			if (fHWInterface != NULL) {
++				where = _ConstrainToOutputs(where);
+ 				fHWInterface->MoveCursorTo(where.x, where.y);
++			}
+ 		} else if (status == B_TIMED_OUT) {
+ 			mouseIdleSent = true;
+ 			BMessage* mouseIdle = new BMessage(B_MOUSE_IDLE);
+@@ -1018,6 +1049,32 @@ EventDispatcher::_CursorLoop()
+ }
+ 
+ 
++/*!	Returns the point of the output region nearest to \a where. The caller
++	holds fCursorLock.
++*/
++BPoint
++EventDispatcher::_ConstrainToOutputs(BPoint where) const
++{
++	// a single rectangle is the input_server's bounds already
++	if (fOutputRegion.CountRects() < 2 || fOutputRegion.Contains(where))
++		return where;
++
++	BPoint nearest = where;
++	float nearestDistance = -1;
++	for (int32 i = 0; i < fOutputRegion.CountRects(); i++) {
++		BPoint point = where;
++		point.ConstrainTo(fOutputRegion.RectAt(i));
++		float distance = (point.x - where.x) * (point.x - where.x)
++			+ (point.y - where.y) * (point.y - where.y);
++		if (nearestDistance < 0 || distance < nearestDistance) {
++			nearest = point;
++			nearestDistance = distance;
++		}
++	}
++	return nearest;
++}
++
++
+ /*static*/
+ status_t
+ EventDispatcher::_event_looper(void* _dispatcher)
+diff --git a/src/servers/app/EventDispatcher.h b/src/servers/app/EventDispatcher.h
+index 6ff3c22cf9..b19958e8bd 100644
+--- a/src/servers/app/EventDispatcher.h
++++ b/src/servers/app/EventDispatcher.h
+@@ -15,6 +15,7 @@
+ #include <MessageFilter.h>
+ #include <Messenger.h>
+ #include <ObjectList.h>
++#include <Region.h>
+ 
+ 
+ class Desktop;
+@@ -89,6 +90,7 @@ class EventDispatcher : public BLocker {
+ 
+ 		bool HasCursorThread();
+ 		void SetHWInterface(HWInterface* interface);
++		void SetOutputRegion(const BRegion& region);
+ 
+ 		void SetDragMessage(BMessage& message, ServerBitmap* bitmap,
+ 				const BPoint& offsetFromCursor);
+@@ -123,6 +125,8 @@ class EventDispatcher : public BLocker {
+ 
+ 		void _DeliverDragMessage();
+ 
++		BPoint _ConstrainToOutputs(BPoint where) const;
++
+ 		void _EventLoop();
+ 		void _CursorLoop();
+ 
+@@ -156,6 +160,8 @@ class EventDispatcher : public BLocker {
+ 
+ 		BLocker			fCursorLock;
+ 		HWInterface*	fHWInterface;
++		BRegion			fOutputRegion;
++			// guarded by fCursorLock
+ 		Desktop*		fDesktop;
+ };
+ 
+diff --git a/src/servers/app/EventStream.cpp b/src/servers/app/EventStream.cpp
+index aa50275720..29bb8bf82f 100644
+--- a/src/servers/app/EventStream.cpp
++++ b/src/servers/app/EventStream.cpp
+@@ -38,6 +38,12 @@ EventStream::SupportsCursorThread() const
+ }
+ 
+ 
++void
++EventStream::SetMousePosition(BPoint where)
++{
++}
++
++
+ status_t
+ EventStream::GetNextCursorPosition(BPoint& where, bigtime_t timeout)
+ {
+@@ -122,6 +128,16 @@ InputServerStream::UpdateScreenBounds(BRect bounds)
+ }
+ 
+ 
++void
++InputServerStream::SetMousePosition(BPoint where)
++{
++	BMessage message(IS_SET_MOUSE_POSITION);
++	message.AddPoint("where", where);
++
++	fInputServer.SendMessage(&message);
++}
++
++
+ bool
+ InputServerStream::GetNextEvent(BMessage** _event)
+ {
+diff --git a/src/servers/app/EventStream.h b/src/servers/app/EventStream.h
+index 23a33b9f96..14424da52b 100644
+--- a/src/servers/app/EventStream.h
++++ b/src/servers/app/EventStream.h
+@@ -28,6 +28,7 @@ class EventStream {
+ 		virtual bool SupportsCursorThread() const;
+ 
+ 		virtual void UpdateScreenBounds(BRect bounds) = 0;
++		virtual void SetMousePosition(BPoint where);
+ 
+ 		virtual bool GetNextEvent(BMessage** _event) = 0;
+ 		virtual status_t GetNextCursorPosition(BPoint& where,
+@@ -54,6 +55,7 @@ class InputServerStream : public EventStream {
+ 		virtual bool SupportsCursorThread() const { return fCursorSemaphore >= B_OK; }
+ 
+ 		virtual void UpdateScreenBounds(BRect bounds);
++		virtual void SetMousePosition(BPoint where);
+ 
+ 		virtual bool GetNextEvent(BMessage** _event);
+ 		virtual status_t GetNextCursorPosition(BPoint& where,
+diff --git a/src/servers/app/drawing/HWInterface.h b/src/servers/app/drawing/HWInterface.h
+index 0ec1734d90..e12b9791b1 100644
+--- a/src/servers/app/drawing/HWInterface.h
++++ b/src/servers/app/drawing/HWInterface.h
+@@ -121,6 +121,9 @@ public:
+ 	// the Deskbar, alerts and zoomed windows go: all of it, or the first
+ 	// output of a multi-output interface
+ 	virtual	BRect				MainFrame() { return Frame(); }
++	// The parts of Frame() an output shows: all of it, or less when the
++	// outputs of a multi-output interface differ in height
++	virtual	BRegion				OutputRegion() { return BRegion(Frame()); }
+ 	// After a monitor change: attaches or retires outputs whose monitor
+ 	// came or went; returns whether Frame() changed
+ 	virtual	bool				UpdateOutputs() { return false; }
+diff --git a/src/servers/app/drawing/interface/local/AccelerantHWInterface.cpp b/src/servers/app/drawing/interface/local/AccelerantHWInterface.cpp
+index 17d61a1e01..b232f4bcc0 100644
+--- a/src/servers/app/drawing/interface/local/AccelerantHWInterface.cpp
++++ b/src/servers/app/drawing/interface/local/AccelerantHWInterface.cpp
+@@ -903,6 +903,27 @@ AccelerantHWInterface::MainFrame()
+ }
+ 
+ 
++/*!	The outputs' rectangles; with outputs of different heights, the span
++	(Frame()) also holds an area below the shorter one that shows nowhere.
++*/
++BRegion
++AccelerantHWInterface::OutputRegion()
++{
++	BRegion region;
++	if (LockParallelAccess()) {
++		int32 width = fDisplayMode.virtual_width;
++		region.Set(BRect(0, 0, width - 1, fDisplayMode.virtual_height - 1));
++		if (fSecondOutput.IsSet()) {
++			const display_mode& mode = fSecondOutput->mode;
++			region.Include(BRect(width, 0, width + mode.virtual_width - 1,
++				mode.virtual_height - 1));
++		}
++		UnlockParallelAccess();
++	}
++	return region;
++}
++
++
+ /*!	The desktop area of all outputs: the first output at 0,0, the second
+ 	one to the right of it. The caller holds a lock.
+ */
+diff --git a/src/servers/app/drawing/interface/local/AccelerantHWInterface.h b/src/servers/app/drawing/interface/local/AccelerantHWInterface.h
+index de0cc4d099..5c444923d8 100644
+--- a/src/servers/app/drawing/interface/local/AccelerantHWInterface.h
++++ b/src/servers/app/drawing/interface/local/AccelerantHWInterface.h
+@@ -35,6 +35,7 @@ public:
+ 	virtual	void				GetMode(display_mode* mode);
+ 	virtual	BRect				Frame();
+ 	virtual	BRect				MainFrame();
++	virtual	BRegion				OutputRegion();
+ 	virtual	bool				UpdateOutputs();
+ 
+ 	virtual status_t			GetDeviceInfo(accelerant_device_info* info);
+-- 
+2.43.0
+

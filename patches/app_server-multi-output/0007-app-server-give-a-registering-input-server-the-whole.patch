@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Dru Satori <dru@druware.com>
 Date: Wed, 25 Nov 2026 12:00:00 -0500
-Subject: [PATCH 7/10] app_server: give a registering input_server the whole desktop's bounds
+Subject: [PATCH 7/11] app_server: give a registering input_server the whole desktop's bounds
 
 The input_server starts with BScreen's frame as its mouse bounds and is
 only told otherwise on a later screen change, so with the first output as

@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Dru Satori <dru@druware.com>
 Date: Wed, 25 Nov 2026 12:00:00 -0500
-Subject: [PATCH 6/10] app_server: report the first output as the screen to applications
+Subject: [PATCH 6/11] app_server: report the first output as the screen to applications
 
 With a desktop spanning two outputs, BScreen::Frame() was the span, so
 the Deskbar's default position (top right) landed on the second output,
@@ -106,7 +106,7 @@ index e048e164e6..595021665e 100644
  
  	fDesktop->MoveWindowBy(fWindow.Get(),
 diff --git a/src/servers/app/VirtualScreen.cpp b/src/servers/app/VirtualScreen.cpp
-index c7675ac09f..9063fe07fe 100644
+index dfe70f8165..9f27eaa505 100644
 --- a/src/servers/app/VirtualScreen.cpp
 +++ b/src/servers/app/VirtualScreen.cpp
 @@ -148,7 +148,7 @@ VirtualScreen::AddScreen(Screen* screen, const ScreenConfigurations& configurati
@@ -134,10 +134,10 @@ index 91459f3b7d..0eab324e06 100644
  	virtual status_t			GetDeviceInfo(accelerant_device_info* info) = 0;
  	virtual status_t			GetModeList(display_mode** _modeList,
 diff --git a/src/servers/app/drawing/interface/local/AccelerantHWInterface.cpp b/src/servers/app/drawing/interface/local/AccelerantHWInterface.cpp
-index e8872da875..22bb9ae12c 100644
+index 60703db2b9..2946cce517 100644
 --- a/src/servers/app/drawing/interface/local/AccelerantHWInterface.cpp
 +++ b/src/servers/app/drawing/interface/local/AccelerantHWInterface.cpp
-@@ -784,6 +784,22 @@ AccelerantHWInterface::Frame()
+@@ -776,6 +776,22 @@ AccelerantHWInterface::Frame()
  }
  
  

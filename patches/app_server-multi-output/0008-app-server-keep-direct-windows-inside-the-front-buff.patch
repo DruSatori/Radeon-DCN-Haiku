@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Dru Satori <dru@druware.com>
 Date: Wed, 25 Nov 2026 12:00:00 -0500
-Subject: [PATCH 8/10] app_server: keep direct windows inside the front buffer
+Subject: [PATCH 8/11] app_server: keep direct windows inside the front buffer
 
 A multi-output interface's front buffer is its first output only. A
 non-composited BDirectWindow on another output got clipping rectangles

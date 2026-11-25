@@ -1,27 +1,27 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Dru Satori <dru@druware.com>
 Date: Wed, 25 Nov 2026 12:00:00 -0500
-Subject: [PATCH 10/10] app_server: attach and retire the second output on hotplug
+Subject: [PATCH 10/11] app_server: attach and retire the second output on hotplug
 
-The second output's node stays published while app_server holds it,
-the head marked absent in the driver's shared tail (P3 decision 22). On a
-monitor change, AccelerantHWInterface::UpdateOutputs() reads the sink from
-the tail: it retires the second output when its monitor is gone (the last
-close lets the driver unpublish the node), or attaches it when the node
-and a monitor are there. The back buffer follows the span, and the
-Desktop updates its frame and input bounds and brings windows left beyond
-the new frame back onto it (current workspace only).
+radeon_dcn keeps the second output's node published while app_server
+holds it open, and marks the head's monitor absent in the shared area's
+tail instead. On a monitor change, AccelerantHWInterface::UpdateOutputs()
+reads that flag: it retires the second output when its monitor is gone
+(the last close lets the driver unpublish the node), or attaches it when
+the node and a monitor are there. The back buffer follows the span, and
+the Desktop updates its frame and input bounds and brings windows left
+beyond the new frame back onto it (current workspace only).
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 ---
  src/servers/app/Desktop.cpp                   |  28 +++++
  src/servers/app/drawing/HWInterface.h         |   3 +
- .../interface/local/AccelerantHWInterface.cpp | 117 ++++++++++++++++--
+ .../interface/local/AccelerantHWInterface.cpp | 118 ++++++++++++++++--
  .../interface/local/AccelerantHWInterface.h   |   2 +
- 4 files changed, 139 insertions(+), 11 deletions(-)
+ 4 files changed, 140 insertions(+), 11 deletions(-)
 
 diff --git a/src/servers/app/Desktop.cpp b/src/servers/app/Desktop.cpp
-index ecc1e9de9c..ad04a229d0 100644
+index ecc1e9de9c..14a9446fbb 100644
 --- a/src/servers/app/Desktop.cpp
 +++ b/src/servers/app/Desktop.cpp
 @@ -3814,9 +3814,37 @@ Desktop::MonitorChanged(Screen* screen)
@@ -37,7 +37,7 @@ index ecc1e9de9c..ad04a229d0 100644
  
 +	if (outputsChanged) {
 +		// windows left on an output that went away come back to the desktop
-+		// shortcut: only the current workspace's; the other workspaces keep
++		// TODO: only the current workspace's; the other workspaces keep
 +		// their positions until the user moves those windows
 +		BRect frame = screen->Frame();
 +		for (Window* window = fAllWindows.FirstWindow(); window != NULL;
@@ -77,7 +77,7 @@ index ea1abc9ebd..0ec1734d90 100644
  	virtual status_t			GetDeviceInfo(accelerant_device_info* info) = 0;
  	virtual status_t			GetModeList(display_mode** _modeList,
 diff --git a/src/servers/app/drawing/interface/local/AccelerantHWInterface.cpp b/src/servers/app/drawing/interface/local/AccelerantHWInterface.cpp
-index f7f37c5a53..2ea2e2e009 100644
+index 502a67b5e8..17d61a1e01 100644
 --- a/src/servers/app/drawing/interface/local/AccelerantHWInterface.cpp
 +++ b/src/servers/app/drawing/interface/local/AccelerantHWInterface.cpp
 @@ -33,6 +33,7 @@
@@ -88,13 +88,14 @@ index f7f37c5a53..2ea2e2e009 100644
  
  #include <Accelerant.h>
  #include <Cursor.h>
-@@ -72,6 +73,20 @@ const int32 kDefaultParamsCount = 64;
+@@ -72,6 +73,21 @@ const int32 kDefaultParamsCount = 64;
  const uint32 kRadeonDcnHotplugSemaphoreHook = B_ACCELERANT_PRIVATE_START + 1;
  typedef sem_id (*radeon_dcn_hotplug_semaphore)(void);
  
-+// radeon_dcn's tail after vesa_shared_info in a node's shared area
-+// (include/rdcn_ioctl.h struct rdcn_tail, version 2): whether a head's
-+// sink is there; the node stays while app_server holds it (P3 decision 22)
++// radeon_dcn's tail after vesa_shared_info in a node's shared area (the
++// driver's rdcn_ioctl.h, struct rdcn_tail, version 2): whether a head's
++// monitor is there. The driver keeps a node published while it is open, so
++// app_server learns from here that the second output's monitor is gone.
 +struct radeon_dcn_tail {
 +	uint32	version;
 +	uint32	dpms[2];
@@ -109,10 +110,10 @@ index f7f37c5a53..2ea2e2e009 100644
  
  struct AccelerantHWInterface::Output {
  	Output()
-@@ -80,7 +95,9 @@ struct AccelerantHWInterface::Output {
+@@ -79,7 +95,9 @@ struct AccelerantHWInterface::Output {
+ 		fd(-1),
  		image(-1),
  		hook(NULL),
- 		dpmsMode(NULL),
 -		setDPMSMode(NULL)
 +		setDPMSMode(NULL),
 +		sharedArea(-1),
@@ -120,7 +121,7 @@ index f7f37c5a53..2ea2e2e009 100644
  	{
  	}
  
-@@ -94,10 +111,18 @@ struct AccelerantHWInterface::Output {
+@@ -93,16 +111,26 @@ struct AccelerantHWInterface::Output {
  		}
  		if (image >= 0)
  			unload_add_on(image);
@@ -139,7 +140,6 @@ index f7f37c5a53..2ea2e2e009 100644
  	int					fd;
  	image_id			image;
  	GetAccelerantHook	hook;
-@@ -105,6 +130,8 @@ struct AccelerantHWInterface::Output {
  	set_dpms_mode		setDPMSMode;
  	display_mode		mode;
  	AccelerantBuffer	front;
@@ -148,7 +148,7 @@ index f7f37c5a53..2ea2e2e009 100644
  };
  
  
-@@ -756,7 +783,29 @@ AccelerantHWInterface::SetMode(const display_mode& mode)
+@@ -748,7 +776,29 @@ AccelerantHWInterface::SetMode(const display_mode& mode)
  		syslog(LOG_INFO, "app_server: no second output on %s\n",
  			fCardPath.String());
  
@@ -179,7 +179,7 @@ index f7f37c5a53..2ea2e2e009 100644
  	BRect span = _SpanFrame();
  	uint32 spanWidth = span.IntegerWidth() + 1;
  	uint32 spanHeight = span.IntegerHeight() + 1;
-@@ -772,7 +821,7 @@ AccelerantHWInterface::SetMode(const display_mode& mode)
+@@ -764,7 +814,7 @@ AccelerantHWInterface::SetMode(const display_mode& mode)
  
  		fBackBuffer.SetTo(new(nothrow) MallocBuffer(spanWidth, spanHeight));
  
@@ -188,7 +188,7 @@ index f7f37c5a53..2ea2e2e009 100644
  			? fBackBuffer->InitCheck() : B_NO_MEMORY;
  		if (status < B_OK) {
  			fBackBuffer.Unset();
-@@ -782,16 +831,44 @@ AccelerantHWInterface::SetMode(const display_mode& mode)
+@@ -774,16 +824,44 @@ AccelerantHWInterface::SetMode(const display_mode& mode)
  		memset(fBackBuffer->Bits(), 255, fBackBuffer->BitsLength());
  	}
  
@@ -231,8 +231,8 @@ index f7f37c5a53..2ea2e2e009 100644
 +		return false;
 +
 +	if (_UpdateBackBuffer() != B_OK) {
-+		// shortcut: without memory for the back buffer there is no way
-+		// back; this is what SetMode() does as well
++		// without memory for the back buffer there is no way back;
++		// SetMode() fails the same way
 +		syslog(LOG_ERR, "app_server: no back buffer for the outputs\n");
 +	}
 +
@@ -241,7 +241,7 @@ index f7f37c5a53..2ea2e2e009 100644
  }
  
  
-@@ -900,6 +977,19 @@ AccelerantHWInterface::_AttachSecondOutput()
+@@ -892,6 +970,19 @@ AccelerantHWInterface::_AttachSecondOutput()
  		return B_ERROR;
  	}
  
@@ -261,13 +261,13 @@ index f7f37c5a53..2ea2e2e009 100644
  	accelerant_mode_count getModeCount = (accelerant_mode_count)
  		output->hook(B_ACCELERANT_MODE_COUNT, NULL);
  	get_mode_list getModeList
-@@ -1006,6 +1096,11 @@ AccelerantHWInterface::_HotplugWatcher(void* data)
+@@ -1003,6 +1094,11 @@ AccelerantHWInterface::_HotplugWatcher(void* data)
  		syslog(LOG_INFO, "app_server: monitor change on %s\n",
  			self->fCardPath.String());
  
-+		// shortcut: the driver publishes or unpublishes the second output's
-+		// node from its poller just after the release; a fixed wait instead
-+		// of a node monitor (upgrade if the attach misses the node)
++		// The driver publishes or unpublishes the second output's node
++		// from its poller just after the release.
++		// TODO: watch the node instead of waiting a fixed time.
 +		snooze(250000);
 +
  		if (self->LockExclusiveAccess()) {

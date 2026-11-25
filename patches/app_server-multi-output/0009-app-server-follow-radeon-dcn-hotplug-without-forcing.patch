@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Dru Satori <dru@druware.com>
 Date: Wed, 25 Nov 2026 12:00:00 -0500
-Subject: [PATCH 9/10] app_server: follow radeon_dcn hotplug without forcing a mode
+Subject: [PATCH 9/11] app_server: follow radeon_dcn hotplug without forcing a mode
 
 radeon_dcn's private accelerant hook (B_ACCELERANT_PRIVATE_START + 1)
 returns a semaphore released once per hotplug generation: a monitor gone,
@@ -26,9 +26,9 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  src/servers/app/ScreenManager.h               |  2 +
  src/servers/app/drawing/HWInterface.cpp       | 13 ++++
  src/servers/app/drawing/HWInterface.h         |  6 ++
- .../interface/local/AccelerantHWInterface.cpp | 75 ++++++++++++++++++-
+ .../interface/local/AccelerantHWInterface.cpp | 76 ++++++++++++++++++-
  .../interface/local/AccelerantHWInterface.h   |  4 +
- 10 files changed, 200 insertions(+), 2 deletions(-)
+ 10 files changed, 201 insertions(+), 2 deletions(-)
 
 diff --git a/src/servers/app/Desktop.cpp b/src/servers/app/Desktop.cpp
 index 454ba1b3d7..ecc1e9de9c 100644
@@ -270,23 +270,23 @@ index 0eab324e06..ea1abc9ebd 100644
  	static	bool				_IsValidMode(const display_mode& mode);
  
 diff --git a/src/servers/app/drawing/interface/local/AccelerantHWInterface.cpp b/src/servers/app/drawing/interface/local/AccelerantHWInterface.cpp
-index 22bb9ae12c..f7f37c5a53 100644
+index 2946cce517..502a67b5e8 100644
 --- a/src/servers/app/drawing/interface/local/AccelerantHWInterface.cpp
 +++ b/src/servers/app/drawing/interface/local/AccelerantHWInterface.cpp
 @@ -66,6 +66,12 @@ using std::nothrow;
  
  const int32 kDefaultParamsCount = 64;
  
-+// radeon_dcn.accelerant's private hook RDCN_HOOK_HOTPLUG_SEM
-+// (haiku-radeon-dcn include/rdcn_ioctl.h): sem_id (*)(void), released once
-+// per hotplug generation; asked only of radeon_dcn nodes
++// radeon_dcn.accelerant's private hook RDCN_HOOK_HOTPLUG_SEM (the driver's
++// rdcn_ioctl.h): sem_id (*)(void), released once per hotplug generation;
++// asked only of radeon_dcn nodes
 +const uint32 kRadeonDcnHotplugSemaphoreHook = B_ACCELERANT_PRIVATE_START + 1;
 +typedef sem_id (*radeon_dcn_hotplug_semaphore)(void);
 +
  
  struct AccelerantHWInterface::Output {
  	Output()
-@@ -215,7 +221,11 @@ AccelerantHWInterface::AccelerantHWInterface()
+@@ -213,7 +219,11 @@ AccelerantHWInterface::AccelerantHWInterface()
  	fRectParams(new (nothrow) fill_rect_params[kDefaultParamsCount]),
  	fRectParamsCount(kDefaultParamsCount),
  	fBlitParams(new (nothrow) blit_params[kDefaultParamsCount]),
@@ -299,7 +299,7 @@ index 22bb9ae12c..f7f37c5a53 100644
  {
  	fDisplayMode.virtual_width = 0;
  	fDisplayMode.virtual_height = 0;
-@@ -264,7 +274,23 @@ AccelerantHWInterface::Initialize()
+@@ -262,7 +272,23 @@ AccelerantHWInterface::Initialize()
  			// _OpenAccelerant() failed, try to open next graphics card
  		}
  
@@ -324,7 +324,7 @@ index 22bb9ae12c..f7f37c5a53 100644
  	}
  	return ret;
  }
-@@ -507,6 +533,13 @@ AccelerantHWInterface::_UpdateHooksAfterModeChange()
+@@ -505,6 +531,13 @@ AccelerantHWInterface::_UpdateHooksAfterModeChange()
  status_t
  AccelerantHWInterface::Shutdown()
  {
@@ -335,10 +335,10 @@ index 22bb9ae12c..f7f37c5a53 100644
 +		fHotplugThread = -1;
 +	}
 +
- 	// The driver keeps an output lit when its node is closed: turn it off,
- 	// or the desktop's last picture stays on it after app_server is gone.
- 	// shortcut: needs the driver's DPMS hooks (radeon_dcn setting dpms);
-@@ -949,6 +982,44 @@ AccelerantHWInterface::_AttachSecondOutput()
+ 	fSecondOutput.Unset();
+ 
+ 	if (fAccelerantHook != NULL) {
+@@ -945,6 +978,45 @@ AccelerantHWInterface::_AttachSecondOutput()
  }
  
  
@@ -346,7 +346,8 @@ index 22bb9ae12c..f7f37c5a53 100644
 +	changed (another one, gone or back). The mode list is dropped so it is
 +	read again (the accelerant refetches it on the next mode count), and the
 +	Desktop re-validates its mode against it (Desktop::MonitorChanged());
-+	the driver never changes the geometry by itself (P3 decision 6).
++	the driver keeps the mode on a hotplug and leaves the choice to
++	app_server.
 +*/
 +status_t
 +AccelerantHWInterface::_HotplugWatcher(void* data)

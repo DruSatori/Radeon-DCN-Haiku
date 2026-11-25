@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Dru Satori <dru@druware.com>
 Date: Wed, 25 Nov 2026 12:00:00 -0500
-Subject: [PATCH 1/10] app_server: let an HWInterface report its frame
+Subject: [PATCH 1/11] app_server: let an HWInterface report its frame
 
 Screen::Frame() and VirtualScreen::UpdateFrame() derived the desktop
 from the mode size alone (and UpdateFrame() added the widths of all
@@ -34,7 +34,7 @@ index 13d283f98f..5789e458dd 100644
  
  
 diff --git a/src/servers/app/VirtualScreen.cpp b/src/servers/app/VirtualScreen.cpp
-index 0aa82307c5..c7675ac09f 100644
+index 0aa82307c5..dfe70f8165 100644
 --- a/src/servers/app/VirtualScreen.cpp
 +++ b/src/servers/app/VirtualScreen.cpp
 @@ -173,22 +173,18 @@ VirtualScreen::RemoveScreen(Screen* screen)
@@ -45,8 +45,8 @@ index 0aa82307c5..c7675ac09f 100644
 -
 +	// the union of the screens' frames; a multi-output interface reports
 +	// the span of its outputs as its frame
-+	// shortcut: screens still all start at 0,0 (one screen per desktop
-+	// today), a real layout needs per-screen origins (P3.4c)
++	// TODO: all screens still start at 0,0 (there is one screen per
++	// desktop); a layout of several screens needs per-screen origins
 +	BRect frame;
  	for (int32 i = 0; i < fScreenList.CountItems(); i++) {
 -		Screen* screen = fScreenList.ItemAt(i)->screen;

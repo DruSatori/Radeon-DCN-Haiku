@@ -461,6 +461,9 @@ static void p1d_knobs(struct dc *dc)
 	dc->debug.disable_stutter = true;
 	dc->debug.disable_z10 = true;
 	dc->debug.pipe_split_policy = MPC_SPLIT_AVOID;
+	/* P3.3c: two independent displays; DC's same-timing sync (dc.c dc_trigger_sync ->
+	 * dcn10_enable_timing_synchronization) resets the other head's live OTG (OTG1 TRIGA) */
+	dc->debug.disable_timing_sync = true;
 }
 
 /* plan 5.1: stream timing from the mode, RGB 8 bpc, no audio, no cursor */

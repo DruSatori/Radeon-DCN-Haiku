@@ -21,6 +21,7 @@ struct gm_scope {
 				 * no DMUB VBIOS (128) command */
 	bool reprogram;		/* P2b.7 head 0 live, a new timing: its own link and PLL take the
 				 * DMUB "off" forms before the "on" ones */
+	uint32 dppclk_khz;	/* P3.3c: this commit's last allowed SetDppclk (0: none yet) */
 };
 /* poweroff (P3.1b, head 0 DPMS off): khz 0, neither frontend nor reprogram, so the stream-off
  * rules of head 1 mirrored (docs/trace/p3-dpms-head0-off*-plan.txt) */
@@ -43,7 +44,7 @@ bool gm_dmub_ok(const struct gm_scope* s, const uint32* c);
 /* a recorded sequence: a dropped write leaves the register as it was, so "old" is the
  * value the sequence's own earlier writes would have left (as trace_commit_report) */
 struct gm_replay {
-	uint32 n, param, count[GM_COUNT];
+	uint32 n, param, dppclk, count[GM_COUNT];
 	struct { uint32 dword, sim; } r[512];
 };
 int gm_replay_write(struct gm_replay* r, const struct gm_scope* s, uint32 dword, uint32 v,

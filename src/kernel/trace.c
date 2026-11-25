@@ -608,6 +608,8 @@ allowed(struct host* h, uint32 dword, uint32 v)
 				: gm_reg_class(&sGm, dword, old, v, sSmuParam);
 			if (dword == C2PMSG_91 && c == GM_SMU)
 				sSmu91 = old;
+			if (dword == C2PMSG_67 && v == 0x06 && c == GM_SMU)	/* SetDppclk: the DTO rule's refclk */
+				sGm.dppclk_khz = sSmuParam * 1000;
 			if (c != GM_REFUSED)
 				return true;
 			report("modeset: head %d [0x%05x] 0x%08x -> 0x%08x REFUSED (GATE_MODESET)\n", sGm.head,

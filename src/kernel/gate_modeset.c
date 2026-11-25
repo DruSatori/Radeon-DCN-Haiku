@@ -8,7 +8,8 @@
  *   the scope head's own pipe or link instance     open
  *   the other head's (the lit head while it scans)  same value, the OTG lock
  *     triggers, or its DLG/TTU/DET/global-sync budget (DC re-budgets a live
- *     pipe when a second one joins: P2b.3 head 1, seq 900-948)
+ *     pipe when a second one joins: P2b.3 head 1, seq 900-948), or its DPP DTO
+ *     (P3.3c: a head-0 mode under head 1's dppclk, docs/trace/p33c-*.txt)
  *   any other instance, HPD (reads only)           same value only
  *   frontend (head 0 at DC's committed timing): its own link and OTG timing
  *     same value only; reprogram (head 0, a new timing): open as any own instance;
@@ -124,6 +125,18 @@ gm_reg_class(const struct gm_scope* s, uint32 dword, uint32 old, uint32 v, uint3
 			return GM_REFUSED;
 		if (b0 == 0x14128 || b0 == 0x14068 || b0 == 0x1406c)	/* OTG lock, DOUBLE_BUFFER */
 			return GM_TRIGGER;
+		/*
+		 * P3.3c: DPPCLKn_DTO_PARAM re-ratioed when the global dppclk moves (dcn314_clk_mgr.c
+		 * 314-325: the DTO raised before the refclk drops, the refclk raised before the DTO
+		 * drops); modulo 0xff (dccg31_update_dpp_dto). A raise is more clock; a drop only to a
+		 * pipe clock (phase / 255 x this commit's SetDppclk) not under the pixel clock.
+		 * shortcut: the SetDppclk that lowers the refclk under a raised DTO is checked by the
+		 * global SMU bound only (the gate does not read the other DTO); add it if that ever bites
+		 */
+		if (b0 == 0x00564)
+			return (v & ~0xffu) == 0xff0000u && (old & ~0xffu) == 0xff0000u
+				&& ((v & 0xff) > (old & 0xff) || (v & 0xff) * 1ull * s->dppclk_khz
+					>= 255ull * s->other_khz) ? GM_BUDGET : GM_REFUSED;
 		return budget(b0, old, v) ? GM_BUDGET : GM_REFUSED;
 	}
 	for (uint32 k = 0; k < sizeof(kShared) / sizeof(kShared[0]); k++)
@@ -229,11 +242,15 @@ gm_replay_write(struct gm_replay* r, const struct gm_scope* s, uint32 dword, uin
 		r->r[i].sim = old;
 		r->n++;
 	}
-	int c = gm_reg_class(s, dword, i < r->n ? r->r[i].sim : old, v, r->param);
+	struct gm_scope t = *s;
+	t.dppclk_khz = r->dppclk;
+	int c = gm_reg_class(&t, dword, i < r->n ? r->r[i].sim : old, v, r->param);
 	if (i < r->n)
 		r->r[i].sim = v;
 	if (dword == C2PMSG_83)
 		r->param = v;
+	if (dword == C2PMSG_67 && v == 0x06 && c == GM_SMU)	/* SetDppclk */
+		r->dppclk = r->param * 1000;
 	r->count[c]++;
 	return c;
 }

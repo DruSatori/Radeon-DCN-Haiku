@@ -202,6 +202,8 @@ pattern_cases(void)
 
 /* writes with seq in [lo, hi] left out of the next replay (P3.1d: a message DC no longer sends) */
 static uint32 sSkipLo = 1, sSkipHi;
+/* P3.3c: the next replay continues r (a stacked plan: the earlier plan's writes as "old") */
+static bool sStack;
 
 /*
  * P2b.3b replay: a recorded dry plan (docs/trace/p2b*-head*-plan.txt) through GATE_MODESET.
@@ -214,7 +216,13 @@ replay(const char* dir, const char* name, const struct gm_scope* s, bool show, s
 	char path[512], line[256];
 	snprintf(path, sizeof(path), "%s/%s", dir, name);
 	FILE* f = fopen(path, "r");
-	memset(r, 0, sizeof(*r));
+	if (!sStack)
+		memset(r, 0, sizeof(*r));
+	else {	/* a new commit: its counts and SetDppclk start again */
+		memset(r->count, 0, sizeof(r->count));
+		r->dppclk = 0;
+	}
+	sStack = false;
 	*dmubBad = *dmubN = 0;
 	if (f == NULL)
 		return ~0u;
@@ -1949,6 +1957,99 @@ poweroff_cases(const char* dir)
 	}
 }
 
+/*
+ * P3.3c both heads live: the head-0 dry plans of 0.4.0~p33a-3 with head 1 lit at 720p60 and 1080p60
+ * (docs/trace/p33c-*.txt: the P2c.4 six modes, each with its stacked return to native, and DPMS
+ * off / on). Refused: only DC's timing sync of head 1 (OPP1 DPG_DIMENSIONS, OTG1 TRIGA,
+ * FORCE_COUNT_NOW, VERT_SYNC: 7 writes) when head 0 goes to head 1's timing; the backend now sets
+ * disable_timing_sync, so with those writes left out every plan is clean. Head 1's DPP DTO, which
+ * DC re-ratios when head 0 moves the global dppclk (refused before P3.3c), is budget; the stacked
+ * replay carries the forward plan's writes, so the return's DTO drop is classified as on hardware
+ */
+static void
+both_heads_cases(const char* dir)
+{
+	static struct gm_replay r;
+	char name[64], what[300];
+	static const struct { const char* m; uint32 khz; } kMode[] = { { "m1280", 74250 },
+		{ "m1024", 65000 }, { "m800", 40000 }, { "m640", 25175 }, { "m1680", 147100 },
+		{ "m720", 27000 } };
+	/* the timing-sync writes (seq) per fixture; 0: none */
+	static const struct { const char* name; uint32 lo; } kSync[] = {
+		{ "p33c-h720-m1280.txt", 1848 }, { "p33c-h1080-m1280-return.txt", 2334 },
+		{ "p33c-h1080-m1024-return.txt", 2334 }, { "p33c-h1080-m800-return.txt", 2338 },
+		{ "p33c-h1080-m640-return.txt", 2338 }, { "p33c-h1080-m1680-return.txt", 2317 },
+		{ "p33c-h1080-m720-return.txt", 2338 },
+	};
+	for (int h = 0; h < 2; h++) {
+		uint32 other = h ? 148500 : 74250;
+		const char* hn = h ? "h1080" : "h720";
+		for (size_t i = 0; i < 2 * (sizeof(kMode) / sizeof(kMode[0])) + 2; i++) {
+			size_t mi = i / 2;
+			bool dpms = mi == sizeof(kMode) / sizeof(kMode[0]), back = i & 1;
+			struct gm_scope s = { 0, { 0, 1 }, dpms && !back ? 0 : back ? 148500 : kMode[mi].khz, other,
+				false, !dpms || back };
+			if (dpms)
+				snprintf(name, sizeof(name), "p33c-%s-dpms-%s.txt", hn, back ? "on" : "off");
+			else
+				snprintf(name, sizeof(name), "p33c-%s-%s%s.txt", hn, kMode[mi].m, back ? "-return" : "");
+			uint32 lo = 0;
+			for (size_t k = 0; k < sizeof(kSync) / sizeof(kSync[0]); k++)
+				if (strcmp(kSync[k].name, name) == 0)
+					lo = kSync[k].lo;
+			uint32 bad, n, ref = replay(dir, name, &s, true, &r, &bad, &n), bud = r.count[GM_BUDGET];
+			sSkipLo = lo != 0 ? lo : 1;
+			sSkipHi = lo != 0 ? lo + 6 : 0;
+			uint32 bad2, n2, ref2 = replay(dir, name, &s, false, &r, &bad2, &n2);
+			sSkipLo = 1;
+			sSkipHi = 0;
+			snprintf(what, sizeof(what), "replay %s (head 0, %u kHz, other %u kHz): refused %u (want %u:"
+				" the timing sync), budget %u, DMUB commands %u refused %u; without the sync: refused %u",
+				name, s.khz, other, ref, lo ? 7 : 0, bud, n, bad, ref2);
+			check(ref == (lo ? 7u : 0u) && bad == 0 && bad2 == 0 && n > 0 && ref2 == 0, what);
+			if (back || dpms)
+				continue;
+			/* the return on top of the forward plan's writes (the real sequence) */
+			replay(dir, name, &s, false, &r, &bad, &n);
+			snprintf(name + strlen(name) - 4, sizeof(name) - strlen(name) + 4, "-return.txt");
+			struct gm_scope b = s;
+			b.khz = 148500;
+			sStack = true;
+			ref = replay(dir, name, &b, false, &r, &bad, &n);
+			bud = r.count[GM_BUDGET];
+			snprintf(what, sizeof(what), "stacked %s after the forward plan: refused %u (want %u),"
+				" budget %u", name, ref, h ? 7 : 0, bud);
+			check(ref == (h ? 7u : 0u) && bad == 0, what);
+		}
+	}
+	/* the DTO rule, after the 1024x768 plan under head 1 at 720p (head 1's DTO 0xbf, SetDppclk 100 MHz) */
+	const struct gm_scope s = { 0, { 0, 1 }, 65000, 74250, false, true };
+	uint32 bad, n;
+	replay(dir, "p33c-h720-m1024.txt", &s, false, &r, &bad, &n);
+	static const struct { uint32 b, v; int want; const char* what; } kDto[] = {
+		{ 0x00568, 0x00ff00c0, GM_BUDGET, "head 1's DTO raised" },
+		{ 0x00568, 0x00ff00be, GM_BUDGET, "dropped to 74.5 MHz at 100 MHz (over 74.25)" },
+		{ 0x00568, 0x00ff00bd, GM_REFUSED, "dropped to 74.1 MHz (under head 1's clock)" },
+		{ 0x00568, 0x00fe00c0, GM_REFUSED, "modulo 0xfe" },
+		{ 0x0056c, 0x00ff00c0, GM_REFUSED, "DPPCLK2 (another pipe)" },
+		{ 0x00564, 0x00ff0010, GM_OPEN, "DPPCLK0 (head 0's own)" },
+	};
+	for (size_t i = 0; i < sizeof(kDto) / sizeof(kDto[0]); i++) {
+		snprintf(what, sizeof(what), "both heads, DTO [0x%05x] <- 0x%08x (%s): %s", kDto[i].b,
+			kDto[i].v, kDto[i].what, gm_class_name[kDto[i].want]);
+		check(mutate(&r, &s, kDto[i].b, kDto[i].v) == kDto[i].want, what);
+	}
+	const struct gm_scope dark = { 0, { 0, 1 }, 65000, 0, false, true };
+	check(mutate(&r, &dark, 0x00568, 0x00ff00c0) == GM_REFUSED,
+		"both heads, DTO: head 1 dark (no pixel clock) keeps DPPCLK1 same-value only");
+	/* no SetDppclk yet in the commit: a drop is refused, a raise allowed */
+	static struct gm_replay z;
+	memset(&z, 0, sizeof(z));
+	check(gm_replay_write(&z, &s, 0x00568 / 4, 0x00ff0080, 0x00ff00bf) == GM_REFUSED
+		&& gm_replay_write(&z, &s, 0x00568 / 4, 0x00ff00bf, 0x00ff0080) == GM_BUDGET,
+		"both heads, DTO before any SetDppclk: drop REFUSED, raise budget");
+}
+
 int
 main(int argc, char** argv)
 {
@@ -1986,6 +2087,7 @@ main(int argc, char** argv)
 	pattern_cases();
 	gate_cases(dir);
 	poweroff_cases(dir);
+	both_heads_cases(dir);
 	detect_plan_cases(dir);
 	scanout_cases();
 	rate_cases();

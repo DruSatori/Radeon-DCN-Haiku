@@ -2658,7 +2658,7 @@ ms_commit(void* c, int head, const dcn_mode* m, const dcn_surface* s, uint32 f)
 		 * decision 19: a front-end rebuild calls none of these hooks and no DMUB VBIOS command;
 		 * a reprogram (P2b.7, the 0.1.0-10 dry plans) each of the first four once and the five
 		 * type-128 commands (transmitter off, pixel clock off, on, stream setup, transmitter
-		 * on). Both leave OTG1 and DIG1 off
+		 * on). Both leave OTG1 and DIG1 off, or still on while head 1 is live (P3.3c)
 		 */
 		static const uint32 kRe[FE_HOOKS] = { 1, 1, 1, 1, 0 };
 		uint32 hk[FE_HOOKS], bad = 0, unknown = 0, dig1 = sHeadConn[1] != ~0u ? sHeadConn[1]
@@ -2672,7 +2672,9 @@ ms_commit(void* c, int head, const dcn_mode* m, const dcn_surface* s, uint32 f)
 		/* a DPMS ON from off has no old stream, so no off forms: 3 (V, P3.1b
 		 * docs/trace/p3-dpms-head0-on-plan.txt) */
 		uint32 vbWant = fe ? 0u : sMs.head[0].live ? 5u : 3u;
-		sFeFail = bad + unknown != 0 || vb != vbWant || (otg1 & 1) || (be1 & 1);
+		bool on1 = sMs.head[1].live;
+		sFeFail = bad + unknown != 0 || vb != vbWant
+			|| (on1 ? !((otg1 & 1) && (be1 & 1)) : (otg1 & 1) || (be1 & 1));
 		report("modeset: head 0 %s assertions: hook deltas enable_stream_timing %d"
 			" enable_tmds_link_output %d enable_stream %d unblank_stream %d enable_accelerated_mode"
 			" %d (unknown %u), DMUB VBIOS (128) commands %u (want %u), OTG1 ctl 0x%08x, DIG%u BE_EN"

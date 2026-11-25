@@ -104,9 +104,10 @@
  * shared tail, behind the setting dpms (default false: no capabilities, the
  * accelerant offers no DPMS hook); dev commands dpms <head> on|standby|suspend|off
  * [<s>] (head 0 off needs <s>: the auto-ON dead-man) and plan-dpms <head> off|on
- * (GATE_PLAN, the head-0 off classified in the provisional poweroff scope);
- * fail_at dpms-off|dpms-on. A real head-0 off is refused until P3.1b freezes the
- * poweroff scope (RDCN_REAL_HEAD0_OFF).
+ * (GATE_PLAN, the head-0 off classified in the poweroff scope); fail_at
+ * dpms-off|dpms-on. P3.1b: the poweroff scope frozen from the dry plans
+ * (docs/trace/p3-dpms-*-plan.txt), a real head-0 off allowed (RDCN_REAL_HEAD0_OFF)
+ * except while head 1 is live (its ON would timing-sync head 1: P3.3c).
  * After each: the write trace (refused writes per register) and the state.
  * /dev/misc/radeon_dcn_trace reads back every kept write (trace_read).
  *
@@ -2467,10 +2468,10 @@ ms_commit(void* c, int head, const dcn_mode* m, const dcn_surface* s, uint32 f)
 	 * (DC turns the old stream off first: the DMUB off forms) and the lit check is not for it
 	 */
 	bool fe = head == 0 && (f & RDCN_STEP_FRONTEND), target = head == 0 && !fe;
-	/* P3.1a: head 0 off by DPMS is the target too (its own stream goes); its DPMS ON from off takes
-	 * the reprogram scope (plan 2.1) */
+	/* P3.1a: head 0 off by DPMS is the target too (its own stream goes: the poweroff scope, P3.1b);
+	 * its DPMS ON from off takes the reprogram scope (plan 2.1) */
 	struct gm_scope sc = { head, { sHeadConn[0], sHeadConn[1] }, m != NULL ? m->clock_khz : 0,
-		o->live ? o->mode.clock_khz : 0, fe, target && m != NULL, target && m == NULL };
+		o->live ? o->mode.clock_khz : 0, fe, target && m != NULL };
 	/* before DC: a refusal inside DC would close the DMUB inbox until reboot */
 	if (!dry && (f & RDCN_STEP_FAIL)) {
 		report("modeset: head %d %s: fail_at modeset%d or dpms-* (driver settings): B_ERROR before"
@@ -2490,7 +2491,7 @@ ms_commit(void* c, int head, const dcn_mode* m, const dcn_surface* s, uint32 f)
 	report("--- %s head %d %s from write seq %u: gate %d (%s)%s\n", dry ? "plan-modeset" : "modeset",
 		head, what, seq, dry ? GATE_PLAN : GATE_MODESET, dry ? "every write dropped and recorded"
 			: "any refusal aborts", fe ? ", scope frontend" : sc.reprogram ? ", scope reprogram"
-			: sc.poweroff ? ", scope poweroff (provisional)" : "");
+			: target ? ", scope poweroff" : "");
 	/* the poller measures the new period from the change on (P2b.7 section 4) */
 	int64 pn0 = atomic_get64(&sPollNominal);
 	if (!dry && head == 0 && m != NULL)
@@ -2566,8 +2567,8 @@ ms_commit(void* c, int head, const dcn_mode* m, const dcn_surface* s, uint32 f)
 			bad += hk[i] - hk0[i] != (fe ? 0 : kRe[i]);
 		}
 		uint32 otg1 = rd(0x14004 + 0x200), be1 = rd(0x155c8 + dig1 * 0x400), vb = trace_dmub_vbios();
-		/* shortcut: a DPMS ON from off has no old stream, so no off forms (3, I); P3.1b's dry plan
-		 * records the count */
+		/* a DPMS ON from off has no old stream, so no off forms: 3 (V, P3.1b
+		 * docs/trace/p3-dpms-head0-on-plan.txt) */
 		uint32 vbWant = fe ? 0u : sMs.head[0].live ? 5u : 3u;
 		sFeFail = bad + unknown != 0 || vb != vbWant || (otg1 & 1) || (be1 & 1);
 		report("modeset: head 0 %s assertions: hook deltas enable_stream_timing %d"
@@ -2959,7 +2960,8 @@ static void
 ms_up(void)
 {
 	sMs.ops = &kMsOps;
-	sMs.real = 3 | RDCN_REAL_HEAD0_ANY;	/* P2b.9b: head 0 any geometry, on the GOP surface */
+	/* P2b.9b: head 0 any geometry, on the GOP surface; P3.1b: head 0 DPMS off */
+	sMs.real = 3 | RDCN_REAL_HEAD0_ANY | RDCN_REAL_HEAD0_OFF;
 	sMs.native = sLive.m;
 	sMs.gop = sLive.gop;
 	sMs.head[0].live = true;
@@ -3406,8 +3408,8 @@ dpms_call(int head, uint32 d, uint32 flags, const char* s)
 	RDCN_TAIL(sShared)->dpms[head] = kDpmsWord[sMs.head[head].dpms];
 	report("%s: head %d %s -> %s%s\n", s, head, kDpmsName[d], strerror(st), st == B_NOT_ALLOWED
 		&& head == 0 && d != DCN_DPMS_ON && !(flags & RDCN_MS_DRY)
-		&& !(sMs.real & RDCN_REAL_HEAD0_OFF) ? " (a real head-0 off waits for P3.1b's poweroff"
-			" scope)" : "");
+		&& sMs.head[1].live ? " (head 1 is live: a head-0 off with head 1 lit waits for P3.3c)"
+			: "");
 	return st;
 }
 

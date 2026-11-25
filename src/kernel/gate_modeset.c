@@ -12,7 +12,8 @@
  *   any other instance, HPD (reads only)           same value only
  *   frontend (head 0 at DC's committed timing): its own link and OTG timing
  *     same value only; reprogram (head 0, a new timing): open as any own instance;
- *     poweroff (P3.1a, head 0 off): the other head same value only (I, provisional)
+ *     poweroff (P3.1b, head 0 DPMS off): as any stream-off; with head 1 lit DC re-budgets
+ *     it (OTG1 lock, VSTARTUP, DET1, HUBP1 DLG/TTU: docs/trace/p3-dpms-head0-off-lit-plan.txt)
  *   the shared registers both plans wrote          allowed (DPPCLK_DTO_CTRL:
  *     the other head's bits pinned)
  *   SMU mailbox, DMCUB inbox/GPINT                 the allowlists below
@@ -119,7 +120,7 @@ gm_reg_class(const struct gm_scope* s, uint32 dword, uint32 old, uint32 v, uint3
 		/* MPC_OUTn_CSC_MODE bits 8:7 read the current mode */
 		if (((v ^ old) & (b0 == 0x25684 ? 3u : ~0u)) == 0)
 			return GM_SAME;
-		if (owner != other || kInst[k].kind == K_HPD || s->other_khz == 0 || s->poweroff)
+		if (owner != other || kInst[k].kind == K_HPD || s->other_khz == 0)
 			return GM_REFUSED;
 		if (b0 == 0x14128 || b0 == 0x14068 || b0 == 0x1406c)	/* OTG lock, DOUBLE_BUFFER */
 			return GM_TRIGGER;
@@ -194,7 +195,8 @@ gm_stream_setup_ok(const uint32* c, uint32 dig, uint32 khz)
  * DISABLE (0) with DVI, 0 lanes, symclk 0 (dcn10_link_encoder_disable_output);
  * hpdsel = HPD index + 1, digfe_sel 0; connobj_id and HPO_instance (0xf6:
  * ENGINE_ID_UNKNOWN - HPO_0) not checked.
- * The off forms were recorded for link 1 (P2b.4) and link 0 (P2b.7 dry plan).
+ * The off forms were recorded for link 1 (P2b.4) and link 0 (P2b.7 dry plan; P3.1b: a head-0
+ * DPMS off sends TRANSMITTER and SET_PIXEL_CLOCK off, its ON from off only the three on forms).
  * reprogram (a lit head's timing change: DC turns the old stream off first):
  * the on and the off forms, each for the head's own link and PLL.
  */
@@ -205,8 +207,6 @@ gm_dmub_ok(const struct gm_scope* s, const uint32* c)
 	bool on = s->khz != 0, off = !on || s->reprogram;
 	if (s->frontend && (c[0] & 0xff) == 128)
 		return false;
-	if (s->poweroff && hdr == (16u << 24 | 2 << 8 | 128))
-		return false;	/* P3.1a plan 2.1: no SET_PIXEL_CLOCK under OFF (I, P3.1b checks it) */
 	if (hdr == (12u << 24 | 128))
 		return on && gm_stream_setup_ok(c, link, s->khz);
 	if (hdr == (16u << 24 | 2 << 8 | 128))

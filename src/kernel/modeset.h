@@ -28,7 +28,7 @@ enum {
 	RDCN_MS_FORCE = 1 << 1,	/* a full modeset even when the head already runs the mode */
 };
 /* rdcn_ms.real: head 0 may run modes of any geometry, not only the native one's (P2b.8);
- * HEAD0_OFF: a real DPMS off of head 0 (P3.1a builds it; set once P3.1b froze the poweroff scope) */
+ * HEAD0_OFF: a real DPMS off of head 0 (P3.1a builds it, P3.1b sets it: the poweroff scope frozen) */
 enum { RDCN_REAL_HEAD0_ANY = 1 << 2, RDCN_REAL_HEAD0_OFF = 1 << 3 };
 /* step flags passed to commit / verify. FRONTEND (commit, head 0): the timing DC has committed
  * for the head (dc_mode) stays, so only the front end is rebuilt (P2b.6) */
@@ -92,7 +92,7 @@ status_t rdcn_ms_list(struct rdcn_ms* ms, dcn_mode* l, uint32* n, uint32 max);
 /*
  * P3.1a DPMS (docs/AMDGPU-P3-PLAN.md 2.1): dpms DCN_DPMS_*. OFF, STANDBY and SUSPEND are one
  * hardware state, the machine's stream-off with the mode and surface kept (head 0 only with
- * RDCN_REAL_HEAD0_OFF); ON is a FORCE modeset of the remembered mode; ON while on, or a request
+ * RDCN_REAL_HEAD0_OFF, and not while head 1 is live: P3.3c); ON is a FORCE modeset of the remembered mode; ON while on, or a request
  * for a head that is off already, changes only the word. A failed ON: head 1 stream-off and stuck;
  * head 0 one retry at native, stuck after it, DEAD (head 1 stuck) if it fails too. While head 0
  * sleeps head 1 takes no real call; a sleeping head no modeset. RDCN_MS_DRY: the step's dry

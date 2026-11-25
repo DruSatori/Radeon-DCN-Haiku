@@ -21,9 +21,9 @@ struct gm_scope {
 				 * no DMUB VBIOS (128) command */
 	bool reprogram;		/* P2b.7 head 0 live, a new timing: its own link and PLL take the
 				 * DMUB "off" forms before the "on" ones */
-	bool poweroff;		/* P3.1a head 0 DPMS off (khz 0): the other head same value only,
-				 * no SET_PIXEL_CLOCK; provisional, P3.1b freezes it from the dry plans */
 };
+/* poweroff (P3.1b, head 0 DPMS off): khz 0, neither frontend nor reprogram, so the stream-off
+ * rules of head 1 mirrored (docs/trace/p3-dpms-head0-off*-plan.txt) */
 
 /* allowed first: GM_REFUSED and above abort the stage */
 enum { GM_OPEN, GM_SAME, GM_TRIGGER, GM_BUDGET, GM_SHARED, GM_SMU, GM_DMUB, GM_REFUSED, GM_COUNT };

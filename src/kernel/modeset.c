@@ -165,7 +165,7 @@ run(struct rdcn_ms* ms, int head, const dcn_mode* m, uint32 flags)
 		if (head == 0 && !(flags & MS_DPMS))
 			return B_BAD_VALUE;	/* head 0 goes off through DPMS only */
 		if (head == 0 && !dry && !(ms->real & RDCN_REAL_HEAD0_OFF))
-			return B_NOT_ALLOWED;	/* until P3.1b froze the poweroff scope */
+			return B_NOT_ALLOWED;	/* the poweroff scope (P3.1b) */
 		memset(&s, 0, sizeof(s));
 		if (!h->live && !dry)
 			return B_OK;
@@ -253,7 +253,9 @@ dpms(struct rdcn_ms* ms, int head, uint32 d, uint32 flags)
 			h->dpms = d;
 			return B_OK;
 		}
-		if (head == 0 && !(ms->real & RDCN_REAL_HEAD0_OFF))
+		/* P3.1b: with head 1 lit at head 0's timing the ON timing-syncs head 1 (7 writes the
+		 * reprogram scope refuses, docs/trace/p3-dpms-head0-on-lit-plan.txt): P3.3c */
+		if (head == 0 && (!(ms->real & RDCN_REAL_HEAD0_OFF) || ms->head[1].live))
 			return B_NOT_ALLOWED;
 		uint32 f = ms->fail_dpms == RDCN_FAIL_DPMS_OFF ? MS_FAIL : 0;
 		if (f != 0)
@@ -814,15 +816,18 @@ rdcn_ms_selftest(void (*log)(const char* fmt, ...))
 	CASE(dpms_case(&ms, 0, DCN_DPMS_SUSPEND, 0, 0, B_OK, "qcy", RDCN_MS_UP) && ms.head[0].asleep);
 	CASE(dpms_case(&ms, 0, DCN_DPMS_ON, 0, 0, B_OK, "VFqCYPa", RDCN_MS_UP) && dpms_lit(&ms, &kNative));
 	CASE(fake_case(&ms, 0, &kX, 0, 0, B_OK, "VFqCYPa", RDCN_MS_UP));	/* awake: modesets again */
-	/* a non-native mode is the one kept; head 1 lit beside, off and on by DPMS too */
+	/* a non-native mode is the one kept; head 1 lit beside, off and on by DPMS too; P3.1b: no
+	 * head-0 off while head 1 is live */
 	CASE(fake_case(&ms, 1, &kY, 0, 0, B_OK, "VFqCY", RDCN_MS_UP) && ms.head[1].live);
-	CASE(dpms_case(&ms, 0, DCN_DPMS_OFF, 0, 0, B_OK, "qcy", RDCN_MS_UP) && ms.head[1].live);
-	CASE(dpms_case(&ms, 1, DCN_DPMS_ON, 0, 0, B_NOT_ALLOWED, "", RDCN_MS_UP));
-	CASE(dpms_case(&ms, 0, DCN_DPMS_ON, 0, 0, B_OK, "VFqCYPa", RDCN_MS_UP) && dpms_lit(&ms, &kX));
+	CASE(dpms_case(&ms, 0, DCN_DPMS_OFF, 0, 0, B_NOT_ALLOWED, "", RDCN_MS_UP) && ms.head[0].live
+		&& !ms.head[0].asleep && ms.head[0].dpms == DCN_DPMS_ON);
 	CASE(dpms_case(&ms, 1, DCN_DPMS_OFF, 0, 0, B_OK, "qcy", RDCN_MS_UP) && !ms.head[1].live
 		&& ms.head[1].asleep && same_timing(&ms.head[1].mode, &kY));
 	CASE(fake_case(&ms, 1, &kY, 0, 0, B_NOT_ALLOWED, "", RDCN_MS_UP));
 	CASE(fake_case(&ms, 1, NULL, 0, 0, B_NOT_ALLOWED, "", RDCN_MS_UP));
+	CASE(dpms_case(&ms, 0, DCN_DPMS_OFF, 0, 0, B_OK, "qcy", RDCN_MS_UP) && ms.head[1].asleep);
+	CASE(dpms_case(&ms, 1, DCN_DPMS_ON, 0, 0, B_NOT_ALLOWED, "", RDCN_MS_UP));
+	CASE(dpms_case(&ms, 0, DCN_DPMS_ON, 0, 0, B_OK, "VFqCYPa", RDCN_MS_UP) && dpms_lit(&ms, &kX));
 	CASE(dpms_case(&ms, 1, DCN_DPMS_ON, 0, 0, B_OK, "VFqCY", RDCN_MS_UP) && ms.head[1].live
 		&& !ms.head[1].asleep && ms.head[1].surf.carve_offset == RDCN_SLOT_HEAD1);
 	/* head 1 dark: a word change only, both ways */
@@ -831,7 +836,7 @@ rdcn_ms_selftest(void (*log)(const char* fmt, ...))
 	CASE(dpms_case(&ms, 1, DCN_DPMS_OFF, 0, 0, B_OK, "", RDCN_MS_UP) && !ms.head[1].asleep
 		&& ms.head[1].dpms == DCN_DPMS_OFF);
 	CASE(dpms_case(&ms, 1, DCN_DPMS_ON, 0, 0, B_OK, "", RDCN_MS_UP) && ms.head[1].dpms == DCN_DPMS_ON);
-	/* gates, no step: head 0 OFF without the poweroff scope (this build), plain stream-off of
+	/* gates, no step: head 0 OFF without RDCN_REAL_HEAD0_OFF, plain stream-off of
 	 * head 0, a bad word or head, a dry standby, a second caller, down, degraded, stuck, planned */
 	fake_reset(&ms, true);
 	CASE(dpms_case(&ms, 0, DCN_DPMS_OFF, 0, 0, B_NOT_ALLOWED, "", RDCN_MS_UP) && ms.head[0].live

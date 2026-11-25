@@ -1630,47 +1630,103 @@ cursor_plan_cases(const char* dir)
 }
 
 /*
- * P3.1a the provisional poweroff scope (head 0 DPMS off, head 1 lit at 148.5 MHz): head 0's own
- * pipe and link open, head 1 same value only (the plain head-0 off scope would take its budget),
- * DMUB: link 0's transmitter off only (no SET_PIXEL_CLOCK, no on form, not link 1's)
+ * P3.1b the poweroff scope (head 0 DPMS off: khz 0, neither frontend nor reprogram), frozen from
+ * the dry plans of 0.4.0~p31a-1 (docs/trace/p3-dpms-*-plan.txt): each plan in its scope,
+ * classified as counted. The head-0 ON with head 1 lit at its timing refuses DC's 7 timing-sync
+ * writes to head 1 (so the machine refuses a head-0 off while head 1 is live). Mutations of the
+ * head-0 off with head 1 lit: another pipe, an on form, a lower SMU bound, head 1 outside its budget
  */
 static void
-poweroff_cases(void)
+poweroff_cases(const char* dir)
 {
-	char what[200];
-	const struct gm_scope off0 = { 0, { 0, 1 }, 0, 148500 };
-	const struct gm_scope po = { 0, { 0, 1 }, 0, 148500, false, false, true };
-	static const struct { uint32 b, old, v; int off0, po; const char* what; } kReg[] = {
-		{ 0x14004, 0x00000001, 0x00000000, GM_OPEN, GM_OPEN, "OTG0_OTG_CONTROL off (own)" },
-		{ 0x155c8, 0x00000001, 0x00000000, GM_OPEN, GM_OPEN, "DIG0_DIG_BE_EN_CNTL off (own)" },
-		{ 0x0ef14, 0x00000000, 0x00000011, GM_BUDGET, GM_REFUSED, "HUBPREQ1 TTU (head 1 budget)" },
-		{ 0x14204, 0x00000001, 0x00000001, GM_SAME, GM_SAME, "OTG1_OTG_CONTROL same value" },
-		{ 0x14328, 0x00000000, 0x00000100, GM_TRIGGER, GM_REFUSED, "OTG1 lock trigger" },
-		{ 0x14204, 0x00000001, 0x00000000, GM_REFUSED, GM_REFUSED, "OTG1_OTG_CONTROL off" },
+	static struct gm_replay r, lit;
+	char what[400];
+	static const struct { const char* name; struct gm_scope s; uint32 n, regs, open, same, trig,
+		bud, shared, smu, ref, cmds; } kPlan[] = {
+		{ "p3-dpms-head0-off-plan.txt", { 0, { 0, 1 }, 0, 0 }, 98, 83, 44, 0, 0, 0, 46, 3, 0, 4 },
+		{ "p3-dpms-head0-on-plan.txt", { 0, { 0, 1 }, 148500, 0, false, true }, 394, 215, 252, 0, 1, 0,
+			112, 21, 0, 7 },
+		{ "p3-dpms-head0-off-lit-plan.txt", { 0, { 0, 1 }, 0, 148500 }, 186, 163, 44, 67, 4, 9, 54, 3,
+			0, 4 },
+		{ "p3-dpms-head0-on-lit-plan.txt", { 0, { 0, 1 }, 148500, 148500, false, true }, 496, 292, 253,
+			77, 5, 0, 140, 6, 7, 7 },
+		{ "p3-dpms-head1-off-plan.txt", { 1, { 0, 1 }, 0, 148500 }, 186, 163, 44, 68, 4, 8, 54, 3, 0, 4 },
+		{ "p3-dpms-head1-on-plan.txt", { 1, { 0, 1 }, 74250, 148500 }, 483, 287, 250, 69, 5, 8, 140, 3,
+			0, 7 },
+	};
+	for (size_t i = 0; i < sizeof(kPlan) / sizeof(kPlan[0]); i++) {
+		uint32 bad, n, writes = 0;
+		printf("     %s, refusals:\n", kPlan[i].name);
+		uint32 ref = replay(dir, kPlan[i].name, &kPlan[i].s, true, i == 2 ? &lit : &r, &bad, &n);
+		const struct gm_replay* q = i == 2 ? &lit : &r;
+		for (int c = 0; c < GM_COUNT; c++)
+			writes += q->count[c];
+		snprintf(what, sizeof(what), "replay %s (head %d, %u kHz, other %u kHz%s): %u writes, %u"
+			" registers; open %u, same %u, trigger %u, budget %u, shared %u, SMU %u, DMUB %u, refused"
+			" %u; DMUB commands %u, refused %u", kPlan[i].name, kPlan[i].s.head, kPlan[i].s.khz,
+			kPlan[i].s.other_khz, kPlan[i].s.reprogram ? ", reprogram" : "", writes, q->n,
+			q->count[GM_OPEN], q->count[GM_SAME], q->count[GM_TRIGGER], q->count[GM_BUDGET],
+			q->count[GM_SHARED], q->count[GM_SMU], q->count[GM_DMUB], ref, n, bad);
+		check(ref == kPlan[i].ref && bad == 0 && writes == kPlan[i].n && q->n == kPlan[i].regs
+			&& q->count[GM_OPEN] == kPlan[i].open && q->count[GM_SAME] == kPlan[i].same
+			&& q->count[GM_TRIGGER] == kPlan[i].trig && q->count[GM_BUDGET] == kPlan[i].bud
+			&& q->count[GM_SHARED] == kPlan[i].shared && q->count[GM_SMU] == kPlan[i].smu
+			&& q->count[GM_DMUB] == n + 1 && n == kPlan[i].cmds, what);	/* + the GPINT notify */
+	}
+	/* the head-0 off with head 1 lit: its own instances open, head 1 inside its budget only */
+	const struct gm_scope* po = &kPlan[2].s;
+	static const struct { uint32 b, v; int want; const char* what; } kReg[] = {
+		{ 0x14004, 0x00010300, GM_OPEN, "OTG0_OTG_CONTROL off (own)" },
+		{ 0x174b4, 0x00000000, GM_OPEN, "UNIPHYA_LINK_CNTL (own link)" },
+		{ 0x14328, 0x00000001, GM_TRIGGER, "OTG1 lock (recorded)" },
+		{ 0x0ef90, 0x0d092492, GM_BUDGET, "HUBPREQ1 DLG (another budget)" },
+		{ 0x14404, 0x00000001, GM_REFUSED, "OTG2_OTG_CONTROL on (another pipe)" },
+		{ 0x0f1ac, 0x000f0020, GM_REFUSED, "HUBP2_DCHUBP_CNTL unblank (another pipe)" },
+		{ 0x14204, 0x00000000, GM_REFUSED, "OTG1_OTG_CONTROL off (head 1)" },
+		{ 0x141a8, 0x00000a4f, GM_REFUSED, "OTG1_OTG_H_TOTAL (head 1 timing)" },
+		{ 0x141e4, 0x00010014, GM_REFUSED, "OTG1 TRIGA (the ON's timing sync)" },
+		{ 0x0ee3c, 0x000f0013, GM_REFUSED, "HUBP1_DCHUBP_CNTL blank (head 1)" },
+		{ 0x1552c + 0x400, 0x00000000, GM_REFUSED, "DIG1_DIG_FE_CNTL (link 1)" },
+		{ 0x174b4 + 0x8, 0x00000000, GM_REFUSED, "UNIPHYB_LINK_CNTL (link 1)" },
+		{ 0x00404, 0x00000001, GM_REFUSED, "PHYPLL1_PIXCLK_RESYNC_CNTL (PLL 1)" },
 	};
 	for (size_t i = 0; i < sizeof(kReg) / sizeof(kReg[0]); i++) {
-		snprintf(what, sizeof(what), "head-0 off scope [0x%05x] 0x%08x <- 0x%08x (%s): %s, poweroff %s",
-			kReg[i].b, kReg[i].old, kReg[i].v, kReg[i].what, gm_class_name[kReg[i].off0],
-			gm_class_name[kReg[i].po]);
-		check(gm_reg_class(&off0, kReg[i].b / 4, kReg[i].old, kReg[i].v, 0) == kReg[i].off0
-			&& gm_reg_class(&po, kReg[i].b / 4, kReg[i].old, kReg[i].v, 0) == kReg[i].po, what);
+		snprintf(what, sizeof(what), "poweroff scope, head 1 lit [0x%05x] <- 0x%08x (%s): %s",
+			kReg[i].b, kReg[i].v, kReg[i].what, gm_class_name[kReg[i].want]);
+		check(mutate(&lit, po, kReg[i].b, kReg[i].v) == kReg[i].want, what);
 	}
-	static const struct { uint32 c[4]; bool off0, po; const char* what; } kCmd[] = {
-		{ { 60u << 24 | 1 << 8 | 128, 0x00020000, 0, 0xf6000001 }, true, true,
-			"TRANSMITTER disable UNIPHYA" },
-		{ { 16u << 24 | 2 << 8 | 128, 0, 0x01000014, 0xff }, true, false, "SET_PIXEL_CLOCK PLL0 off" },
-		{ { 60u << 24 | 1 << 8 | 128, 0x00020001, 0, 0xf6000002 }, false, false,
+	/* SMU: head 1's pixel clock bounds dispclk, dppclk, dcfclk and deep sleep (recorded: 0x08 = 11) */
+	static const struct { uint32 msg, param; bool ok; } kSmu[] = {
+		{ 0x08, 11, true }, { 0x08, 10, false }, { 0x04, 149, true }, { 0x04, 148, false },
+		{ 0x06, 100, false }, { 0x07, 200, true }, { 0x07, 199, false },
+	};
+	for (size_t i = 0; i < sizeof(kSmu) / sizeof(kSmu[0]); i++) {
+		snprintf(what, sizeof(what), "poweroff scope, head 1 lit at 148.5 MHz: SMU 0x%02x = %u MHz: %s",
+			kSmu[i].msg, kSmu[i].param, kSmu[i].ok ? "allowed" : "REFUSED");
+		check(gm_smu_ok(kSmu[i].msg, kSmu[i].param, po->other_khz) == kSmu[i].ok, what);
+	}
+	/* DMUB: link 0's off forms only (recorded), no on form, nothing of link 1, clocks bounded */
+	static const struct { uint32 c[5]; bool ok; const char* what; } kCmd[] = {
+		{ { 60u << 24 | 1 << 8 | 128, 0x00020000, 0, 0xf60c0001 }, true,
+			"TRANSMITTER disable UNIPHYA (recorded)" },
+		{ { 16u << 24 | 2 << 8 | 128, 0, 0x010f0014, 0xff }, true, "SET_PIXEL_CLOCK off PLL0 (recorded)" },
+		{ { 73, 0x0002533c, 0x000247a3, 0x00030d40, 0x000029b1 }, true, "NOTIFY_CLOCKS (recorded)" },
+		{ { 16u << 24 | 2 << 8 | 128, 0x0016a8c8, 0x00021e14, 0, 0 }, false,
+			"SET_PIXEL_CLOCK on PLL0 (an on form)" },
+		{ { 12u << 24 | 128, 0x04020f00, 0x00003a02, 0 }, false, "STREAM_SETUP DIG0 (an on form)" },
+		{ { 60u << 24 | 1 << 8 | 128, 0x04020100, 0x00003a02, 0xf6000001 }, false,
+			"TRANSMITTER enable UNIPHYA (an on form)" },
+		{ { 60u << 24 | 1 << 8 | 128, 0x00020001, 0, 0xf60c0002 }, false,
 			"TRANSMITTER disable UNIPHYB (head 1's)" },
-		{ { 60u << 24 | 1 << 8 | 128, 0x04020100, 0x00003a02, 0xf6000001 }, false, false,
-			"TRANSMITTER enable UNIPHYA" },
-		{ { 12u << 24 | 128, 0x04020f00, 0x00003a02, 0 }, false, false, "STREAM_SETUP DIG0" },
+		{ { 16u << 24 | 2 << 8 | 128, 0, 0x010f0015, 0xff }, false, "SET_PIXEL_CLOCK off PLL1 (head 1's)" },
+		{ { 73, 0x000186a0, 0x000247a3, 0x00030d40, 0x000029b1 }, false,
+			"NOTIFY_CLOCKS dispclk 100 MHz (under head 1's)" },
 	};
 	for (size_t i = 0; i < sizeof(kCmd) / sizeof(kCmd[0]); i++) {
-		snprintf(what, sizeof(what), "DMUB %08x %08x %08x in the head-0 off scope (%s): %s,"
-			" poweroff %s", kCmd[i].c[1], kCmd[i].c[2], kCmd[i].c[3], kCmd[i].what,
-			kCmd[i].off0 ? "allowed" : "refused", kCmd[i].po ? "allowed" : "refused");
-		check(gm_dmub_ok(&off0, kCmd[i].c) == kCmd[i].off0 && gm_dmub_ok(&po, kCmd[i].c) == kCmd[i].po,
-			what);
+		snprintf(what, sizeof(what), "poweroff scope, head 1 lit: DMUB %08x %08x %08x %08x (%s): %s",
+			kCmd[i].c[0], kCmd[i].c[1], kCmd[i].c[2], kCmd[i].c[3], kCmd[i].what,
+			kCmd[i].ok ? "allowed" : "REFUSED");
+		check(gm_dmub_ok(po, kCmd[i].c) == kCmd[i].ok, what);
 	}
 }
 
@@ -1710,7 +1766,7 @@ main(int argc, char** argv)
 		&& k.tmds_khz == 0, "bad CTA checksum: base block only, list capped at max");
 	pattern_cases();
 	gate_cases(dir);
-	poweroff_cases();
+	poweroff_cases(dir);
 	scanout_cases();
 	rate_cases();
 	check(rdcn_ms_selftest(say), "modeset machine and slots");

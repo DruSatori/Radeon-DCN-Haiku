@@ -595,7 +595,7 @@ Open and not done:
 - **PASS (user):** the mouse crosses from the Samsung (head 0) onto the Kiwi (head 1) and back; a window drag across the seam; the Deskbar on the Samsung (patches 0006 and 0007 fix the P3.4a findings H2).
 - **PASS (capture):** head 1 came up at 1920x1080@60, the largest listed mode (decision 24, patch 0003); the Kiwi showed the desktop's right part with the cursor.
 - **FAIL:** after `kill -TERM` of the test app_server, head 1 stayed lit with a frozen picture. Patch 0004 turns head 1 off only in a clean `Shutdown()`, which does not run when the team is killed or crashes. Fixed in the driver (decision 25, d13260e).
-- **Observation, open:** while the test app_server ran, `screenmode` reported head 0 at 1920x1080 50 Hz (retrace poller 50.000 fps). Probably the stored screen configuration; not yet checked.
+- **Observation, resolved:** while the test app_server ran, `screenmode` reported head 0 at 1920x1080 50 Hz (retrace poller 50.000 fps). The stock app_server also runs head 0 at 1920x1080 50 Hz (screenmode, retrace poller 50.002 fps): it is the stored screen configuration the user kept in an earlier Screen preferences test, not caused by the series. Closed.
 - **Process note:** a dry `plan-dpms 1 off` was run on the live box during the check; dry plans block real changes until reboot; the box was rebooted.
 
 **P3.4c driver box test (close-off, 0.4.0~p34c-1, d13260e).** Kiwi only, unwatched rules; settings `hotplug` true, `hotplug_links` 2, `head1_node` true, `dpms` false. Capture on the Kiwi (luma Y average 16 = dark, about 71 = pattern). All PASS:
@@ -603,9 +603,10 @@ Open and not done:
 - Two clients open; `kill -9` of the first: no close-off line, head 1 stays lit. `kill -9` of the last: `stream-off, head 1 dark -> No error`, Kiwi dark.
 - A new client `run ... 0 0 10` relights from dark (SET 640x480 -> No error, 59.944 Hz, 600 retraces, 0 errors); normal exit gives the same close-off line, Kiwi dark.
 - No FAIL or refused lines in the report; head 0 untouched.
-- **Not tested:** a kill of the patched app_server with the new driver (same free hook; needs a watched head-0 run); `fail_at close-off`.
+- **Not tested:** `fail_at close-off`.
+- **app_server kill (watched, 2026-11-25), PASS:** driver 0.4.0~p34c-1, settings `hotplug` true, `hotplug_links` 2, `head1_node` true, `dpms` true; the patched app_server (md5 7fe616ce…) brought head 1 up at 1920x1080@60 (Kiwi lit); `kill -9` of its team: the close-off ran (`stream-off, head 1 dark -> No error`; 186 writes, 0 refused; verify head 1 off PASS; head 0's lit snapshot unchanged, underflow 0), Kiwi dark. Stock app_server restored, settings back to comment-only, rebooted.
 
-**Open P3.4 items (after the P3.4c user checks):** H3 (outputs of unequal heights, the strip), M1, M3 (screenshots see head 0 only), head-1 screenshots; series polish (drop patch 0004?, internal decision references in comments, the tail-layout dependency); the 50 Hz check; then the P3.4d matrix; then P3.5.
+**Open P3.4 items (after the P3.4c user checks):** H3 (outputs of unequal heights, the strip), M1, M3 (screenshots see head 0 only), head-1 screenshots; series polish (drop patch 0004?, internal decision references in comments, the tail-layout dependency); then the P3.4d matrix; then P3.5.
 
 ### 8e P3.5 release
 

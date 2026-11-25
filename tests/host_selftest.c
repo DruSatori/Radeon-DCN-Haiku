@@ -842,9 +842,16 @@ head1_cases(const char* dir)
 		&& rdcn_cookie_head((void*)4) == -1 && RDCN_GFX_COOKIE(0) == (void*)2
 		&& rdcn_cookie_head(RDCN_GFX_COOKIE(0)) == 0 && rdcn_cookie_head(RDCN_GFX_COOKIE(1)) == 1,
 		"head 1 node: cookie 2 head 0 (as before), 3 head 1, misc and trace no head");
-	check(!rdcn_head1_node(false, true, true) && !rdcn_head1_node(true, true, false)
-		&& !rdcn_head1_node(true, false, true) && rdcn_head1_node(true, true, true),
+	check(!rdcn_head1_node(false, true, true, 0) && !rdcn_head1_node(true, true, false, 0)
+		&& !rdcn_head1_node(true, false, true, 0) && rdcn_head1_node(true, true, true, 0),
 		"head 1 node: published only with head1_node, the head-0 node and a sink on link 1");
+	/* decision 22 (R8): a client holds the node: the sink goes, the node stays; the last close
+	 * without a sink unpublishes; a replug republishes; never without the setting or head 0 */
+	check(rdcn_head1_node(true, true, false, 1) && rdcn_head1_node(true, true, false, 2)
+		&& !rdcn_head1_node(true, true, false, 0) && rdcn_head1_node(true, true, true, 0)
+		&& rdcn_head1_node(true, true, true, 1) && !rdcn_head1_node(false, true, false, 1)
+		&& !rdcn_head1_node(true, false, false, 1),
+		"head 1 node: kept while open with no sink, unpublished at the last close, back on replug");
 	size_t ns = load(dir, "samsung-c27f591", sam, sizeof(sam));
 	size_t n0 = load(dir, "kiwi-default0", k0, sizeof(k0));
 	check(ns == 256 && n0 == 256 && rdcn_dtd(sam + 54, &nat), "head 1: fixtures");

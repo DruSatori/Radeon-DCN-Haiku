@@ -66,6 +66,8 @@ struct rdcn_ms_head {
 	 * turned it off, its mode is relit when a sink lists it again; the head's mode is not in the
 	 * current sink's list */
 	bool gone, relight, lost;
+	dcn_mode filled;	/* head 1: the mode its slot was last filled for (P3.3d decision 21: a
+				 * hotplug relight of that mode keeps the slot, no refill) */
 };
 
 struct rdcn_ms {
@@ -182,11 +184,11 @@ rdcn_cookie_head(const void* c)
 	return v == 2 || v == 3 ? (int)(v - 2) : -1;
 }
 /* decision 9: the head-1 node is published only with the setting, the head-0 node published
- * (the load-time checks) and a sink on link 1 */
+ * (the load-time checks) and a sink on link 1; decision 22 (R8): or while a client holds it open */
 static inline bool
-rdcn_head1_node(bool setting, bool node0, bool sink1)
+rdcn_head1_node(bool setting, bool node0, bool sink1, int32 opens)
 {
-	return setting && node0 && sink1;
+	return setting && node0 && (sink1 || opens > 0);
 }
 /* the machine with fake steps and the slot allocator (no GPU access); true: pass */
 bool rdcn_ms_selftest(void (*log)(const char* fmt, ...));

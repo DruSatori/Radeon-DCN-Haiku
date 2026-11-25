@@ -122,6 +122,8 @@
  * buffer (filled black for an app-driven mode), its list (rdcn_ms_list head 1), SET (list-match),
  * DPMS, a retrace semaphore of its own poller (OTG1); no hardware cursor (decision 10). With the
  * node on, a head-0 SET other than the live mode is refused while head 1 is live (decision 12).
+ * P3.3d: a hotplug relight keeps head 1's slot (decision 21, no refill); the node stays published
+ * while a client holds it open, the head absent (tail sink 0), until the last close (decision 22).
  * After each: the write trace (refused writes per register) and the state.
  * /dev/misc/radeon_dcn_trace reads back every kept write (trace_read).
  *
@@ -4238,6 +4240,7 @@ static uint32 sHpdHash[HPD_LINKS];	/* the last sink's EDID hash on the link, 0: 
 static thread_id sHpdThread = -1;
 static int32 sHpdStop, sHotplugSem = -1;
 static int32 sRepublish;	/* P3.3a: the head-1 node's publication is due (the poller rescans) */
+static int32 sHead1Opens;	/* P3.3d decision 22: open cookies of the head-1 node */
 
 static uint32
 hpd_sense(uint32 l)
@@ -4368,8 +4371,9 @@ hpd_poller(void* unused)
 		/* P3.3a, decision 9: outside the command lock; devfs re-runs publish_devices */
 		if (atomic_get_and_set(&sRepublish, 0) != 0) {
 			status_t r = devfs_rescan_driver(DRIVER_NAME);
-			report("head 1 node: /dev/%s %s: devfs rescan %s\n", sGfx1Name, sDevices[3] != NULL
-				? "published" : "not published", strerror(r));
+			report("head 1 node: /dev/%s %s (%d open): devfs rescan %s\n", sGfx1Name,
+				sDevices[3] != NULL ? "published" : "not published", (int)atomic_get(&sHead1Opens),
+				strerror(r));
 		}
 		snooze(sHpdPollMs * 1000LL);
 	}
@@ -4538,6 +4542,8 @@ rdcn_open(const char* name, uint32 flags, void** cookie)
 	*cookie = strcmp(name, TRACE_DEVICE) == 0 ? TRACE_COOKIE
 		: strcmp(name, sGfxName) == 0 ? GFX_COOKIE : strcmp(name, sGfx1Name) == 0 ? GFX1_COOKIE
 		: NULL;
+	if (*cookie == GFX1_COOKIE)
+		atomic_add(&sHead1Opens, 1);
 	return B_OK;
 }
 
@@ -4550,6 +4556,11 @@ rdcn_close(void* cookie)
 static status_t
 rdcn_free(void* cookie)
 {
+	/* decision 22: the last client gone without a sink: the poller unpublishes the node (never
+	 * devfs_rescan_driver from here, inside devfs) */
+	if (cookie == GFX1_COOKIE && atomic_add(&sHead1Opens, -1) == 1 && sShared != NULL
+			&& RDCN_TAIL(sShared)->sink[1] == 0)
+		atomic_set(&sRepublish, 1);
 	return B_OK;
 }
 
@@ -4876,9 +4887,11 @@ static device_hooks sHooks = {
 EXPORT const char**
 publish_devices(void)
 {
-	/* P3.3a, decision 9: the head-1 node while link 1 has a sink (devfs_rescan_driver re-asks) */
+	/* P3.3a, decision 9: the head-1 node while link 1 has a sink (devfs_rescan_driver re-asks);
+	 * decision 22: or while a client holds it open (the head absent: tail sink 0) */
 	sDevices[3] = rdcn_head1_node(sHead1Node, sDevices[2] != NULL,
-		sShared != NULL && RDCN_TAIL(sShared)->sink[1] != 0) ? sGfx1Name : NULL;
+		sShared != NULL && RDCN_TAIL(sShared)->sink[1] != 0, atomic_get(&sHead1Opens))
+		? sGfx1Name : NULL;
 	return sDevices;
 }
 

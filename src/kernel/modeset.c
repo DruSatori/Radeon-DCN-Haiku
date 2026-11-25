@@ -31,8 +31,9 @@
 
 #include <string.h>
 
-/* run()'s internal flags: a DPMS step (rdcn_ms_dpms); fail_at dpms-* injected into its commit */
-enum { MS_DPMS = 1 << 8, MS_FAIL = 1 << 9 };
+/* run()'s internal flags: a DPMS step (rdcn_ms_dpms); fail_at dpms-* injected into its commit;
+ * KEEP: no fill when the slot holds m's fill already (decision 21: the hotplug relight) */
+enum { MS_DPMS = 1 << 8, MS_FAIL = 1 << 9, MS_KEEP = 1 << 10 };
 
 static bool
 same_timing(const dcn_mode* a, const dcn_mode* b)
@@ -176,8 +177,12 @@ run(struct rdcn_ms* ms, int head, const dcn_mode* m, uint32 flags)
 			return B_BAD_VALUE;	/* hardware untouched */
 		if (!dry && !(flags & RDCN_MS_FORCE) && h->live && same_timing(&h->mode, m))
 			return B_OK;
-		if (o->fill(ms->ctx, head, m, &s) != B_OK)
-			return B_IO_ERROR;
+		if (!(flags & MS_KEEP) || !same_timing(&h->filled, m)) {
+			memset(&h->filled, 0, sizeof(h->filled));
+			if (o->fill(ms->ctx, head, m, &s) != B_OK)
+				return B_IO_ERROR;
+			h->filled = *m;
+		}
 	}
 	uint32 f = (dry ? RDCN_STEP_DRY : 0)
 		| (!dry && (ms->fail[head] == RDCN_FAIL_COMMIT || (flags & MS_FAIL)) ? RDCN_STEP_FAIL : 0)
@@ -468,7 +473,7 @@ hotplug(struct rdcn_ms* ms, int head, bool present, bool changed, bool listed)
 		if (!h->relight || h->dpms != DCN_DPMS_ON)
 			return B_OK;
 		dcn_mode m = h->mode;
-		status_t st = run(ms, 1, &m, 0);
+		status_t st = run(ms, 1, &m, MS_KEEP);	/* decision 21: the slot survived the stream-off */
 		h->relight = st != B_OK && !h->stuck;
 		return st;
 	}
@@ -1157,14 +1162,23 @@ rdcn_ms_selftest(void (*log)(const char* fmt, ...))
 	CASE(hp_case(&ms, 1, true, true, false, 0, B_OK, "") && ms.head[1].lost && !ms.head[1].live
 		&& ms.head[1].relight);	/* a sink without the mode: no new geometry */
 	CASE(hp_case(&ms, 1, false, false, false, 0, B_OK, "") && ms.head[1].relight);
-	CASE(hp_case(&ms, 1, true, false, true, 0, B_OK, "VFCY") && ms.head[1].live
+	/* decision 21: the relight keeps the slot (no fill) */
+	CASE(hp_case(&ms, 1, true, false, true, 0, B_OK, "VCY") && ms.head[1].live
 		&& same_timing(&ms.head[1].mode, &kX) && !ms.head[1].relight && !ms.head[1].gone
 		&& !ms.head[1].lost);
 	CASE(hp_case(&ms, 1, true, false, true, 0, B_OK, ""));	/* the same sink: nothing */
 	/* a failed relight: the machine's revert, the relight kept for the next connect */
 	CASE(hp_case(&ms, 1, false, false, false, 0, B_OK, "cy"));
-	CASE(hp_case(&ms, 1, true, false, true, 1u << 2, B_ERROR, "VFCRr") && !ms.head[1].live
+	CASE(hp_case(&ms, 1, true, false, true, 1u << 1, B_ERROR, "VCRr") && !ms.head[1].live
 		&& !ms.head[1].stuck && ms.head[1].relight);
+	/* the slot refilled for another mode while gone (a failed modeset): the relight fills again */
+	CASE(fake_case(&ms, 1, &kY, 0, 1u << 2, B_ERROR, "VFCRr", RDCN_MS_UP) && !ms.head[1].live
+		&& same_timing(&ms.head[1].mode, &kX) && same_timing(&ms.head[1].filled, &kY));
+	CASE(hp_case(&ms, 1, false, false, false, 0, B_OK, "") && ms.head[1].gone);
+	CASE(hp_case(&ms, 1, true, false, true, 0, B_OK, "VFCY") && ms.head[1].live
+		&& same_timing(&ms.head[1].filled, &kX));
+	/* any other call (here a FORCE of the lit mode) still fills: only the relight keeps */
+	CASE(fake_case(&ms, 1, &kX, RDCN_MS_FORCE, 0, B_OK, "VFCY", RDCN_MS_UP));
 	/* head 1 while head 0 sleeps: retried (B_BUSY), nothing run; a second caller B_BUSY */
 	fake_reset(&ms, true);
 	ms.real = kOff;
@@ -1248,7 +1262,8 @@ rdcn_ms_selftest(void (*log)(const char* fmt, ...))
 		" step, revert, DEAD, head-1 stuck, B_BUSY, fail_at, negatives, head 0 native geometry,"
 		" frontend by DC's mode, revert rule, revert to the previous mode, SET no-op, cursor"
 		" quiesce/rearm, DPMS off/on, failed ON retry at native, DEAD; P3.2a debounce, R4, R17,"
-		" hpd force, hotplug policy; P3.3b head-1 SET stream-off first) and"
+		" hpd force, hotplug policy; P3.3b head-1 SET stream-off first; P3.3d relight keeps the"
+		" slot) and"
 		" surfaces GOP/head 1:"
 		" %u cases, wrong %u: %s\n", n, bad, bad == 0 ? "PASS" : "FAIL");
 	return bad == 0;

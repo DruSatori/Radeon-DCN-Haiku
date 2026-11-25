@@ -25,6 +25,9 @@
  * P3.2a (docs/AMDGPU-P3-PLAN.md 2.2, decision 7): B_ACCELERANT_MODE_COUNT refetches the list when
  * the tail's hotplug generation moved; the private hook RDCN_HOOK_HOTPLUG_SEM returns the
  * driver's hotplug semaphore (RDCN_GET_HOTPLUG_SEM; NULL with the setting hotplug false).
+ * P3.3a (docs/AMDGPU-P3-PLAN.md 2.3, decision 8): one image per node; the driver routes every
+ * ioctl by the node's head, so the head-1 node's shared info, frame buffer (its slot) and list are
+ * head 1's; B_DPMS_MODE reads the tail's word for the area's head; no cursor hooks on head 1.
  */
 #include <Accelerant.h>
 #include <OS.h>
@@ -331,7 +334,8 @@ rdcn_dpms_capabilities(void)
 static uint32
 rdcn_dpms_mode(void)
 {
-	return RDCN_TAIL(sInfo.shared)->dpms[0];
+	const struct rdcn_tail* t = RDCN_TAIL(sInfo.shared);
+	return t->dpms[t->head & 1];	/* P3.3a: the node's head */
 }
 
 static status_t

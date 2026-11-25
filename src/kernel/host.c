@@ -115,6 +115,13 @@
  * fail_at rescan; hotplug_links masks the polled links (2: link 1 only, for unwatched runs).
  * Head 1 only on an HDMI/DVI link (R17). Dev commands hpd force <link>
  * on|off|auto (DC's and the poller's sense read) and plan-detect <link> (GATE_PLAN, P3.2b).
+ * P3.3a (docs/AMDGPU-P3-PLAN.md 2.3, decisions 8-10, 12): setting head1_node (default false: no
+ * second node, the P3.2 behaviour) publishes graphics/<name>_1 while link 1 has a sink (the
+ * hotplug poller's view, so hotplug true; devfs_rescan_driver from the poller thread). Its cookie
+ * routes every accelerant ioctl to head 1: its own shared info and tail, its slot as the frame
+ * buffer (filled black for an app-driven mode), its list (rdcn_ms_list head 1), SET (list-match),
+ * DPMS, a retrace semaphore of its own poller (OTG1); no hardware cursor (decision 10). With the
+ * node on, a head-0 SET other than the live mode is refused while head 1 is live (decision 12).
  * After each: the write trace (refused writes per register) and the state.
  * /dev/misc/radeon_dcn_trace reads back every kept write (trace_read).
  *
@@ -175,6 +182,7 @@ _Static_assert(B_BAD_VALUE == INT32_MIN + 5 && B_TIMED_OUT == INT32_MIN + 9, "co
 area_id vm_clone_area(team_id team, const char* name, void** address, uint32 addressSpec,
 	uint32 protection, uint32 mapping, area_id sourceArea, bool kernel);
 status_t _user_get_area_info(area_id area, area_info* info);
+status_t devfs_rescan_driver(const char* driverName);	/* fs/devfs.h (private), P3.3a */
 
 EXPORT int32 api_version = B_CUR_DRIVER_API_VERSION;
 
@@ -191,14 +199,16 @@ static spinlock sReportLock = B_SPINLOCK_INITIALIZER;
 static char sReport[REPORT_SIZE];
 static size_t sReportLen;
 #define TRACE_DEVICE	DEVICE_NAME "_trace"
-static const char* sDevices[] = { DEVICE_NAME, TRACE_DEVICE, NULL, NULL };	/* [2]: graphics */
+/* [2]: graphics, [3]: the head-1 node (P3.3a, publish_devices) */
+static const char* sDevices[] = { DEVICE_NAME, TRACE_DEVICE, NULL, NULL, NULL };
 #define TRACE_COOKIE	((void*)1)
-#define GFX_COOKIE	((void*)2)
+#define GFX_COOKIE	RDCN_GFX_COOKIE(0)
+#define GFX1_COOKIE	RDCN_GFX_COOKIE(1)
 /* P2a.5; settings framebuffer_accelerant true: the stock one, P2a.4 (plan 3.1 stage 1) */
 static const char* sAccelerant = RDCN_ACCELERANT_NAME;
 static uint64 sVramSize;	/* the carve-out (MMHUB FB aperture), for the device info */
 #define GUARD_AREA	DRIVER_NAME " up"	/* outlives a reload of the add-on (plan 2.1) */
-static char sGfxName[B_OS_NAME_LENGTH];
+static char sGfxName[B_OS_NAME_LENGTH], sGfx1Name[B_OS_NAME_LENGTH];
 static uint64 sFbPhys;		/* Haiku's boot frame buffer (frame_buffer_boot_info) */
 static uint32 sFbW, sFbH, sFbBpr;	/* its size and bytes per row (P2b.9b fix B) */
 static uint32 sStageSeq;
@@ -428,6 +438,11 @@ static struct bringup sBu = { BU_IDLE, B_NO_INIT, -1, STEP_COUNT - 1, bringup_st
 static area_id sSharedArea = -1, sFbArea = -1;
 static struct vesa_shared_info* sShared;
 static void* sFb;		/* the kernel mapping of the GOP surface (sFbArea) */
+/* P3.3a: the head-1 node's shared info and frame buffer (its slot), made at its first
+ * VESA_GET_PRIVATE_DATA (head1_areas), kept on head 1's state by head1_sync */
+static area_id sShared1Area = -1, sFb1Area = -1;
+static struct vesa_shared_info* sShared1;
+static bool sHead1Node;	/* setting head1_node (P3.3a, default false) */
 /* P2b.0: the modeset machine (modeset.c); its steps are below rdcn_bringup */
 static struct rdcn_ms sMs;
 static const char* const kModes[] = { "native", "edid", "standard" };
@@ -446,7 +461,8 @@ static const uint32 kDpmsWord[] = { B_DPMS_ON, B_DPMS_STAND_BY, B_DPMS_SUSPEND, 
  * calls SET_DISPLAY_MODE under its drawing lock, so the loser gets B_BUSY at once
  */
 static int32 sCmdLock;
-static struct rdcn_modes sModeList;	/* head 0's, built once under the lock; version 0: not yet */
+/* per head (P3.3a), each built once under the lock; version 0: not yet */
+static struct rdcn_modes sModeList[RDCN_HEADS];
 /* P2c: head 0's hardware cursor (its code is below the modeset steps) */
 enum { CUR_FAIL_NONE, CUR_FAIL_SET, CUR_FAIL_VERIFY, CUR_FAIL_MOVE, CUR_FAIL_REFUSE };
 static struct {
@@ -561,6 +577,7 @@ bringup_settings(void)
 	if (sHotplug || hp != NULL || hl != NULL || sHpdFail)
 		report("settings: hotplug %s, hpd_poll_ms %u, hotplug_links 0x%x, fail_at rescan %s\n",
 			sHotplug ? "true" : "false", sHpdPollMs, sHpdLinks, sHpdFail ? "yes" : "no");
+	sHead1Node = get_driver_boolean_parameter(set, "head1_node", false, true);
 	if (modes != NULL || sMs.fail[0] != RDCN_FAIL_NONE || sMs.fail[1] != RDCN_FAIL_NONE)
 		report("settings: modes %s, fail_at modeset head 0 %u head 1 %u (1 commit, 2 verify)\n",
 			kModes[sModes], sMs.fail[0], sMs.fail[1]);
@@ -828,6 +845,11 @@ init_driver(void)
 		sReady ? "published" : "NOT published (load-time checks)", sAccelerant,
 		sBu.failAt < 0 ? "-" : kStep[sBu.failAt],
 		sBu.stopAfter < 0 ? "none" : kStep[sBu.stopAfter], sDpms ? "true" : "false");
+	snprintf(sGfx1Name, sizeof(sGfx1Name), "graphics/" DRIVER_NAME "_%02x%02x%02x_1",
+		gHost.pci.bus, gHost.pci.device, gHost.pci.function);
+	if (sHead1Node)
+		report("P3.3a head-1 node /dev/%s: published while link 1 has a sink%s\n", sGfx1Name,
+			sHotplug ? " (the hotplug poller's view)" : "; NEVER with hotplug false (no sink view)");
 	return B_OK;
 }
 
@@ -2028,10 +2050,10 @@ cmd_adopt(int seconds)
  * (OTG0 restarted) or an edge after more than 50 ms (OTG0 off: the blank,
  * logged) re-seeds the statistics without counting misses.
  */
-static int32 sRetraceSem = -1;	/* sem_id */
+static int32 sRetraceSem = -1, sRetraceSem1 = -1;	/* sem_id; head 1's (P3.3a) */
 static int64 sPollNominal;	/* ns; 0: the bring-up's mode. Set by a head-0 modeset (P2b plan 2.3 step 8) */
 static int32 sPollMissed;	/* frames the poller missed since it started (a head-1 commit checks it) */
-static thread_id sVblankThread = -1;
+static thread_id sVblankThread = -1, sVblank1Thread = -1;
 static int32 sVblankStop;
 
 static uint64
@@ -2230,42 +2252,80 @@ vblank_poller(void* unused)
 }
 
 /*
+ * P3.3a head 1's poller: OTG1's frame counter while head 1 is live, the waiters woken per edge as
+ * head 0's. shortcut: wakes only (no statistics, misses or log windows like head 0's); P3.3b
+ * measures the rate from the client
+ */
+static int32
+vblank1_poller(void* unused)
+{
+	const struct rdcn_ms_head* h = &sMs.head[1];
+	uint32 last = ~0u;
+	while (atomic_get(&sVblankStop) == 0) {
+		uint32 khz = h->mode.clock_khz;
+		if (!h->live || khz == 0) {	/* OTG1 off: its counter is not read */
+			last = ~0u;
+			snooze(10000);
+			continue;
+		}
+		bigtime_t t = system_time();
+		uint32 f = rd(OTG0_FRAME_COUNT + 0x200) & 0xffffff;
+		if (f == last || last == ~0u) {
+			last = f;
+			snooze(250);
+			continue;
+		}
+		last = f;
+		int32 count;
+		sem_id sem = atomic_get(&sRetraceSem1);
+		if (get_sem_count(sem, &count) == B_OK && count < 0)
+			release_sem_etc(sem, -count, B_DO_NOT_RESCHEDULE);
+		snooze_until(next_wake(t, (uint64)h->mode.htotal * h->mode.vtotal * 1000000 / khz),
+			B_SYSTEM_TIMEBASE);
+	}
+	return 0;
+}
+
+/*
  * RDCN_GET_RETRACE_SEM: the semaphore, created for the caller's team when
  * none is alive (the first app_server; a restarted one, since a team's
  * semaphores die with it), and the poller, started once. A later caller (a
- * clone) gets the same semaphore, its owner unchanged.
+ * clone) gets the same semaphore, its owner unchanged. P3.3a: per head.
  */
 static status_t
-retrace_sem(sem_id* out)
+retrace_sem(int head, sem_id* out)
 {
 	static int32 busy;
-	int32 count;
+	int32 count, *rs = head == 0 ? &sRetraceSem : &sRetraceSem1;
+	thread_id* th = head == 0 ? &sVblankThread : &sVblank1Thread;
 	thread_info ti;
 	status_t st = B_OK;
 	if (atomic_test_and_set(&busy, 1, 0) != 0)
 		return B_BUSY;
-	sem_id sem = atomic_get(&sRetraceSem);
+	sem_id sem = atomic_get(rs);
 	if (get_sem_count(sem, &count) != B_OK) {
-		sem = create_sem(0, DRIVER_NAME " retrace");
+		sem = create_sem(0, head == 0 ? DRIVER_NAME " retrace" : DRIVER_NAME " retrace 1");
 		st = sem < 0 ? sem : get_thread_info(find_thread(NULL), &ti);
 		if (st == B_OK)
 			st = set_sem_owner(sem, ti.team);
 		if (st != B_OK && sem >= 0)
 			delete_sem(sem);
-		atomic_set(&sRetraceSem, st == B_OK ? sem : -1);
-		report("retrace: semaphore %d for team %d: %s\n", (int)sem, st == B_OK ? (int)ti.team : -1,
-			strerror(st));
+		atomic_set(rs, st == B_OK ? sem : -1);
+		report("retrace: %ssemaphore %d for team %d: %s\n", head == 0 ? "" : "head 1 ", (int)sem,
+			st == B_OK ? (int)ti.team : -1, strerror(st));
 	}
-	if (st == B_OK && sVblankThread < 0) {
+	if (st == B_OK && *th < 0) {
 		/* real-time: at 20 a 16 yes + 4 dd load woke it up to 16 ms late (32.6 ms edge gap) */
-		thread_id t = spawn_kernel_thread(vblank_poller, DRIVER_NAME " vblank",
+		thread_id t = spawn_kernel_thread(head == 0 ? vblank_poller : vblank1_poller,
+			head == 0 ? DRIVER_NAME " vblank" : DRIVER_NAME " vblank 1",
 			B_REAL_TIME_DISPLAY_PRIORITY, NULL);
 		st = t < 0 ? t : resume_thread(t);
-		sVblankThread = t;
+		*th = t;
 		if (st != B_OK)
-			report("retrace: poller thread not started (%s)\n", strerror(st));
+			report("retrace: %spoller thread not started (%s)\n", head == 0 ? "" : "head 1 ",
+				strerror(st));
 	}
-	*out = atomic_get(&sRetraceSem);
+	*out = atomic_get(rs);
 	atomic_set(&busy, 0);
 	return st;
 }
@@ -2364,6 +2424,8 @@ retrace_selftest(void)
 static uint32 sHeadConn[RDCN_HEADS] = { ~0u, ~0u };
 static area_id sSlotArea = -1;
 static uint8* sSlots;		/* VRAM [8, 56) MiB write-combined, mapped at the first fill */
+static bool sFillBlack;		/* P3.3a: the fill of an app-driven head-1 mode: black, no pattern */
+static bool sHead1App;		/* P3.3a: head 1's slot holds the node's picture (no dev pattern since) */
 static bool sModesetClean;	/* the last commit's gate report */
 /* the target head's flags after the plane add, and when DC cleared them (0: not in this commit) */
 static struct uflags sUfPlane;
@@ -2417,6 +2479,15 @@ ms_fill(void* c, int head, const dcn_mode* m, const dcn_surface* s)
 		sSlots = virt;
 	}
 	uint32* d = (uint32*)(sSlots + (s->carve_offset - RDCN_SLOT_A));
+	if (sFillBlack) {	/* P3.3a (2.3): app_server draws the picture */
+		memset(d, 0, (size_t)s->pitch_bytes * s->height);
+		__asm__ __volatile__("sfence" ::: "memory");
+		report("modeset: head %d slot VRAM 0x%llx %ux%u pitch %u: black (an app-driven mode)\n",
+			head, (unsigned long long)s->carve_offset, s->width, s->height, s->pitch_bytes);
+		return B_OK;
+	}
+	if (head == 1 && sHead1App)
+		return B_OK;	/* P3.3a: a DPMS ON or a relight keeps the node's picture */
 	uint32 pitch = s->pitch_bytes / 4, id = rdcn_pattern_id(m->hdisplay, m->vdisplay, rdcn_hz(m));
 	uint32 bad = 0;
 	bigtime_t t0 = system_time();
@@ -2997,6 +3068,7 @@ ms_up(void)
 	sMs.head[0].mode = sLive.m;
 	sMs.head[0].dc_mode = sLive.m;	/* the adopt committed the GOP's timing */
 	sMs.head[0].surf = sLive.gop;
+	sMs.node1 = sHead1Node;
 	sHeadConn[0] = sLive.conn;
 	atomic_set(&sMs.state, sDmubRefused != 0 ? RDCN_MS_DEGRADED : RDCN_MS_UP);
 	/* P3.1a: the DPMS hooks only with the setting and the bring-up UP; all four states (decision 3) */
@@ -3006,6 +3078,63 @@ ms_up(void)
 	t->sink[0] = 1;	/* P3.2a: head 1's is the poller's (hpd_start) */
 	sShared->dpms_capabilities = sDpms && sDmubRefused == 0
 		? B_DPMS_ON | B_DPMS_STAND_BY | B_DPMS_SUSPEND | B_DPMS_OFF : 0;
+}
+
+/* P3.3a: the head-1 node's shared info from head 1's state and head 0's tail (no-op until made).
+ * The mode app_server set stays published while the head is off (DPMS, hotplug), as head 0's */
+static void
+head1_sync(void)
+{
+	struct vesa_shared_info* s = sShared1;
+	if (s == NULL)
+		return;
+	const struct rdcn_ms_head* h = &sMs.head[1];
+	bool on = h->live || h->asleep || h->relight;
+	struct rdcn_tail* t = RDCN_TAIL(s);
+	*t = *RDCN_TAIL(sShared);
+	t->head = 1;
+	s->current_mode.timing = on ? rdcn_timing(&h->mode) : (display_timing){ 0 };
+	s->current_mode.virtual_width = on ? h->surf.width : 0;
+	s->current_mode.virtual_height = on ? h->surf.height : 0;
+	s->bytes_per_row = on ? h->surf.pitch_bytes : 0;
+	s->dpms_capabilities = sShared->dpms_capabilities;
+}
+
+/* P3.3a, after the bring-up's UP: the head-1 node's areas, once (the slot as its frame buffer) */
+static status_t
+head1_areas(void)
+{
+	static int32 busy;
+	struct vesa_shared_info* s = NULL;
+	void* fb;
+	if (sShared1 != NULL)
+		return B_OK;
+	if (atomic_test_and_set(&busy, 1, 0) != 0)
+		return B_BUSY;
+	sFb1Area = sBar0Size < RDCN_SLOT_RESERVE ? B_BAD_VALUE
+		: map_physical_memory(DRIVER_NAME " head 1 frame buffer", sBar0 + RDCN_SLOT_HEAD1,
+			RDCN_SLOT_BYTES, B_ANY_KERNEL_ADDRESS | B_WRITE_COMBINING_MEMORY,
+			B_KERNEL_READ_AREA | B_KERNEL_WRITE_AREA, &fb);
+	sShared1Area = sFb1Area < 0 ? sFb1Area : create_area(DRIVER_NAME " head 1 shared info",
+		(void**)&s, B_ANY_KERNEL_ADDRESS, (RDCN_TAIL_OFFSET(s) + sizeof(struct rdcn_tail)
+			+ B_PAGE_SIZE - 1) & ~(B_PAGE_SIZE - 1), B_FULL_LOCK,
+		B_KERNEL_READ_AREA | B_KERNEL_WRITE_AREA | B_CLONEABLE_AREA);
+	if (sShared1Area >= 0) {
+		memset(s, 0, RDCN_TAIL_OFFSET(s) + sizeof(struct rdcn_tail));
+		s->current_mode.space = B_RGB32;
+		strlcpy(s->name, "Radeon 780M head 1", sizeof(s->name));
+		s->vram_size = sShared->vram_size;
+		sShared1 = s;
+		head1_sync();
+	} else if (sFb1Area >= 0) {
+		delete_area(sFb1Area);
+		sFb1Area = -1;
+	}
+	report("head 1 node: shared info and frame buffer (VRAM 0x%llx, %llu MiB): %s\n",
+		(unsigned long long)RDCN_SLOT_HEAD1, (unsigned long long)(RDCN_SLOT_BYTES >> 20),
+		strerror(sShared1Area < 0 ? sShared1Area : B_OK));
+	atomic_set(&busy, 0);
+	return sShared1Area < 0 ? sShared1Area : B_OK;
 }
 
 static uint32
@@ -3210,6 +3339,7 @@ head1_watch(void* unused)
 			status_t st = rdcn_modeset(&sMs, 1, NULL, 0);
 			if (st != B_BUSY) {
 				report("head-1 watch: dead-man stream-off -> %s\n", strerror(st));
+				head1_sync();
 				deadman = true;
 				break;
 			}
@@ -3384,6 +3514,7 @@ cmd_head_run(const char* cmd)
 		return B_BAD_VALUE;
 	}
 	const char* s = plan ? "plan-modeset" : real ? "modeset" : "stream-off";
+	sHead1App = sHead1App && head != 1;	/* P3.3a: a dev head-1 mode gets the pattern again */
 	status_t st = rdcn_modeset(&sMs, head, off ? NULL : &m, plan ? RDCN_MS_DRY | RDCN_MS_FORCE
 		: real && head == 0 ? RDCN_MS_FORCE : 0);
 	report("%s: head %d %s -> %s%s\n", s, head, arg, strerror(st), plan && sMs.planned
@@ -3437,6 +3568,7 @@ cmd_head(const char* cmd)
 	}
 	status_t st = strncmp(cmd, "dpms ", 5) == 0 || strncmp(cmd, "plan-dpms ", 10) == 0
 		? cmd_dpms_run(cmd) : cmd_head_run(cmd);
+	head1_sync();
 	cmd_unlock();
 	return st;
 }
@@ -3449,6 +3581,7 @@ dpms_call(int head, uint32 d, uint32 flags, const char* s)
 {
 	status_t st = rdcn_ms_dpms(&sMs, head, d, flags);
 	RDCN_TAIL(sShared)->dpms[head] = kDpmsWord[sMs.head[head].dpms];
+	head1_sync();
 	report("%s: head %d %s -> %s%s\n", s, head, kDpmsName[d], strerror(st), st == B_NOT_ALLOWED
 		&& head == 0 && d != DCN_DPMS_ON && !(flags & RDCN_MS_DRY)
 		&& sMs.head[1].live ? " (head 1 is live: a head-0 off with head 1 lit waits for P3.3c)"
@@ -4060,19 +4193,19 @@ cmd_cursor_plan(const char* cmd, bool held)
 	return bad == 0 && dmub == 0 ? B_OK : B_ERROR;
 }
 
-/* P2b.9, under the command lock: head 0's list for the accelerant, once (D2, D5) */
+/* P2b.9, under the command lock: the head's list for its node's accelerant, once (D2, D5) */
 static status_t
-modes_build(void)
+modes_build(int head)
 {
 	static uint8 e[2048];
 	size_t len = sizeof(e);
-	struct rdcn_modes* l = &sModeList;
+	struct rdcn_modes* l = &sModeList[head];
 	if (l->version != 0)
 		return B_OK;
-	if (!head_edid(0, e, &len))
+	if (!head_edid(head, e, &len))
 		return B_NO_INIT;
 	uint32 n = rdcn_edid_list(e, len, sModes, &l->sink, l->modes, RDCN_LIST_MAX), all = n;
-	status_t st = rdcn_ms_list(&sMs, l->modes, &n, RDCN_LIST_MAX);
+	status_t st = rdcn_ms_list(&sMs, head, l->modes, &n, RDCN_LIST_MAX);
 	if (st != B_OK)
 		return st;
 	l->count = n;
@@ -4082,9 +4215,9 @@ modes_build(void)
 	for (uint32 i = 0; i < n && o < sizeof(line); i++)	/* the report truncates visibly */
 		o += snprintf(line + o, sizeof(line) - o, " %ux%u@%u.%03u", l->modes[i].hdisplay,
 			l->modes[i].vdisplay, rdcn_mhz(&l->modes[i]) / 1000, rdcn_mhz(&l->modes[i]) % 1000);
-	report("modes: head 0 %s list: %u sink modes, %u the machine runs now (head 0 %s):%s\n",
-		kModes[sModes], all, n, sMs.real & RDCN_REAL_HEAD0_ANY ? "any geometry"
-			: "the native geometry only", line);
+	report("modes: head %d %s list: %u sink modes, %u the machine runs now (head %d %s):%s\n",
+		head, kModes[sModes], all, n, head, head == 1 || sMs.real & RDCN_REAL_HEAD0_ANY
+			? "any geometry" : "the native geometry only", line);
 	return B_OK;
 }
 
@@ -4104,6 +4237,7 @@ static bool sHpdPolled[HPD_LINKS];
 static uint32 sHpdHash[HPD_LINKS];	/* the last sink's EDID hash on the link, 0: none yet */
 static thread_id sHpdThread = -1;
 static int32 sHpdStop, sHotplugSem = -1;
+static int32 sRepublish;	/* P3.3a: the head-1 node's publication is due (the poller rescans) */
 
 static uint32
 hpd_sense(uint32 l)
@@ -4161,15 +4295,19 @@ hpd_rescan(uint32 l, int sense)
 		return st;
 	struct rdcn_tail* t = RDCN_TAIL(sShared);
 	bool gen = changed || present != (t->sink[head] != 0);
+	if (head == 1 && sHead1Node && present != (t->sink[1] != 0))
+		atomic_set(&sRepublish, 1);	/* decision 9: the node follows link 1's sink */
 	report("hotplug: head %d %s -> %s%s\n", head, !present ? "sink gone" : changed ? "a sink"
 		" (another EDID)" : "sink back", strerror(st), sMs.head[head].lost
 		? "; its mode is not in the new list (lost), the head as it is" : "");
 	if (present)
 		sHpdHash[l] = hash;
+	if (gen && head == 1)
+		sModeList[1].version = 0;	/* P3.3a: the head-1 node's RDCN_GET_MODES rebuilds it */
 	if (gen && head == 0) {
-		sModeList.version = 0;	/* RDCN_GET_MODES rebuilds it (no sink: the live mode alone) */
+		sModeList[0].version = 0;	/* RDCN_GET_MODES rebuilds it (no sink: the live mode alone) */
 		if (present)
-			modes_build();
+			modes_build(0);
 		/* shortcut: no EDID decoder in the kernel, so B_GET_EDID_INFO only for the boot EDID's
 		 * sink (product, serial); another sink has none until a decoder (P3.4) */
 		const edid1_info* b = get_boot_item(VESA_EDID_BOOT_INFO, NULL);
@@ -4187,10 +4325,12 @@ hpd_rescan(uint32 l, int sense)
 		if (s >= 0)
 			release_sem_etc(s, 1, B_DO_NOT_RESCHEDULE);
 		report("hotplug: generation %u, head %d sink %u lost %u, list %s\n", t->generation, head,
-			t->sink[head], t->lost[head], head != 0 ? "unchanged (head 0's only)"
-				: sModeList.version != 0 ? "rebuilt" : "none (the live mode alone)");
+			t->sink[head], t->lost[head], head != 0 ? (sHead1Node ? "head 1's at its next"
+				" RDCN_GET_MODES" : "unchanged (head 0's only)")
+				: sModeList[0].version != 0 ? "rebuilt" : "none (the live mode alone)");
 		report_state("hotplug");	/* P3.2c: DC's live allocations per event (leak check) */
 	}
+	head1_sync();
 	return st;
 }
 
@@ -4225,6 +4365,12 @@ hpd_poller(void* unused)
 			if (st != B_BUSY)
 				sHpd[l].acted = due;
 		}
+		/* P3.3a, decision 9: outside the command lock; devfs re-runs publish_devices */
+		if (atomic_get_and_set(&sRepublish, 0) != 0) {
+			status_t r = devfs_rescan_driver(DRIVER_NAME);
+			report("head 1 node: /dev/%s %s: devfs rescan %s\n", sGfx1Name, sDevices[3] != NULL
+				? "published" : "not published", strerror(r));
+		}
 		snooze(sHpdPollMs * 1000LL);
 	}
 	return 0;
@@ -4246,6 +4392,8 @@ hpd_start(void)
 			? rdcn_edid_hash(e, len) : 0;
 		if (sHpdPolled[l] && hpd_head(l) == 1)
 			t->sink[1] = sHpdHash[l] != 0;
+		if (sHead1Node && t->sink[1])
+			atomic_set(&sRepublish, 1);	/* P3.3a: the poller publishes the head-1 node */
 		report("hpd: link %u %s, sense %u, EDID hash 0x%08x\n", l, sHpdPolled[l] ? "polled"
 			: !(sHpdLinks >> l & 1) ? "not polled (hotplug_links)" : "not polled (not HDMI/DVI)", s,
 			sHpdHash[l]);
@@ -4360,6 +4508,11 @@ uninit_driver(void)
 		atomic_set(&sCurStop, 1);
 		wait_for_thread(sCurThread, &r);
 	}
+	if (sVblank1Thread >= 0) {	/* head 1's poller (P3.3a); head 0's stops with it */
+		status_t r;
+		atomic_set(&sVblankStop, 1);
+		wait_for_thread(sVblank1Thread, &r);
+	}
 	if (sVblankThread >= 0) {	/* the poller's code is in this add-on */
 		status_t r;
 		atomic_set(&sVblankStop, 1);
@@ -4383,7 +4536,8 @@ static status_t
 rdcn_open(const char* name, uint32 flags, void** cookie)
 {
 	*cookie = strcmp(name, TRACE_DEVICE) == 0 ? TRACE_COOKIE
-		: strcmp(name, sGfxName) == 0 ? GFX_COOKIE : NULL;
+		: strcmp(name, sGfxName) == 0 ? GFX_COOKIE : strcmp(name, sGfx1Name) == 0 ? GFX1_COOKIE
+		: NULL;
 	return B_OK;
 }
 
@@ -4402,13 +4556,17 @@ rdcn_free(void* cookie)
 /*
  * The graphics node: the EFI framebuffer driver's ioctls (framebuffer/
  * device.cpp device_ioctl), so framebuffer.accelerant works unchanged. Only
- * VESA_GET_PRIVATE_DATA writes to the GPU (the bring-up, once).
+ * VESA_GET_PRIVATE_DATA writes to the GPU (the bring-up, once). P3.3a: every op
+ * acts on the node's head (the cookie, decision 8).
  */
 static status_t
 rdcn_control(void* cookie, uint32 op, void* arg, size_t len)
 {
-	if (cookie != GFX_COOKIE)
+	int head = rdcn_cookie_head(cookie);
+	if (head < 0)
 		return B_DEV_INVALID_IOCTL;
+	if (head == 1 && (op == RDCN_CURSOR_SET || op == RDCN_CURSOR_MOVE || op == RDCN_CURSOR_RESET))
+		return B_UNSUPPORTED;	/* decision 10: app_server's software cursor on head 1 */
 	switch (op) {
 		case B_GET_ACCELERANT_SIGNATURE:
 			dprintf(DRIVER_NAME ": acc: %s\n", sAccelerant);
@@ -4417,25 +4575,29 @@ rdcn_control(void* cookie, uint32 op, void* arg, size_t len)
 		case VESA_GET_PRIVATE_DATA:
 		{
 			status_t st = rdcn_bringup(&sBu);
-			return st != B_OK ? st : user_memcpy(arg, &sSharedArea, sizeof(area_id));
+			if (st == B_OK && head == 1)
+				st = head1_areas();
+			return st != B_OK ? st : user_memcpy(arg, head == 1 ? &sShared1Area : &sSharedArea,
+				sizeof(area_id));
 		}
 		case VESA_CLONE_FRAME_BUFFER:
 		{
-			if (atomic_get(&sBu.state) != BU_UP)
+			if (atomic_get(&sBu.state) != BU_UP || (head == 1 && sFb1Area < 0))
 				return B_NO_INIT;
 			void* dummy;
 			area_id a = vm_clone_area(B_CURRENT_TEAM, "cloned framebuffer", &dummy, B_ANY_ADDRESS,
-				B_READ_AREA | B_WRITE_AREA, 0, sFbArea, true);
+				B_READ_AREA | B_WRITE_AREA, 0, head == 1 ? sFb1Area : sFbArea, true);
 			return a < 0 ? a : _user_get_area_info(a, arg);
 		}
 		case VESA_GET_DEVICE_NAME:
-			return user_strlcpy(arg, sGfxName, B_PATH_NAME_LENGTH) < B_OK ? B_BAD_ADDRESS : B_OK;
+			return user_strlcpy(arg, head == 1 ? sGfx1Name : sGfxName, B_PATH_NAME_LENGTH) < B_OK
+				? B_BAD_ADDRESS : B_OK;
 		case RDCN_GET_RETRACE_SEM:
 		{
 			sem_id sem;
 			if (atomic_get(&sBu.state) != BU_UP)
 				return B_NO_INIT;
-			status_t st = retrace_sem(&sem);
+			status_t st = retrace_sem(head, &sem);
 			return st != B_OK ? st : user_memcpy(arg, &sem, sizeof(sem));
 		}
 		case RDCN_GET_HOTPLUG_SEM:	/* P3.2a, decision 7 */
@@ -4452,13 +4614,13 @@ rdcn_control(void* cookie, uint32 op, void* arg, size_t len)
 		{
 			if (atomic_get(&sBu.state) != BU_UP)
 				return B_NO_INIT;
-			if (len < sizeof(sModeList))
+			if (len < sizeof(sModeList[0]))
 				return B_BAD_VALUE;
 			if (!cmd_lock())
 				return B_BUSY;
-			status_t st = modes_build();
+			status_t st = modes_build(head);
 			cmd_unlock();
-			return st != B_OK ? st : user_memcpy(arg, &sModeList, sizeof(sModeList));
+			return st != B_OK ? st : user_memcpy(arg, &sModeList[head], sizeof(sModeList[0]));
 		}
 		case RDCN_SET_MODE:
 		{
@@ -4471,16 +4633,22 @@ rdcn_control(void* cookie, uint32 op, void* arg, size_t len)
 				return B_BAD_ADDRESS;
 			if (!cmd_lock())
 				return B_BUSY;
-			status_t st = modes_build();
+			/* P3.3a: a dev head-1 run with its dead-man owns head 1 (stream-off 1 first) */
+			const struct rdcn_modes* l = &sModeList[head];
+			status_t st = head == 1 && atomic_get(&sWatchRunning) != 0 ? B_BUSY : modes_build(head);
+			sFillBlack = head == 1;
 			if (st == B_OK)
-				st = rdcn_ms_set(&sMs, &sModeList.sink, sModeList.modes, sModeList.count, &m);
+				st = rdcn_ms_set(&sMs, head, &l->sink, l->modes, l->count, &m);
+			sFillBlack = false;
+			sHead1App = sHead1App || (head == 1 && st == B_OK);
+			head1_sync();
 			cmd_unlock();
-			report("set-mode: head 0 %ux%u@%u.%03u %u kHz total %ux%u -> %s\n", m.hdisplay,
+			report("set-mode: head %d %ux%u@%u.%03u %u kHz total %ux%u -> %s\n", head, m.hdisplay,
 				m.vdisplay, rdcn_mhz(&m) / 1000, rdcn_mhz(&m) % 1000, m.clock_khz, m.htotal, m.vtotal,
 				strerror(st));
 			return st;
 		}
-		/* P3.1a: the node's head (head 0, the only node until P3.3); the command lock as SET */
+		/* P3.1a: the node's head (P3.3a: the cookie's); the command lock as SET */
 		case VESA_GET_DPMS_MODE:
 		case VESA_SET_DPMS_MODE:
 		{
@@ -4490,7 +4658,7 @@ rdcn_control(void* cookie, uint32 op, void* arg, size_t len)
 			if (atomic_get(&sBu.state) != BU_UP)
 				return B_NO_INIT;
 			if (op == VESA_GET_DPMS_MODE)
-				return user_memcpy(arg, &RDCN_TAIL(sShared)->dpms[0], sizeof(w));
+				return user_memcpy(arg, &RDCN_TAIL(sShared)->dpms[head], sizeof(w));
 			if (len < sizeof(w))
 				return B_BAD_VALUE;
 			if (user_memcpy(&w, arg, sizeof(w)) != B_OK)
@@ -4501,7 +4669,7 @@ rdcn_control(void* cookie, uint32 op, void* arg, size_t len)
 				return B_BAD_VALUE;	/* not one state (B_DPMS_REDUCED_ON is not offered) */
 			if (!cmd_lock())
 				return B_BUSY;
-			status_t st = dpms_call(0, d, 0, "set-dpms");
+			status_t st = dpms_call(head, d, 0, "set-dpms");
 			cmd_unlock();
 			return st;
 		}
@@ -4562,7 +4730,7 @@ rdcn_control(void* cookie, uint32 op, void* arg, size_t len)
 static status_t
 rdcn_read(void* cookie, off_t pos, void* buf, size_t* len)
 {
-	if (cookie == GFX_COOKIE) {
+	if (cookie == GFX_COOKIE || cookie == GFX1_COOKIE) {
 		*len = 0;
 		return B_NOT_ALLOWED;
 	}
@@ -4708,6 +4876,9 @@ static device_hooks sHooks = {
 EXPORT const char**
 publish_devices(void)
 {
+	/* P3.3a, decision 9: the head-1 node while link 1 has a sink (devfs_rescan_driver re-asks) */
+	sDevices[3] = rdcn_head1_node(sHead1Node, sDevices[2] != NULL,
+		sShared != NULL && RDCN_TAIL(sShared)->sink[1] != 0) ? sGfx1Name : NULL;
 	return sDevices;
 }
 
@@ -4715,5 +4886,6 @@ EXPORT device_hooks*
 find_device(const char* name)
 {
 	return strcmp(name, DEVICE_NAME) == 0 || strcmp(name, TRACE_DEVICE) == 0
-		|| (sDevices[2] != NULL && strcmp(name, sGfxName) == 0) ? &sHooks : NULL;
+		|| (sDevices[2] != NULL && strcmp(name, sGfxName) == 0)
+		|| (sDevices[3] != NULL && strcmp(name, sGfx1Name) == 0) ? &sHooks : NULL;
 }

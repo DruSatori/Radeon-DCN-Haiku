@@ -322,26 +322,33 @@ rdcn_ms_dpms(struct rdcn_ms* ms, int head, uint32 d, uint32 flags)
 }
 
 status_t
-rdcn_ms_list(struct rdcn_ms* ms, dcn_mode* l, uint32* n, uint32 max)
+rdcn_ms_list(struct rdcn_ms* ms, int head, dcn_mode* l, uint32* n, uint32 max)
 {
 	dcn_surface s;
 	uint32 k = 0, j = ~0u;
+	if (head < 0 || head >= RDCN_HEADS)
+		return B_BAD_INDEX;
 	if (__atomic_exchange_n(&ms->busy, 1, __ATOMIC_ACQUIRE) != 0)
 		return B_BUSY;
 	for (uint32 i = 0; i < *n; i++) {
 		const dcn_mode* m = &l[i];
-		bool nat = same_timing(m, &ms->native);
-		/* run()'s gates for a real head-0 call; native is lit already, never validated */
-		if (!nat && !(ms->state == RDCN_MS_UP && !ms->head[0].stuck && (ms->real & 1)
-				&& !ms->planned && ((ms->real & RDCN_REAL_HEAD0_ANY) || same_size(m, &ms->native))
-				&& sane(m) && rdcn_slot_pick(ms, 0, m, &s)
-				&& ms->ops->validate(ms->ctx, 0, m, &s) == B_OK))
+		bool nat = head == 0 && same_timing(m, &ms->native);
+		/* run()'s gates for a real call of the head; native is lit already, never validated */
+		if (!nat && !(ms->state == RDCN_MS_UP && !ms->head[head].stuck && (ms->real >> head & 1)
+				&& !ms->planned && (head == 1 || (ms->real & RDCN_REAL_HEAD0_ANY)
+					|| same_size(m, &ms->native))
+				&& sane(m) && rdcn_slot_pick(ms, head, m, &s)
+				&& ms->ops->validate(ms->ctx, head, m, &s) == B_OK))
 			continue;
 		if (nat)
 			j = k;
 		l[k++] = *m;
 	}
 	__atomic_store_n(&ms->busy, 0, __ATOMIC_RELEASE);
+	if (head == 1) {
+		*n = k;
+		return B_OK;
+	}
 	/* native first (app_server's fallbacks walk the list in order); inserted when the sink's
 	 * list lacks it, the adopted mode is lit all the same */
 	uint32 shift = j != ~0u ? j : k < max ? k : max - 1;
@@ -352,12 +359,21 @@ rdcn_ms_list(struct rdcn_ms* ms, dcn_mode* l, uint32* n, uint32 max)
 }
 
 status_t
-rdcn_ms_set(struct rdcn_ms* ms, const struct rdcn_sink* k, const dcn_mode* l, uint32 n,
-	const dcn_mode* m)
+rdcn_ms_set(struct rdcn_ms* ms, int head, const struct rdcn_sink* k, const dcn_mode* l,
+	uint32 n, const dcn_mode* m)
 {
+	if (head < 0 || head >= RDCN_HEADS)
+		return B_BAD_INDEX;
 	if (n != 0 && (m = rdcn_list_match(l, n, m)) == NULL)
 		return B_BAD_VALUE;
-	return rdcn_mode_fits(k, m) ? rdcn_modeset(ms, 0, m, 0) : B_BAD_VALUE;
+	if (!rdcn_mode_fits(k, m))
+		return B_BAD_VALUE;
+	/* decision 12: no real head-0 change with head 1 lit before P3.3c's dry plans (the P3.1b
+	 * timing sync of a lit head 1 among them); the live mode stays run()'s no-op */
+	if (head == 0 && ms->node1 && ms->head[1].live
+		&& !(ms->head[0].live && same_timing(m, &ms->head[0].mode)))
+		return B_NOT_ALLOWED;
+	return rdcn_modeset(ms, head, m, 0);
 }
 
 bool

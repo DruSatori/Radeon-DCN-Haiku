@@ -76,6 +76,8 @@ struct rdcn_ms {
 	uint32 real;		/* bit n: real (non-dry) modesets of head n allowed (GATE_MODESET);
 				 * head 0 the native geometry only unless RDCN_REAL_HEAD0_ANY */
 	bool planned;		/* a dry commit ran: DC's state and DMUB pointer are ahead of the hardware */
+	bool node1;		/* P3.3a: the head-1 node is on (setting head1_node): rdcn_ms_set refuses a
+				 * head-0 change while head 1 is live (decision 12, until P3.3c) */
 	bool lit_changed;	/* set by the steps: a head-1 call disturbed the lit head; stuck */
 	uint32 fail[RDCN_HEADS];	/* RDCN_FAIL_* */
 	uint32 fail_dpms;	/* RDCN_FAIL_DPMS_*, once */
@@ -91,8 +93,9 @@ bool rdcn_slot_pick(const struct rdcn_ms* ms, int head, const dcn_mode* m, dcn_s
 status_t rdcn_modeset(struct rdcn_ms* ms, int head, const dcn_mode* m, uint32 flags);
 /* P2b.9 the accelerant's head-0 list: l[0..*n) (the sink's) cut to the modes a real head-0 call
  * may run now (the geometry lock, sane, a surface, DC validate), native first (inserted if
- * missing; capacity max). B_BUSY for a second caller */
-status_t rdcn_ms_list(struct rdcn_ms* ms, dcn_mode* l, uint32* n, uint32 max);
+ * missing; capacity max). P3.3a head 1: the modes a real head-1 call may run now (sane, its slot,
+ * DC validate), in the sink's order, no native. B_BUSY for a second caller */
+status_t rdcn_ms_list(struct rdcn_ms* ms, int head, dcn_mode* l, uint32* n, uint32 max);
 /*
  * P3.1a DPMS (docs/AMDGPU-P3-PLAN.md 2.1): dpms DCN_DPMS_*. OFF, STANDBY and SUSPEND are one
  * hardware state, the machine's stream-off with the mode and surface kept (head 0 only with
@@ -104,11 +107,12 @@ status_t rdcn_ms_list(struct rdcn_ms* ms, dcn_mode* l, uint32* n, uint32 max);
  */
 status_t rdcn_ms_dpms(struct rdcn_ms* ms, int head, uint32 dpms, uint32 flags);
 struct rdcn_sink;
-/* RDCN_SET_MODE (P2b.9 D2, D5, 9a LIST-MATCH): m not in l[0..n) (n 0: no list, m itself) or
- * outside the sink's range B_BAD_VALUE (no step, head not stuck), else rdcn_modeset(head 0, the
- * listed entry, 0): the live mode is a no-op */
-status_t rdcn_ms_set(struct rdcn_ms* ms, const struct rdcn_sink* k, const dcn_mode* l, uint32 n,
-	const dcn_mode* m);
+/* RDCN_SET_MODE (P2b.9 D2, D5, 9a LIST-MATCH; P3.3a per head, the head's list and sink): m not in
+ * l[0..n) (n 0: no list, m itself) or outside the sink's range B_BAD_VALUE (no step, head not
+ * stuck); with node1 a head-0 mode other than the live one while head 1 is live B_NOT_ALLOWED (no
+ * step, not stuck); else rdcn_modeset(head, the listed entry, 0): the live mode is a no-op */
+status_t rdcn_ms_set(struct rdcn_ms* ms, int head, const struct rdcn_sink* k, const dcn_mode* l,
+	uint32 n, const dcn_mode* m);
 /* P2b.9b fix B: the bring-up's head-0 surface for the GOP's scanout gop (offset, pitch, format
  * read from HUBP0, size from the timing m) and Haiku's boot frame buffer fbw x fbh at fbpitch.
  * ADOPT: plane on gop as before (*out = *gop). REBUILD: the GOP buffer is smaller than the
@@ -167,6 +171,22 @@ bool rdcn_hp_listed(const uint8* e, size_t len, int policy, const dcn_mode* m);
  * head 0 asleep for a head-1 action)
  */
 status_t rdcn_ms_hotplug(struct rdcn_ms* ms, int head, bool present, bool changed, bool listed);
+/* P3.3a (docs/AMDGPU-P3-PLAN.md 2.3, decisions 8-9): a graphics node's open cookie carries its
+ * head; rdcn_cookie_head: -1 for any other cookie (the misc node NULL, the trace node 1) */
+#define RDCN_GFX_COOKIE(head)	((void*)(uintptr_t)(2 + (head)))
+static inline int
+rdcn_cookie_head(const void* c)
+{
+	uintptr_t v = (uintptr_t)c;
+	return v == 2 || v == 3 ? (int)(v - 2) : -1;
+}
+/* decision 9: the head-1 node is published only with the setting, the head-0 node published
+ * (the load-time checks) and a sink on link 1 */
+static inline bool
+rdcn_head1_node(bool setting, bool node0, bool sink1)
+{
+	return setting && node0 && sink1;
+}
 /* the machine with fake steps and the slot allocator (no GPU access); true: pass */
 bool rdcn_ms_selftest(void (*log)(const char* fmt, ...));
 

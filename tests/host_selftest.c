@@ -1676,6 +1676,41 @@ cursor_plan_cases(const char* dir)
 }
 
 /*
+ * P3.2b: the dry plan-detect of each HDMI link, head 1 dark and lit (0.4.0~p32a-2, one boot each,
+ * docs/trace/p32b-detect-*.txt): every write inside GATE_DDC; the classifier refuses a write
+ * outside it (OTG, HPD, DIG, another DIO_MEM_PWR_CTRL bit)
+ */
+static void
+detect_plan_cases(const char* dir)
+{
+	static const char* const kPlan[] = { "p32b-detect-dark-link0.txt", "p32b-detect-dark-link1.txt",
+		"p32b-detect-lit-link0.txt", "p32b-detect-lit-link1.txt" };
+	char what[200], path[512], line[256];
+	for (size_t i = 0; i < sizeof(kPlan) / sizeof(kPlan[0]); i++) {
+		uint32 n = 0, out = 0;
+		snprintf(path, sizeof(path), "%s/%s", dir, kPlan[i]);
+		FILE* f = fopen(path, "r");
+		while (f != NULL && fgets(line, sizeof(line), f) != NULL) {
+			unsigned seq, b, v, o;
+			if (sscanf(line, "%u g6 R 0x%x new 0x%x old 0x%x", &seq, &b, &v, &o) == 4) {
+				n++;
+				out += !rdcn_ddc_allowed(b / 4, v);
+			}
+		}
+		if (f != NULL)
+			fclose(f);
+		snprintf(what, sizeof(what), "replay %s through GATE_DDC: %u writes, %u outside", kPlan[i], n,
+			out);
+		check(n == 11 && out == 0, what);
+	}
+	check(!rdcn_ddc_allowed(0x14004 / 4, 0) && !rdcn_ddc_allowed(0x14f70 / 4, 0)
+		&& !rdcn_ddc_allowed(0x1552c / 4, 0) && !rdcn_ddc_allowed(0x14e78 / 4, 3)
+		&& !rdcn_ddc_allowed(0x14de0 / 4, 0) && !rdcn_ddc_allowed(0x1763c / 4, 0)
+		&& rdcn_ddc_allowed(0x14ddc / 4, 0) && rdcn_ddc_allowed(0x14e78 / 4, 1),
+		"GATE_DDC refuses OTG0, HPD, DIG0 FE, DIO_MEM_PWR_CTRL bit 1 and the range edges");
+}
+
+/*
  * P3.1b the poweroff scope (head 0 DPMS off: khz 0, neither frontend nor reprogram), frozen from
  * the dry plans of 0.4.0~p31a-1 (docs/trace/p3-dpms-*-plan.txt): each plan in its scope,
  * classified as counted. The head-0 ON with head 1 lit at its timing refuses DC's 7 timing-sync
@@ -1845,6 +1880,7 @@ main(int argc, char** argv)
 	pattern_cases();
 	gate_cases(dir);
 	poweroff_cases(dir);
+	detect_plan_cases(dir);
 	scanout_cases();
 	rate_cases();
 	check(rdcn_ms_selftest(say), "modeset machine and slots");

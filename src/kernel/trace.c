@@ -447,37 +447,7 @@ trace_selftest(void)
 		rel ? "ok" : "WRONG", bad == 0 && rel ? "PASS" : "FAIL");
 }
 
-/*
- * P1c.3 GATE_DDC: what dc_link_detect writes on an HDMI link, or on a link
- * with HPD low, when read: dce_i2c_hw (DC_I2C_*) and the DDC pad setup of
- * hw_ddc set_config (DC_GPIO_DDCn_*, PHY_AUX_CNTL AUX_PAD_RXSEL,
- * DC_GPIO_AUX_CTRL_5 DDC_PAD_I2CMODE), plus DIO_MEM_PWR_CTRL's I2C bit
- * (allowed()). HPD sense is a read (dal_hw_hpd_get_value), so HPD1 stays
- * denied. Everything else is refused.
- * Byte offsets, inclusive, seg2 0x34c0.
- */
-static const struct { uint32 first, last; } kDdcAllowed[] = {
-	{ 0x14d60, 0x14ddc },	/* DC_I2C_CONTROL .. DC_I2C_READ_REQUEST_INTERRUPT */
-	{ 0x17640, 0x176ac },	/* DC_GPIO_DDC1_MASK .. DC_GPIO_DDCVGA_Y */
-	{ 0x176fc, 0x176fc },	/* PHY_AUX_CNTL */
-	{ 0x17774, 0x17774 },	/* DC_GPIO_AUX_CTRL_5 */
-};
-
-static bool
-ddc_allowed(uint32 dword, uint32 v)
-{
-	for (size_t i = 0; i < sizeof(kDdcAllowed) / sizeof(kDdcAllowed[0]); i++)
-		if (dword >= kDdcAllowed[i].first / 4 && dword <= kDdcAllowed[i].last / 4)
-			return true;
-	/*
-	 * DIO_MEM_PWR_CTRL (0x1ede, seg2): dce_i2c_hw setup_engine clears
-	 * I2C_LIGHT_SLEEP_FORCE (bit 0; dcn31_init_hw set it) and
-	 * release_engine sets it again. Only that bit may change; the
-	 * other DIO memory power fields must stay 0 (their value after
-	 * hwinit, P1c.3 first run: old 0x00000001).
-	 */
-	return dword == 0x14e78 / 4 && (v & ~1u) == 0;
-}
+/* P1c.3 GATE_DDC: rdcn_ddc_allowed (gate_modeset.h, shared with the host replay of P3.2b) */
 
 /* P3.2a hpd force: bit n of on/off forces HPD instance n's sense as DC reads it */
 static uint32 sHpdOn, sHpdOff;
@@ -586,7 +556,7 @@ allowed(struct host* h, uint32 dword, uint32 v)
 					return true;
 			return false;
 		case GATE_DDC:
-			if (ddc_allowed(dword, v))
+			if (rdcn_ddc_allowed(dword, v))
 				return true;
 			if (dword == 0x14e78 / 4)
 				return false;
@@ -1024,7 +994,7 @@ trace_ddc_report(uint32 from, uint32 to, const char* s)
 		from = to - TRACE_ENTRIES;
 	for (uint32 q = from; q != to; q++) {
 		const struct trace_entry* e = &sTrace[q % TRACE_ENTRIES];
-		if (ddc_allowed(e->dword, e->value))
+		if (rdcn_ddc_allowed(e->dword, e->value))
 			continue;
 		out++;
 		report("%s: seq %u [0x%05x] 0x%08x -> 0x%08x (%s) OUTSIDE GATE_DDC%s\n", s, e->seq,

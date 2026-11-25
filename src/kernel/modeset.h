@@ -148,6 +148,13 @@ rdcn_tmds_link(uint32 kind)
 	return kind == DCN_CONN_HDMI || kind == DCN_CONN_DVI;
 }
 uint32 rdcn_head1_pick(const uint32* kind, const bool* sink, uint32 n, uint32 head0);
+/* setting hotplug_links (P3.2b/c): the poller samples and acts on link l only if its bit is set
+ * (2 = link 1 alone: an unwatched run never acts on head 0's sink) and the link is HDMI/DVI */
+static inline bool
+rdcn_hpd_polled(uint32 kind, uint32 mask, uint32 l)
+{
+	return l < 32 && (mask >> l & 1) != 0 && rdcn_tmds_link(kind);
+}
 uint32 rdcn_edid_hash(const uint8* e, size_t len);	/* 0: no EDID */
 /* m is in the list (policy) of EDID e and in its range */
 bool rdcn_hp_listed(const uint8* e, size_t len, int policy, const dcn_mode* m);

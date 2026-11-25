@@ -1093,6 +1093,11 @@ rdcn_ms_selftest(void (*log)(const char* fmt, ...))
 			&& rdcn_hpd_override(RDCN_HPD_STATUS / 4, 0x13, 0, 2) == 0x13
 			&& rdcn_hpd_override(RDCN_HPD_STATUS / 4 + 9, 0x13, 0, 2) == 0x13
 			&& rdcn_hpd_override(RDCN_HPD_STATUS / 4 + 48, 0, ~0u, 0) == 0);
+		/* hotplug_links: link 0 masked (2) is never polled, link 1 is; 3 both; DP never */
+		CASE(!rdcn_hpd_polled(DCN_CONN_HDMI, 2, 0) && rdcn_hpd_polled(DCN_CONN_HDMI, 2, 1)
+			&& rdcn_hpd_polled(DCN_CONN_HDMI, 3, 0) && rdcn_hpd_polled(DCN_CONN_DVI, 3, 1)
+			&& !rdcn_hpd_polled(DCN_CONN_HDMI, 1, 1) && !rdcn_hpd_polled(DCN_CONN_DP, 3, 1)
+			&& !rdcn_hpd_polled(DCN_CONN_HDMI, 0, 0) && !rdcn_hpd_polled(DCN_CONN_HDMI, ~0u, 32));
 	}
 	CASE(rdcn_edid_hash(NULL, 0) == 0 && rdcn_edid_hash((const uint8*)"ab", 2) != 0
 		&& rdcn_edid_hash((const uint8*)"ab", 2) != rdcn_edid_hash((const uint8*)"ba", 2));

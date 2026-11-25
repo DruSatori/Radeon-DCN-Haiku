@@ -49,4 +49,35 @@ struct gm_replay {
 int gm_replay_write(struct gm_replay* r, const struct gm_scope* s, uint32 dword, uint32 v,
 	uint32 old);
 
+/*
+ * P1c.3 GATE_DDC: what dc_link_detect writes on an HDMI link, or on a link
+ * with HPD low, when read: dce_i2c_hw (DC_I2C_*) and the DDC pad setup of
+ * hw_ddc set_config (DC_GPIO_DDCn_*, PHY_AUX_CNTL AUX_PAD_RXSEL,
+ * DC_GPIO_AUX_CTRL_5 DDC_PAD_I2CMODE), plus DIO_MEM_PWR_CTRL's I2C bit
+ * (below). HPD sense is a read (dal_hw_hpd_get_value), so HPD1 stays
+ * denied. Everything else is refused.
+ * Byte offsets, inclusive, seg2 0x34c0.
+ */
+static inline bool
+rdcn_ddc_allowed(uint32 dword, uint32 v)
+{
+	static const struct { uint32 first, last; } kDdcAllowed[] = {
+		{ 0x14d60, 0x14ddc },	/* DC_I2C_CONTROL .. DC_I2C_READ_REQUEST_INTERRUPT */
+		{ 0x17640, 0x176ac },	/* DC_GPIO_DDC1_MASK .. DC_GPIO_DDCVGA_Y */
+		{ 0x176fc, 0x176fc },	/* PHY_AUX_CNTL */
+		{ 0x17774, 0x17774 },	/* DC_GPIO_AUX_CTRL_5 */
+	};
+	for (size_t i = 0; i < sizeof(kDdcAllowed) / sizeof(kDdcAllowed[0]); i++)
+		if (dword >= kDdcAllowed[i].first / 4 && dword <= kDdcAllowed[i].last / 4)
+			return true;
+	/*
+	 * DIO_MEM_PWR_CTRL (0x1ede, seg2): dce_i2c_hw setup_engine clears
+	 * I2C_LIGHT_SLEEP_FORCE (bit 0; dcn31_init_hw set it) and
+	 * release_engine sets it again. Only that bit may change; the
+	 * other DIO memory power fields must stay 0 (their value after
+	 * hwinit, P1c.3 first run: old 0x00000001).
+	 */
+	return dword == 0x14e78 / 4 && (v & ~1u) == 0;
+}
+
 #endif	/* RDCN_GATE_MODESET_H */

@@ -112,7 +112,8 @@
  * poller on the HDMI/DVI links (hpd_poll_ms, 3 equal samples), a due change rescanned (detect under
  * GATE_DDC, EDID hash) and handed to rdcn_ms_hotplug (decision 6), the head-0 list, the tail and
  * RDCN_GET_HOTPLUG_SEM's semaphore updated; a drop while the head sleeps waits for its wake (R4);
- * fail_at rescan. Head 1 only on an HDMI/DVI link (R17). Dev commands hpd force <link>
+ * fail_at rescan; hotplug_links masks the polled links (2: link 1 only, for unwatched runs).
+ * Head 1 only on an HDMI/DVI link (R17). Dev commands hpd force <link>
  * on|off|auto (DC's and the poller's sense read) and plan-detect <link> (GATE_PLAN, P3.2b).
  * After each: the write trace (refused writes per register) and the state.
  * /dev/misc/radeon_dcn_trace reads back every kept write (trace_read).
@@ -436,6 +437,7 @@ static bool sDpms;	/* setting dpms (P3.1a, default false): the VESA DPMS ioctls 
  * fail_at rescan (the first rescan fails before its detect) */
 static bool sHotplug, sHpdFail;
 static uint32 sHpdPollMs = 100;
+static uint32 sHpdLinks = 3;	/* setting hotplug_links: the links the poller acts on (bit = link) */
 /* DCN_DPMS_* -> the B_DPMS_* word */
 static const uint32 kDpmsWord[] = { B_DPMS_ON, B_DPMS_STAND_BY, B_DPMS_SUSPEND, B_DPMS_OFF };
 /*
@@ -553,9 +555,12 @@ bringup_settings(void)
 		unsigned long ms = strtoul(hp, NULL, 10);
 		sHpdPollMs = ms < 20 ? 20 : ms > 1000 ? 1000 : ms;
 	}
-	if (sHotplug || hp != NULL || sHpdFail)
-		report("settings: hotplug %s, hpd_poll_ms %u, fail_at rescan %s\n", sHotplug ? "true"
-			: "false", sHpdPollMs, sHpdFail ? "yes" : "no");
+	const char* hl = get_driver_parameter(set, "hotplug_links", NULL, NULL);
+	if (hl != NULL)
+		sHpdLinks = strtoul(hl, NULL, 0) & 3;
+	if (sHotplug || hp != NULL || hl != NULL || sHpdFail)
+		report("settings: hotplug %s, hpd_poll_ms %u, hotplug_links 0x%x, fail_at rescan %s\n",
+			sHotplug ? "true" : "false", sHpdPollMs, sHpdLinks, sHpdFail ? "yes" : "no");
 	if (modes != NULL || sMs.fail[0] != RDCN_FAIL_NONE || sMs.fail[1] != RDCN_FAIL_NONE)
 		report("settings: modes %s, fail_at modeset head 0 %u head 1 %u (1 commit, 2 verify)\n",
 			kModes[sModes], sMs.fail[0], sMs.fail[1]);
@@ -4184,6 +4189,7 @@ hpd_rescan(uint32 l, int sense)
 		report("hotplug: generation %u, head %d sink %u lost %u, list %s\n", t->generation, head,
 			t->sink[head], t->lost[head], head != 0 ? "unchanged (head 0's only)"
 				: sModeList.version != 0 ? "rebuilt" : "none (the live mode alone)");
+		report_state("hotplug");	/* P3.2c: DC's live allocations per event (leak check) */
 	}
 	return st;
 }
@@ -4234,20 +4240,21 @@ hpd_start(void)
 	for (uint32 l = 0; l < HPD_LINKS && l < n; l++) {
 		size_t len = sizeof(e);
 		uint8 s = hpd_sense(l);
-		sHpdPolled[l] = rdcn_tmds_link(link_kind(l));
+		sHpdPolled[l] = rdcn_hpd_polled(link_kind(l), sHpdLinks, l);
 		sHpd[l] = (struct rdcn_hpd){ s, RDCN_HPD_SAMPLES, s, s };
 		sHpdHash[l] = kBackends[0]->read_edid(sBackend, l, e, &len) == B_OK
 			? rdcn_edid_hash(e, len) : 0;
 		if (sHpdPolled[l] && hpd_head(l) == 1)
 			t->sink[1] = sHpdHash[l] != 0;
 		report("hpd: link %u %s, sense %u, EDID hash 0x%08x\n", l, sHpdPolled[l] ? "polled"
-			: "not polled (not HDMI/DVI)", s, sHpdHash[l]);
+			: !(sHpdLinks >> l & 1) ? "not polled (hotplug_links)" : "not polled (not HDMI/DVI)", s,
+			sHpdHash[l]);
 	}
 	thread_id th = spawn_kernel_thread(hpd_poller, DRIVER_NAME " hpd", B_NORMAL_PRIORITY, NULL);
 	status_t st = th < 0 ? th : resume_thread(th);
 	sHpdThread = st == B_OK ? th : -1;
-	report("hpd: poller every %u ms, %u equal samples: %s\n", sHpdPollMs, RDCN_HPD_SAMPLES,
-		strerror(st));
+	report("hpd: poller every %u ms, %u equal samples, links 0x%x: %s\n", sHpdPollMs,
+		RDCN_HPD_SAMPLES, sHpdLinks, strerror(st));
 }
 
 /* RDCN_GET_HOTPLUG_SEM: as retrace_sem, the semaphore for the caller's team when none is alive */

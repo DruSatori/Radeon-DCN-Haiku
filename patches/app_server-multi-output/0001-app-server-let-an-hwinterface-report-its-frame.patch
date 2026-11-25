@@ -1,3 +1,22 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Dru Satori <dru@druware.com>
+Date: Wed, 25 Nov 2026 12:00:00 -0500
+Subject: [PATCH 1/10] app_server: let an HWInterface report its frame
+
+Screen::Frame() and VirtualScreen::UpdateFrame() derived the desktop
+from the mode size alone (and UpdateFrame() added the widths of all
+screens, all at 0,0). Add a virtual HWInterface::Frame(), the mode's size
+by default, so an interface with several outputs can report their span,
+and let VirtualScreen use the union of its screens' frames.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/servers/app/Screen.cpp              |  5 +----
+ src/servers/app/VirtualScreen.cpp       | 22 +++++++++-------------
+ src/servers/app/drawing/HWInterface.cpp | 10 ++++++++++
+ src/servers/app/drawing/HWInterface.h   |  3 +++
+ 4 files changed, 23 insertions(+), 17 deletions(-)
+
 diff --git a/src/servers/app/Screen.cpp b/src/servers/app/Screen.cpp
 index 13d283f98f..5789e458dd 100644
 --- a/src/servers/app/Screen.cpp
@@ -51,7 +70,7 @@ index 0aa82307c5..c7675ac09f 100644
  
  
 diff --git a/src/servers/app/drawing/HWInterface.cpp b/src/servers/app/drawing/HWInterface.cpp
-index 675116a9c6..efa673001d 100644
+index 675116a9c6..493711977b 100644
 --- a/src/servers/app/drawing/HWInterface.cpp
 +++ b/src/servers/app/drawing/HWInterface.cpp
 @@ -115,6 +115,16 @@ HWInterface::GetMonitorInfo(monitor_info* info)
@@ -71,24 +90,8 @@ index 675116a9c6..efa673001d 100644
  // #pragma mark -
  
  
-@@ -663,8 +673,14 @@ void
- HWInterface::_CopyToFront(uint8* src, uint32 srcBPR, int32 x, int32 y,
- 	int32 right, int32 bottom) const
- {
--	RenderingBuffer* frontBuffer = FrontBuffer();
-+	_CopyToBuffer(FrontBuffer(), src, srcBPR, x, y, right, bottom);
-+}
-+
- 
-+void
-+HWInterface::_CopyToBuffer(RenderingBuffer* frontBuffer, uint8* src,
-+	uint32 srcBPR, int32 x, int32 y, int32 right, int32 bottom) const
-+{
- 	uint8* dst = (uint8*)frontBuffer->Bits();
- 	uint32 dstBPR = frontBuffer->BytesPerRow();
- 
 diff --git a/src/servers/app/drawing/HWInterface.h b/src/servers/app/drawing/HWInterface.h
-index b0165124ee..91459f3b7d 100644
+index b0165124ee..a0bf744fe1 100644
 --- a/src/servers/app/drawing/HWInterface.h
 +++ b/src/servers/app/drawing/HWInterface.h
 @@ -109,6 +109,9 @@ public:
@@ -101,18 +104,6 @@ index b0165124ee..91459f3b7d 100644
  
  	virtual status_t			GetDeviceInfo(accelerant_device_info* info) = 0;
  	virtual status_t			GetModeList(display_mode** _modeList,
-@@ -221,8 +224,12 @@ protected:
- 	// implement this in derived classes
- 	virtual	void				_DrawCursor(IntRect area) const;
- 
--	// does the actual transfer and handles color space conversion
--			void				_CopyToFront(uint8* src, uint32 srcBPR, int32 x,
-+	// does the actual transfer and handles color space conversion;
-+	// virtual so an interface with several outputs can split the area
-+	virtual	void				_CopyToFront(uint8* src, uint32 srcBPR, int32 x,
-+									int32 y, int32 right, int32 bottom) const;
-+			void				_CopyToBuffer(RenderingBuffer* frontBuffer,
-+									uint8* src, uint32 srcBPR, int32 x,
- 									int32 y, int32 right, int32 bottom) const;
- 
- 			IntRect				_CursorFrame() const;
+-- 
+2.43.0
+

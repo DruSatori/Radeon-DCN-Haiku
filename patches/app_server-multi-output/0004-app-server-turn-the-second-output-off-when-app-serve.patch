@@ -1,0 +1,79 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Dru Satori <dru@druware.com>
+Date: Wed, 25 Nov 2026 12:00:00 -0500
+Subject: [PATCH 4/10] app_server: turn the second output off when app_server lets go of it
+
+The driver keeps a head lit when its node is closed, so the desktop's
+last picture stayed on the second output after app_server quit. Turn it
+off with the accelerant's DPMS hook in Shutdown(), and turn it on again
+at the next attach: setting the mode the head still holds is a no-op in
+the accelerant and does not wake it.
+
+Without the driver's DPMS hooks (setting dpms false), or after a crash,
+the output stays lit as before.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../interface/local/AccelerantHWInterface.cpp  | 18 ++++++++++++++++++
+ 1 file changed, 18 insertions(+)
+
+diff --git a/src/servers/app/drawing/interface/local/AccelerantHWInterface.cpp b/src/servers/app/drawing/interface/local/AccelerantHWInterface.cpp
+index fad9afaa47..e92a7f5287 100644
+--- a/src/servers/app/drawing/interface/local/AccelerantHWInterface.cpp
++++ b/src/servers/app/drawing/interface/local/AccelerantHWInterface.cpp
+@@ -73,6 +73,7 @@ struct AccelerantHWInterface::Output {
+ 		fd(-1),
+ 		image(-1),
+ 		hook(NULL),
++		dpmsMode(NULL),
+ 		setDPMSMode(NULL)
+ 	{
+ 	}
+@@ -94,6 +95,7 @@ struct AccelerantHWInterface::Output {
+ 	int					fd;
+ 	image_id			image;
+ 	GetAccelerantHook	hook;
++	dpms_mode			dpmsMode;
+ 	set_dpms_mode		setDPMSMode;
+ 	display_mode		mode;
+ 	AccelerantBuffer	front;
+@@ -481,6 +483,12 @@ AccelerantHWInterface::_UpdateHooksAfterModeChange()
+ status_t
+ AccelerantHWInterface::Shutdown()
+ {
++	// The driver keeps an output lit when its node is closed: turn it off,
++	// or the desktop's last picture stays on it after app_server is gone.
++	// shortcut: needs the driver's DPMS hooks (radeon_dcn setting dpms);
++	// without them the output stays lit, as it does after a crash
++	if (fSecondOutput.IsSet() && fSecondOutput->setDPMSMode != NULL)
++		fSecondOutput->setDPMSMode(B_DPMS_OFF);
+ 	fSecondOutput.Unset();
+ 
+ 	if (fAccelerantHook != NULL) {
+@@ -820,6 +828,7 @@ AccelerantHWInterface::_AttachSecondOutput()
+ 		= (set_display_mode)output->hook(B_SET_DISPLAY_MODE, NULL);
+ 	get_frame_buffer_config getConfig = (get_frame_buffer_config)
+ 		output->hook(B_GET_FRAME_BUFFER_CONFIG, NULL);
++	output->dpmsMode = (dpms_mode)output->hook(B_DPMS_MODE, NULL);
+ 	output->setDPMSMode
+ 		= (set_dpms_mode)output->hook(B_SET_DPMS_MODE, NULL);
+ 	if (getModeCount == NULL || getModeList == NULL || setMode == NULL
+@@ -855,6 +864,15 @@ AccelerantHWInterface::_AttachSecondOutput()
+ 	if (status != B_OK)
+ 		return status;
+ 
++	// A previous app_server turned the output off when it let go of it
++	// (see Shutdown()); setting the mode it still holds does not wake it.
++	if (output->dpmsMode != NULL && output->setDPMSMode != NULL
++		&& output->dpmsMode() != B_DPMS_ON) {
++		status = output->setDPMSMode(B_DPMS_ON);
++		if (status != B_OK)
++			return status;
++	}
++
+ 	frame_buffer_config config;
+ 	status = getConfig(&config);
+ 	if (status != B_OK)
+-- 
+2.43.0
+

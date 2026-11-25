@@ -1,0 +1,69 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Dru Satori <dru@druware.com>
+Date: Wed, 25 Nov 2026 12:00:00 -0500
+Subject: [PATCH 8/10] app_server: keep direct windows inside the front buffer
+
+A multi-output interface's front buffer is its first output only. A
+non-composited BDirectWindow on another output got clipping rectangles
+beyond the front buffer's width and wrote past its rows. Refuse direct
+mode for a window that is not inside the front buffer while the
+interface shows more than that buffer, and clip the direct clipping to
+the front buffer, for a direct window moved onto another output (it then
+draws nothing there).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/servers/app/ServerWindow.cpp | 24 +++++++++++++++++++++---
+ 1 file changed, 21 insertions(+), 3 deletions(-)
+
+diff --git a/src/servers/app/ServerWindow.cpp b/src/servers/app/ServerWindow.cpp
+index 595021665e..185c175001 100644
+--- a/src/servers/app/ServerWindow.cpp
++++ b/src/servers/app/ServerWindow.cpp
+@@ -4476,10 +4476,18 @@ ServerWindow::HandleDirectConnection(int32 bufferState, int32 driverState)
+ 		// the clipping is rebuilt, which comes first.
+ 		return;
+ 	} else {
++		// Never hand out rectangles outside the front buffer: it may be
++		// only the first output of a multi-output interface, and the
++		// window may have moved onto another one
++		RenderingBuffer* frontBuffer = fDesktop->HWInterface()->FrontBuffer();
++		BRegion clip(fWindow->VisibleContentRegion());
++		BRegion screen(BRect(0, 0, frontBuffer->Width() - 1,
++			frontBuffer->Height() - 1));
++		clip.IntersectWith(&screen);
++
+ 		status = fDirectWindowInfo->SetState(
+ 			(direct_buffer_state)bufferState, (direct_driver_state)driverState,
+-			fDesktop->HWInterface()->FrontBuffer(), fWindow->Frame(),
+-			fWindow->VisibleContentRegion());
++			frontBuffer, fWindow->Frame(), clip);
+ 	}
+ 
+ 	if (status != B_OK) {
+@@ -4628,11 +4636,21 @@ ServerWindow::_EnableDirectWindowMode()
+ 		return B_ERROR;
+ 	}
+ 
+-	if (fDesktop->HWInterface()->FrontBuffer() == NULL) {
++	RenderingBuffer* frontBuffer = fDesktop->HWInterface()->FrontBuffer();
++	if (frontBuffer == NULL) {
+ 		// direct window mode not supported
+ 		return B_UNSUPPORTED;
+ 	}
+ 
++	// The front buffer is the first output's only: a window on another
++	// output of a multi-output interface has nothing to draw into
++	BRect frontFrame(0, 0, frontBuffer->Width() - 1,
++		frontBuffer->Height() - 1);
++	if (fDesktop->HWInterface()->Frame() != frontFrame
++		&& !frontFrame.Contains(fWindow->Frame())) {
++		return B_UNSUPPORTED;
++	}
++
+ 	fDirectWindowInfo.SetTo(new(std::nothrow) DirectWindowInfo);
+ 	if (!fDirectWindowInfo.IsSet())
+ 		return B_NO_MEMORY;
+-- 
+2.43.0
+

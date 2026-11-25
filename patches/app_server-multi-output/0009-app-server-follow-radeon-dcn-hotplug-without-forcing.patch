@@ -1,0 +1,410 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Dru Satori <dru@druware.com>
+Date: Wed, 25 Nov 2026 12:00:00 -0500
+Subject: [PATCH 9/10] app_server: follow radeon_dcn hotplug without forcing a mode
+
+radeon_dcn's private accelerant hook (B_ACCELERANT_PRIVATE_START + 1)
+returns a semaphore released once per hotplug generation: a monitor gone,
+back or another one, with a new mode list and EDID. A watcher thread in
+AccelerantHWInterface waits on it, drops the cached mode list and calls a
+new HWInterfaceListener::MonitorChanged().
+
+ScreenManager hands it, without its own lock held, to the new
+ScreenOwner::MonitorChanged(). Desktop::MonitorChanged() keeps the
+geometry unless it has to change: a configuration stored for exactly this
+monitor wins, else the current mode stays while the monitor still lists
+it, else the preferred mode. ScreenChanged() and its forced preferred mode
+are unchanged (the remote interface uses it).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/servers/app/Desktop.cpp                   | 48 ++++++++++++
+ src/servers/app/Desktop.h                     |  1 +
+ src/servers/app/Screen.cpp                    | 24 ++++++
+ src/servers/app/Screen.h                      |  1 +
+ src/servers/app/ScreenManager.cpp             | 28 +++++++
+ src/servers/app/ScreenManager.h               |  2 +
+ src/servers/app/drawing/HWInterface.cpp       | 13 ++++
+ src/servers/app/drawing/HWInterface.h         |  6 ++
+ .../interface/local/AccelerantHWInterface.cpp | 75 ++++++++++++++++++-
+ .../interface/local/AccelerantHWInterface.h   |  4 +
+ 10 files changed, 200 insertions(+), 2 deletions(-)
+
+diff --git a/src/servers/app/Desktop.cpp b/src/servers/app/Desktop.cpp
+index 454ba1b3d7..ecc1e9de9c 100644
+--- a/src/servers/app/Desktop.cpp
++++ b/src/servers/app/Desktop.cpp
+@@ -3774,6 +3774,54 @@ Desktop::ScreenChanged(Screen* screen)
+ }
+ 
+ 
++/*!	The monitor behind \a screen changed. Unlike ScreenChanged(), the mode
++	only changes when it has to: a configuration stored for exactly this
++	monitor wins, else the current mode stays while the new monitor still
++	lists it, else the preferred mode is taken.
++*/
++void
++Desktop::MonitorChanged(Screen* screen)
++{
++	AutoWriteLocker windowLocker(fWindowLock);
++
++	_SuspendDirectFrameBufferAccess();
++
++	AutoWriteLocker screenLocker(fScreenLock);
++
++	monitor_info info;
++	bool hasInfo = screen->GetMonitorInfo(info) == B_OK;
++	bool exactMatch = false;
++	screen_configuration* stored = fWorkspaces[fCurrentWorkspace]
++		.StoredScreenConfiguration().BestFit(screen->ID(),
++			hasInfo ? &info : NULL, &exactMatch);
++
++	display_mode mode;
++	screen->GetMode(mode);
++
++	status_t status = B_ERROR;
++	if (stored != NULL && stored->has_info && exactMatch)
++		status = screen->SetMode(stored->mode);
++	if (status != B_OK && !screen->IsModeListed(mode)) {
++		status = screen->SetPreferredMode();
++		if (status != B_OK) {
++			syslog(LOG_ERR, "app_server: screen %" B_PRId32 " keeps a mode "
++				"its monitor does not list: %s\n", screen->ID(),
++				strerror(status));
++		}
++	}
++
++	screen->GetMode(mode);
++	fWorkspaces[fCurrentWorkspace].CurrentScreenConfiguration().Set(
++		screen->ID(), hasInfo ? &info : NULL, screen->MainFrame(), mode);
++
++	// also when the mode stayed: the frame may have changed with the outputs
++	_ScreenChanged(screen);
++
++	screenLocker.Unlock();
++	_ResumeDirectFrameBufferAccess();
++}
++
++
+ void
+ Desktop::_ScreenChanged(Screen* screen)
+ {
+diff --git a/src/servers/app/Desktop.h b/src/servers/app/Desktop.h
+index ad51091add..e8be29a74c 100644
+--- a/src/servers/app/Desktop.h
++++ b/src/servers/app/Desktop.h
+@@ -161,6 +161,7 @@ public:
+ 	virtual	void				ScreenRemoved(Screen* screen) {}
+ 	virtual	void				ScreenAdded(Screen* screen) {}
+ 	virtual	void				ScreenChanged(Screen* screen);
++	virtual	void				MonitorChanged(Screen* screen);
+ 	virtual	bool				ReleaseScreen(Screen* screen) { return false; }
+ 
+ 	// Workspace methods
+diff --git a/src/servers/app/Screen.cpp b/src/servers/app/Screen.cpp
+index df82f0fea0..d36998f760 100644
+--- a/src/servers/app/Screen.cpp
++++ b/src/servers/app/Screen.cpp
+@@ -196,6 +196,30 @@ Screen::GetMode(display_mode& mode) const
+ }
+ 
+ 
++/*!	Whether the interface's mode list has \a mode's size, color space and
++	timing (the flags may differ).
++*/
++bool
++Screen::IsModeListed(const display_mode& mode) const
++{
++	display_mode* modes = NULL;
++	uint32 count;
++	if (fHWInterface->GetModeList(&modes, &count) != B_OK)
++		return false;
++
++	bool listed = false;
++	for (uint32 i = 0; i < count && !listed; i++) {
++		listed = modes[i].virtual_width == mode.virtual_width
++			&& modes[i].virtual_height == mode.virtual_height
++			&& modes[i].space == mode.space
++			&& !memcmp(&modes[i].timing, &mode.timing, sizeof(display_timing));
++	}
++
++	delete[] modes;
++	return listed;
++}
++
++
+ void
+ Screen::GetMode(uint16 &width, uint16 &height, uint32 &colorspace,
+ 	float &frequency) const
+diff --git a/src/servers/app/Screen.h b/src/servers/app/Screen.h
+index e09fbb7c82..242d732605 100644
+--- a/src/servers/app/Screen.h
++++ b/src/servers/app/Screen.h
+@@ -42,6 +42,7 @@ public:
+ 									bool strict = true);
+ 
+ 			void				GetMode(display_mode& mode) const;
++			bool				IsModeListed(const display_mode& mode) const;
+ 			void				GetMode(uint16 &width, uint16 &height,
+ 									uint32 &colorspace, float &frequency) const;
+ 
+diff --git a/src/servers/app/ScreenManager.cpp b/src/servers/app/ScreenManager.cpp
+index b3299ad545..0bff33697e 100644
+--- a/src/servers/app/ScreenManager.cpp
++++ b/src/servers/app/ScreenManager.cpp
+@@ -43,6 +43,7 @@ public:
+ 
+ private:
+ virtual	void					ScreenChanged(HWInterface* interface);
++virtual	void					MonitorChanged(HWInterface* interface);
+ 
+ 			ScreenManager&		fManager;
+ 			Screen*				fScreen;
+@@ -65,6 +66,13 @@ ScreenChangeListener::ScreenChanged(HWInterface* interface)
+ }
+ 
+ 
++void
++ScreenChangeListener::MonitorChanged(HWInterface* interface)
++{
++	fManager.MonitorChanged(fScreen);
++}
++
++
+ ScreenManager::ScreenManager()
+ 	:
+ 	BLooper("screen manager"),
+@@ -189,6 +197,26 @@ ScreenManager::ScreenChanged(Screen* screen)
+ }
+ 
+ 
++void
++ScreenManager::MonitorChanged(Screen* screen)
++{
++	// The owner is called without our lock: it takes its own locks, and it
++	// may acquire screens (and so lock us) with them held.
++	ScreenOwner* owner = NULL;
++	if (Lock()) {
++		for (int32 i = 0; i < fScreenList.CountItems(); i++) {
++			screen_item* item = fScreenList.ItemAt(i);
++			if (item->screen.Get() == screen)
++				owner = item->owner;
++		}
++		Unlock();
++	}
++
++	if (owner != NULL)
++		owner->MonitorChanged(screen);
++}
++
++
+ void
+ ScreenManager::_ScanDrivers()
+ {
+diff --git a/src/servers/app/ScreenManager.h b/src/servers/app/ScreenManager.h
+index f8c762a8ef..7935f24999 100644
+--- a/src/servers/app/ScreenManager.h
++++ b/src/servers/app/ScreenManager.h
+@@ -31,6 +31,7 @@ class ScreenOwner {
+ 		virtual void	ScreenRemoved(Screen* screen) = 0;
+ 		virtual void	ScreenAdded(Screen* screen) = 0;
+ 		virtual void	ScreenChanged(Screen* screen) = 0;
++		virtual void	MonitorChanged(Screen* screen) = 0;
+ 
+ 		virtual bool	ReleaseScreen(Screen* screen) = 0;
+ };
+@@ -50,6 +51,7 @@ class ScreenManager : public BLooper {
+ 		void			ReleaseScreens(ScreenList& list);
+ 
+ 		void			ScreenChanged(Screen* screen);
++		void			MonitorChanged(Screen* screen);
+ 
+ 		virtual void	MessageReceived(BMessage* message);
+ 
+diff --git a/src/servers/app/drawing/HWInterface.cpp b/src/servers/app/drawing/HWInterface.cpp
+index efa673001d..104b2f9ef7 100644
+--- a/src/servers/app/drawing/HWInterface.cpp
++++ b/src/servers/app/drawing/HWInterface.cpp
+@@ -1120,6 +1120,19 @@ HWInterface::_NotifyScreenChanged()
+ }
+ 
+ 
++void
++HWInterface::_NotifyMonitorChanged()
++{
++	BList listeners(fListeners);
++	int32 count = listeners.CountItems();
++	for (int32 i = 0; i < count; i++) {
++		HWInterfaceListener* listener
++			= (HWInterfaceListener*)listeners.ItemAtFast(i);
++		listener->MonitorChanged(this);
++	}
++}
++
++
+ /*static*/ bool
+ HWInterface::_IsValidMode(const display_mode& mode)
+ {
+diff --git a/src/servers/app/drawing/HWInterface.h b/src/servers/app/drawing/HWInterface.h
+index 0eab324e06..ea1abc9ebd 100644
+--- a/src/servers/app/drawing/HWInterface.h
++++ b/src/servers/app/drawing/HWInterface.h
+@@ -74,6 +74,11 @@ public:
+ 
+ 	virtual	void				ScreenChanged(HWInterface* interface) {};
+ 		// Informs an upstream client of a changed screen configuration.
++
++	virtual	void				MonitorChanged(HWInterface* interface) {};
++		// Informs an upstream client that the monitor behind the interface
++		// changed (another one, gone or back): the mode list, the monitor
++		// info and the frame are to be read again.
+ };
+ 
+ 
+@@ -242,6 +247,7 @@ protected:
+ 
+ 			void				_NotifyFrameBufferChanged();
+ 			void				_NotifyScreenChanged();
++			void				_NotifyMonitorChanged();
+ 
+ 	static	bool				_IsValidMode(const display_mode& mode);
+ 
+diff --git a/src/servers/app/drawing/interface/local/AccelerantHWInterface.cpp b/src/servers/app/drawing/interface/local/AccelerantHWInterface.cpp
+index 22bb9ae12c..f7f37c5a53 100644
+--- a/src/servers/app/drawing/interface/local/AccelerantHWInterface.cpp
++++ b/src/servers/app/drawing/interface/local/AccelerantHWInterface.cpp
+@@ -66,6 +66,12 @@ using std::nothrow;
+ 
+ const int32 kDefaultParamsCount = 64;
+ 
++// radeon_dcn.accelerant's private hook RDCN_HOOK_HOTPLUG_SEM
++// (haiku-radeon-dcn include/rdcn_ioctl.h): sem_id (*)(void), released once
++// per hotplug generation; asked only of radeon_dcn nodes
++const uint32 kRadeonDcnHotplugSemaphoreHook = B_ACCELERANT_PRIVATE_START + 1;
++typedef sem_id (*radeon_dcn_hotplug_semaphore)(void);
++
+ 
+ struct AccelerantHWInterface::Output {
+ 	Output()
+@@ -215,7 +221,11 @@ AccelerantHWInterface::AccelerantHWInterface()
+ 	fRectParams(new (nothrow) fill_rect_params[kDefaultParamsCount]),
+ 	fRectParamsCount(kDefaultParamsCount),
+ 	fBlitParams(new (nothrow) blit_params[kDefaultParamsCount]),
+-	fBlitParamsCount(kDefaultParamsCount)
++	fBlitParamsCount(kDefaultParamsCount),
++
++	fHotplugSemaphore(-1),
++	fHotplugThread(-1),
++	fQuitting(0)
+ {
+ 	fDisplayMode.virtual_width = 0;
+ 	fDisplayMode.virtual_height = 0;
+@@ -264,7 +274,23 @@ AccelerantHWInterface::Initialize()
+ 			// _OpenAccelerant() failed, try to open next graphics card
+ 		}
+ 
+-		return fCardFD >= 0 ? B_OK : fCardFD;
++		if (fCardFD < 0)
++			return fCardFD;
++
++		radeon_dcn_hotplug_semaphore getHotplugSemaphore = _IsRadeonDcn()
++			? (radeon_dcn_hotplug_semaphore)fAccelerantHook(
++				kRadeonDcnHotplugSemaphoreHook, NULL)
++			: NULL;
++		if (getHotplugSemaphore != NULL)
++			fHotplugSemaphore = getHotplugSemaphore();
++		if (fHotplugSemaphore >= 0) {
++			fHotplugThread = spawn_thread(_HotplugWatcher, "hotplug watcher",
++				B_NORMAL_PRIORITY, this);
++			if (fHotplugThread >= 0)
++				resume_thread(fHotplugThread);
++		}
++
++		return B_OK;
+ 	}
+ 	return ret;
+ }
+@@ -507,6 +533,13 @@ AccelerantHWInterface::_UpdateHooksAfterModeChange()
+ status_t
+ AccelerantHWInterface::Shutdown()
+ {
++	if (fHotplugThread >= 0) {
++		atomic_set(&fQuitting, 1);
++		status_t result;
++		wait_for_thread(fHotplugThread, &result);
++		fHotplugThread = -1;
++	}
++
+ 	// The driver keeps an output lit when its node is closed: turn it off,
+ 	// or the desktop's last picture stays on it after app_server is gone.
+ 	// shortcut: needs the driver's DPMS hooks (radeon_dcn setting dpms);
+@@ -949,6 +982,44 @@ AccelerantHWInterface::_AttachSecondOutput()
+ }
+ 
+ 
++/*!	Waits for radeon_dcn's hotplug semaphore: a release means a monitor
++	changed (another one, gone or back). The mode list is dropped so it is
++	read again (the accelerant refetches it on the next mode count), and the
++	Desktop re-validates its mode against it (Desktop::MonitorChanged());
++	the driver never changes the geometry by itself (P3 decision 6).
++*/
++status_t
++AccelerantHWInterface::_HotplugWatcher(void* data)
++{
++	AccelerantHWInterface* self = (AccelerantHWInterface*)data;
++
++	while (atomic_get(&self->fQuitting) == 0) {
++		status_t status = acquire_sem_etc(self->fHotplugSemaphore, 1,
++			B_RELATIVE_TIMEOUT, 500000);
++		if (status == B_TIMED_OUT || status == B_INTERRUPTED)
++			continue;
++		if (status != B_OK) {
++			// the driver deleted the semaphore
++			break;
++		}
++
++		syslog(LOG_INFO, "app_server: monitor change on %s\n",
++			self->fCardPath.String());
++
++		if (self->LockExclusiveAccess()) {
++			delete[] self->fModeList;
++			self->fModeList = NULL;
++			self->fModeCount = 0;
++			self->UnlockExclusiveAccess();
++		}
++
++		self->_NotifyMonitorChanged();
++	}
++
++	return B_OK;
++}
++
++
+ status_t
+ AccelerantHWInterface::_UpdateModeList()
+ {
+diff --git a/src/servers/app/drawing/interface/local/AccelerantHWInterface.h b/src/servers/app/drawing/interface/local/AccelerantHWInterface.h
+index a4c23d9723..6a33e45ba3 100644
+--- a/src/servers/app/drawing/interface/local/AccelerantHWInterface.h
++++ b/src/servers/app/drawing/interface/local/AccelerantHWInterface.h
+@@ -104,6 +104,7 @@ private:
+ 			bool				_IsRadeonDcn() const;
+ 			status_t			_AttachSecondOutput();
+ 			BRect				_SpanFrame() const;
++	static	status_t			_HotplugWatcher(void* data);
+ 
+ 			int					_OpenGraphicsDevice(int deviceNumber);
+ 			bool				_RecursiveScan(const char* directory, int deviceNumber,
+@@ -192,6 +193,9 @@ private:
+ 			BString				fCardPath;
+ 			ObjectDeleter<Output>
+ 								fSecondOutput;
++			sem_id				fHotplugSemaphore;
++			thread_id			fHotplugThread;
++			int32				fQuitting;
+ };
+ 
+ #endif // ACCELERANT_HW_INTERFACE_H
+-- 
+2.43.0
+

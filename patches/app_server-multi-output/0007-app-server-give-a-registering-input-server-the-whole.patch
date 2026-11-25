@@ -1,0 +1,37 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Dru Satori <dru@druware.com>
+Date: Wed, 25 Nov 2026 12:00:00 -0500
+Subject: [PATCH 7/10] app_server: give a registering input_server the whole desktop's bounds
+
+The input_server starts with BScreen's frame as its mouse bounds and is
+only told otherwise on a later screen change, so with the first output as
+the main screen the mouse could not reach the second one. Send the virtual
+screen's frame to the input_server when it registers.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/servers/app/ServerApp.cpp | 8 ++++++++
+ 1 file changed, 8 insertions(+)
+
+diff --git a/src/servers/app/ServerApp.cpp b/src/servers/app/ServerApp.cpp
+index 0c3dda33dc..ba7d8256e1 100644
+--- a/src/servers/app/ServerApp.cpp
++++ b/src/servers/app/ServerApp.cpp
+@@ -586,6 +586,14 @@ ServerApp::_DispatchMessage(int32 code, BPrivate::LinkReceiver& link)
+ 			// abandoned stream will get noticed directly)
+ 			if (fDesktop->EventDispatcher().InitCheck() != B_OK)
+ 				fDesktop->EventDispatcher().SetTo(gInputManager->GetStream());
++
++			// The input_server starts with BScreen's frame as its bounds,
++			// which is only the main screen of a desktop spanning several
++			// outputs: give it the whole desktop
++			if (stream != NULL) {
++				AutoReadLocker _(fDesktop->ScreenLocker());
++				stream->UpdateScreenBounds(fDesktop->VirtualScreen().Frame());
++			}
+ 			break;
+ 		}
+ 
+-- 
+2.43.0
+

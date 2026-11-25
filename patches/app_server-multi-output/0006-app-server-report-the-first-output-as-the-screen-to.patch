@@ -1,0 +1,177 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Dru Satori <dru@druware.com>
+Date: Wed, 25 Nov 2026 12:00:00 -0500
+Subject: [PATCH 6/10] app_server: report the first output as the screen to applications
+
+With a desktop spanning two outputs, BScreen::Frame() was the span, so
+the Deskbar's default position (top right) landed on the second output,
+and alerts, centered and zoomed windows straddled the seam. Add
+HWInterface::MainFrame() (Frame() by default, the first output for
+AccelerantHWInterface) and use it for what applications see:
+Desktop::GetScreenFrame(), the frame of B_SCREEN_CHANGED, the stored
+configurations' frame and a full-screen direct window. The desktop, its
+clipping and the input bounds stay the span.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/servers/app/Desktop.cpp                      |  8 ++++----
+ src/servers/app/Screen.cpp                       | 10 ++++++++++
+ src/servers/app/Screen.h                         |  1 +
+ src/servers/app/ServerWindow.cpp                 |  2 +-
+ src/servers/app/VirtualScreen.cpp                |  2 +-
+ src/servers/app/drawing/HWInterface.h            |  4 ++++
+ .../interface/local/AccelerantHWInterface.cpp    | 16 ++++++++++++++++
+ .../interface/local/AccelerantHWInterface.h      |  1 +
+ 8 files changed, 38 insertions(+), 6 deletions(-)
+
+diff --git a/src/servers/app/Desktop.cpp b/src/servers/app/Desktop.cpp
+index 8fd692e561..454ba1b3d7 100644
+--- a/src/servers/app/Desktop.cpp
++++ b/src/servers/app/Desktop.cpp
+@@ -851,10 +851,10 @@ Desktop::SetScreenMode(int32 workspace, int32 id, const display_mode& mode,
+ 	bool hasInfo = screen->GetMonitorInfo(info) == B_OK;
+ 
+ 	fWorkspaces[workspace].CurrentScreenConfiguration().Set(id,
+-		hasInfo ? &info : NULL, screen->Frame(), mode);
++		hasInfo ? &info : NULL, screen->MainFrame(), mode);
+ 	if (makeDefault) {
+ 		fWorkspaces[workspace].StoredScreenConfiguration().Set(id,
+-			hasInfo ? &info : NULL, screen->Frame(), mode);
++			hasInfo ? &info : NULL, screen->MainFrame(), mode);
+ 		StoreWorkspaceConfiguration(workspace);
+ 	}
+ 
+@@ -924,7 +924,7 @@ Desktop::GetScreenFrame(int32 workspace, int32 id, BRect& frame)
+ 		if (screen == NULL)
+ 			return B_NAME_NOT_FOUND;
+ 
+-		frame = screen->Frame();
++		frame = screen->MainFrame();
+ 		return B_OK;
+ 	}
+ 
+@@ -3801,7 +3801,7 @@ Desktop::_ScreenChanged(Screen* screen)
+ 	// send B_SCREEN_CHANGED to windows on that screen
+ 	BMessage update(B_SCREEN_CHANGED);
+ 	update.AddInt64("when", real_time_clock_usecs());
+-	update.AddRect("frame", screen->Frame());
++	update.AddRect("frame", screen->MainFrame());
+ 	update.AddInt32("mode", screen->ColorSpace());
+ 
+ 	fVirtualScreen.UpdateFrame();
+diff --git a/src/servers/app/Screen.cpp b/src/servers/app/Screen.cpp
+index 5789e458dd..df82f0fea0 100644
+--- a/src/servers/app/Screen.cpp
++++ b/src/servers/app/Screen.cpp
+@@ -231,6 +231,16 @@ Screen::Frame() const
+ }
+ 
+ 
++/*!	The frame applications see as this screen (BScreen::Frame()); smaller
++	than Frame() when the interface spans several outputs.
++*/
++BRect
++Screen::MainFrame() const
++{
++	return fHWInterface->MainFrame();
++}
++
++
+ color_space
+ Screen::ColorSpace() const
+ {
+diff --git a/src/servers/app/Screen.h b/src/servers/app/Screen.h
+index e5b75bdfb1..e09fbb7c82 100644
+--- a/src/servers/app/Screen.h
++++ b/src/servers/app/Screen.h
+@@ -48,6 +48,7 @@ public:
+ 			void				SetFrame(const BRect& rect);
+ 
+ 			BRect				Frame() const;
++			BRect				MainFrame() const;
+ 			color_space			ColorSpace() const;
+ 
+ 	inline	DrawingEngine*		GetDrawingEngine() const
+diff --git a/src/servers/app/ServerWindow.cpp b/src/servers/app/ServerWindow.cpp
+index e048e164e6..595021665e 100644
+--- a/src/servers/app/ServerWindow.cpp
++++ b/src/servers/app/ServerWindow.cpp
+@@ -4608,7 +4608,7 @@ ServerWindow::_ResizeToFullScreen()
+ 		if (screen == NULL)
+ 			return;
+ 
+-		screenFrame = fWindow->Screen()->Frame();
++		screenFrame = fWindow->Screen()->MainFrame();
+ 	}
+ 
+ 	fDesktop->MoveWindowBy(fWindow.Get(),
+diff --git a/src/servers/app/VirtualScreen.cpp b/src/servers/app/VirtualScreen.cpp
+index c7675ac09f..9063fe07fe 100644
+--- a/src/servers/app/VirtualScreen.cpp
++++ b/src/servers/app/VirtualScreen.cpp
+@@ -148,7 +148,7 @@ VirtualScreen::AddScreen(Screen* screen, const ScreenConfigurations& configurati
+ 
+ 	monitor_info info;
+ 	bool hasInfo = screen->GetMonitorInfo(info) == B_OK;
+-	currentConfigurations.Set(screen->ID(), hasInfo ? &info : NULL, screen->Frame(), mode);
++	currentConfigurations.Set(screen->ID(), hasInfo ? &info : NULL, screen->MainFrame(), mode);
+ 
+ 	// TODO: this works only for single screen configurations
+ 	fDrawingEngine = screen->GetDrawingEngine();
+diff --git a/src/servers/app/drawing/HWInterface.h b/src/servers/app/drawing/HWInterface.h
+index 91459f3b7d..0eab324e06 100644
+--- a/src/servers/app/drawing/HWInterface.h
++++ b/src/servers/app/drawing/HWInterface.h
+@@ -112,6 +112,10 @@ public:
+ 	// The area the interface shows, in desktop coordinates: the mode's
+ 	// size, or the span of all outputs of a multi-output interface
+ 	virtual	BRect				Frame();
++	// The part of Frame() applications see as the screen (BScreen), where
++	// the Deskbar, alerts and zoomed windows go: all of it, or the first
++	// output of a multi-output interface
++	virtual	BRect				MainFrame() { return Frame(); }
+ 
+ 	virtual status_t			GetDeviceInfo(accelerant_device_info* info) = 0;
+ 	virtual status_t			GetModeList(display_mode** _modeList,
+diff --git a/src/servers/app/drawing/interface/local/AccelerantHWInterface.cpp b/src/servers/app/drawing/interface/local/AccelerantHWInterface.cpp
+index e8872da875..22bb9ae12c 100644
+--- a/src/servers/app/drawing/interface/local/AccelerantHWInterface.cpp
++++ b/src/servers/app/drawing/interface/local/AccelerantHWInterface.cpp
+@@ -784,6 +784,22 @@ AccelerantHWInterface::Frame()
+ }
+ 
+ 
++/*!	The first output: what BScreen reports, while the desktop and the
++	input_server's bounds span all outputs (Frame()).
++*/
++BRect
++AccelerantHWInterface::MainFrame()
++{
++	BRect frame;
++	if (LockParallelAccess()) {
++		frame.Set(0, 0, fDisplayMode.virtual_width - 1,
++			fDisplayMode.virtual_height - 1);
++		UnlockParallelAccess();
++	}
++	return frame;
++}
++
++
+ /*!	The desktop area of all outputs: the first output at 0,0, the second
+ 	one to the right of it. The caller holds a lock.
+ */
+diff --git a/src/servers/app/drawing/interface/local/AccelerantHWInterface.h b/src/servers/app/drawing/interface/local/AccelerantHWInterface.h
+index 815ac262af..a4c23d9723 100644
+--- a/src/servers/app/drawing/interface/local/AccelerantHWInterface.h
++++ b/src/servers/app/drawing/interface/local/AccelerantHWInterface.h
+@@ -34,6 +34,7 @@ public:
+ 	virtual	status_t			SetMode(const display_mode& mode);
+ 	virtual	void				GetMode(display_mode* mode);
+ 	virtual	BRect				Frame();
++	virtual	BRect				MainFrame();
+ 
+ 	virtual status_t			GetDeviceInfo(accelerant_device_info* info);
+ 
+-- 
+2.43.0
+

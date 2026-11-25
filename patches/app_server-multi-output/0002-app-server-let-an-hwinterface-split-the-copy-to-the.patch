@@ -1,0 +1,59 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Dru Satori <dru@druware.com>
+Date: Wed, 25 Nov 2026 12:00:00 -0500
+Subject: [PATCH 2/10] app_server: let an HWInterface split the copy to the front buffer
+
+Every path to the screen (the compositor, CopyBackToFront(), the
+software cursor and its saved area) ends in _CopyToFront(). Make it
+virtual and move its body to _CopyToBuffer(), which takes the target
+buffer, so an interface with several front buffers can send each part of
+a rectangle to the output that shows it. No change in behaviour.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/servers/app/drawing/HWInterface.cpp | 8 +++++++-
+ src/servers/app/drawing/HWInterface.h   | 8 ++++++--
+ 2 files changed, 13 insertions(+), 3 deletions(-)
+
+diff --git a/src/servers/app/drawing/HWInterface.cpp b/src/servers/app/drawing/HWInterface.cpp
+index 493711977b..efa673001d 100644
+--- a/src/servers/app/drawing/HWInterface.cpp
++++ b/src/servers/app/drawing/HWInterface.cpp
+@@ -673,8 +673,14 @@ void
+ HWInterface::_CopyToFront(uint8* src, uint32 srcBPR, int32 x, int32 y,
+ 	int32 right, int32 bottom) const
+ {
+-	RenderingBuffer* frontBuffer = FrontBuffer();
++	_CopyToBuffer(FrontBuffer(), src, srcBPR, x, y, right, bottom);
++}
++
+ 
++void
++HWInterface::_CopyToBuffer(RenderingBuffer* frontBuffer, uint8* src,
++	uint32 srcBPR, int32 x, int32 y, int32 right, int32 bottom) const
++{
+ 	uint8* dst = (uint8*)frontBuffer->Bits();
+ 	uint32 dstBPR = frontBuffer->BytesPerRow();
+ 
+diff --git a/src/servers/app/drawing/HWInterface.h b/src/servers/app/drawing/HWInterface.h
+index a0bf744fe1..91459f3b7d 100644
+--- a/src/servers/app/drawing/HWInterface.h
++++ b/src/servers/app/drawing/HWInterface.h
+@@ -224,8 +224,12 @@ protected:
+ 	// implement this in derived classes
+ 	virtual	void				_DrawCursor(IntRect area) const;
+ 
+-	// does the actual transfer and handles color space conversion
+-			void				_CopyToFront(uint8* src, uint32 srcBPR, int32 x,
++	// does the actual transfer and handles color space conversion;
++	// virtual so an interface with several outputs can split the area
++	virtual	void				_CopyToFront(uint8* src, uint32 srcBPR, int32 x,
++									int32 y, int32 right, int32 bottom) const;
++			void				_CopyToBuffer(RenderingBuffer* frontBuffer,
++									uint8* src, uint32 srcBPR, int32 x,
+ 									int32 y, int32 right, int32 bottom) const;
+ 
+ 			IntRect				_CursorFrame() const;
+-- 
+2.43.0
+

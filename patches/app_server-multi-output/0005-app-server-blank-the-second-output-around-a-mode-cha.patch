@@ -1,0 +1,70 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Dru Satori <dru@druware.com>
+Date: Wed, 25 Nov 2026 12:00:00 -0500
+Subject: [PATCH 5/10] app_server: blank the second output around a mode change of the first
+
+radeon_dcn refuses a head-0 timing change while head 1 is lit (B_NOT_ALLOWED,
+P3 decision 12), so Screen preferences and screenmode could not change the
+first output's mode while the second was attached. Turn the second output
+off for the switch and on again afterwards (it blanks for a few seconds).
+The seam and the back buffer follow the new width.
+
+Without the driver's DPMS hooks the change is still refused.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../interface/local/AccelerantHWInterface.cpp | 31 +++++++++++++++++++
+ 1 file changed, 31 insertions(+)
+
+diff --git a/src/servers/app/drawing/interface/local/AccelerantHWInterface.cpp b/src/servers/app/drawing/interface/local/AccelerantHWInterface.cpp
+index e92a7f5287..e8872da875 100644
+--- a/src/servers/app/drawing/interface/local/AccelerantHWInterface.cpp
++++ b/src/servers/app/drawing/interface/local/AccelerantHWInterface.cpp
+@@ -102,6 +102,30 @@ struct AccelerantHWInterface::Output {
+ };
+ 
+ 
++/*!	Keeps an output off for its lifetime: radeon_dcn refuses a head-0 timing
++	change while head 1 is lit (P3 decision 12), so the second output blanks
++	for the switch of the first one.
++*/
++class OutputBlank {
++public:
++	OutputBlank(set_dpms_mode setDPMSMode)
++		:
++		fSetDPMSMode(setDPMSMode != NULL && setDPMSMode(B_DPMS_OFF) == B_OK
++			? setDPMSMode : NULL)
++	{
++	}
++
++	~OutputBlank()
++	{
++		if (fSetDPMSMode != NULL)
++			fSetDPMSMode(B_DPMS_ON);
++	}
++
++private:
++	set_dpms_mode		fSetDPMSMode;
++};
++
++
+ bool
+ operator==(const display_mode& a, const display_mode& b)
+ {
+@@ -622,6 +646,13 @@ AccelerantHWInterface::SetMode(const display_mode& mode)
+ 
+ 	display_mode newMode = mode;
+ 
++	// shortcut: without the driver's DPMS hooks nothing blanks and the
++	// driver refuses the change (B_NOT_ALLOWED) while the second output runs
++	OutputBlank blank(fSecondOutput.IsSet()
++		&& memcmp(&fDisplayMode.timing, &mode.timing,
++			sizeof(display_timing)) != 0
++		? fSecondOutput->setDPMSMode : NULL);
++
+ 	status_t status = B_ERROR;
+ 	if (!use_fail_safe_video_mode() || !fInitialModeSwitch)
+ 		status = fAccSetDisplayMode(&newMode);
+-- 
+2.43.0
+

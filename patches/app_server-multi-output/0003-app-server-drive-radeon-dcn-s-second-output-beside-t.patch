@@ -1,5 +1,30 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Dru Satori <dru@druware.com>
+Date: Wed, 25 Nov 2026 12:00:00 -0500
+Subject: [PATCH 3/10] app_server: drive radeon_dcn's second output beside the first
+
+With the radeon_dcn driver's head1_node setting, the second head is a
+graphics node of its own, "<first node>_1". AccelerantHWInterface opens it
+by path after the first output has its mode (the driver refuses a head-0
+timing change while head 1 is lit), with a second image of the same
+accelerant, and lights it at its largest listed mode (the fastest of that
+size). The back buffer spans both outputs, the second to the right of the
+first; Frame() reports the span and _CopyToFront() splits each rectangle
+at the seam. The second node has no hardware cursor, so the cursor is
+software on both outputs while it is attached. DPMS requests go to both,
+the second one off first and on last (the driver makes no head-1 call
+while head 0 sleeps); the getters report the first output.
+
+Only radeon_dcn nodes are probed; other drivers are unchanged.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../interface/local/AccelerantHWInterface.cpp | 263 +++++++++++++++++-
+ .../interface/local/AccelerantHWInterface.h   |  16 ++
+ 2 files changed, 270 insertions(+), 9 deletions(-)
+
 diff --git a/src/servers/app/drawing/interface/local/AccelerantHWInterface.cpp b/src/servers/app/drawing/interface/local/AccelerantHWInterface.cpp
-index 2cc739fe1a..31145c4b9b 100644
+index 2cc739fe1a..fad9afaa47 100644
 --- a/src/servers/app/drawing/interface/local/AccelerantHWInterface.cpp
 +++ b/src/servers/app/drawing/interface/local/AccelerantHWInterface.cpp
 @@ -20,6 +20,7 @@
@@ -10,17 +35,10 @@ index 2cc739fe1a..31145c4b9b 100644
  #include <driver_settings.h>
  #include <fcntl.h>
  #include <graphic_driver.h>
-@@ -65,6 +66,45 @@ using std::nothrow;
- 
+@@ -66,6 +67,39 @@ using std::nothrow;
  const int32 kDefaultParamsCount = 64;
  
-+// radeon_dcn.accelerant's private hook RDCN_HOOK_HOTPLUG_SEM
-+// (haiku-radeon-dcn include/rdcn_ioctl.h): sem_id (*)(void), released once
-+// per hotplug generation; asked only of radeon_dcn nodes
-+const uint32 kRadeonDcnHotplugSemaphoreHook = B_ACCELERANT_PRIVATE_START + 1;
-+typedef sem_id (*radeon_dcn_hotplug_semaphore)(void);
-+
-+
+ 
 +struct AccelerantHWInterface::Output {
 +	Output()
 +		:
@@ -53,49 +71,11 @@ index 2cc739fe1a..31145c4b9b 100644
 +	AccelerantBuffer	front;
 +};
 +
- 
++
  bool
  operator==(const display_mode& a, const display_mode& b)
-@@ -155,7 +195,11 @@ AccelerantHWInterface::AccelerantHWInterface()
- 	fRectParams(new (nothrow) fill_rect_params[kDefaultParamsCount]),
- 	fRectParamsCount(kDefaultParamsCount),
- 	fBlitParams(new (nothrow) blit_params[kDefaultParamsCount]),
--	fBlitParamsCount(kDefaultParamsCount)
-+	fBlitParamsCount(kDefaultParamsCount),
-+
-+	fHotplugSemaphore(-1),
-+	fHotplugThread(-1),
-+	fQuitting(0)
  {
- 	fDisplayMode.virtual_width = 0;
- 	fDisplayMode.virtual_height = 0;
-@@ -204,7 +248,24 @@ AccelerantHWInterface::Initialize()
- 			// _OpenAccelerant() failed, try to open next graphics card
- 		}
- 
--		return fCardFD >= 0 ? B_OK : fCardFD;
-+		if (fCardFD < 0)
-+			return fCardFD;
-+
-+		// P3.4b sketch: watch radeon_dcn's hotplug semaphore
-+		radeon_dcn_hotplug_semaphore getHotplugSemaphore = _IsRadeonDcn()
-+			? (radeon_dcn_hotplug_semaphore)fAccelerantHook(
-+				kRadeonDcnHotplugSemaphoreHook, NULL)
-+			: NULL;
-+		if (getHotplugSemaphore != NULL)
-+			fHotplugSemaphore = getHotplugSemaphore();
-+		if (fHotplugSemaphore >= 0) {
-+			fHotplugThread = spawn_thread(_HotplugWatcher, "hotplug watcher",
-+				B_NORMAL_PRIORITY, this);
-+			if (fHotplugThread >= 0)
-+				resume_thread(fHotplugThread);
-+		}
-+
-+		return B_OK;
- 	}
- 	return ret;
- }
-@@ -270,8 +331,11 @@ AccelerantHWInterface::_OpenGraphicsDevice(int deviceNumber)
+@@ -270,8 +304,11 @@ AccelerantHWInterface::_OpenGraphicsDevice(int deviceNumber)
  		// close-on-exec: app_server launches input_server, which would
  		// otherwise inherit the device and keep it open after app_server
  		// is gone
@@ -108,23 +88,16 @@ index 2cc739fe1a..31145c4b9b 100644
  	}
  
  	// Open VESA or Framebuffer driver if we were not able to get a better one.
-@@ -444,6 +508,15 @@ AccelerantHWInterface::_UpdateHooksAfterModeChange()
+@@ -444,6 +481,8 @@ AccelerantHWInterface::_UpdateHooksAfterModeChange()
  status_t
  AccelerantHWInterface::Shutdown()
  {
-+	if (fHotplugThread >= 0) {
-+		atomic_set(&fQuitting, 1);
-+		status_t result;
-+		wait_for_thread(fHotplugThread, &result);
-+		fHotplugThread = -1;
-+	}
-+
 +	fSecondOutput.Unset();
 +
  	if (fAccelerantHook != NULL) {
  		uninit_accelerant uninitAccelerant
  			= (uninit_accelerant)fAccelerantHook(B_UNINIT_ACCELERANT, NULL);
-@@ -638,10 +711,20 @@ AccelerantHWInterface::SetMode(const display_mode& mode)
+@@ -638,10 +677,20 @@ AccelerantHWInterface::SetMode(const display_mode& mode)
  
  	_UpdateHooksAfterModeChange();
  
@@ -148,7 +121,7 @@ index 2cc739fe1a..31145c4b9b 100644
  		|| (fFrontBuffer->ColorSpace() == B_RGB32 && fBackBuffer.IsSet())) {
  		// NOTE: backbuffer is always B_RGBA32, this simplifies the
  		// drawing backend implementation tremendously for the time
-@@ -649,8 +732,7 @@ AccelerantHWInterface::SetMode(const display_mode& mode)
+@@ -649,8 +698,7 @@ AccelerantHWInterface::SetMode(const display_mode& mode)
  
  		fBackBuffer.Unset();
  
@@ -158,7 +131,7 @@ index 2cc739fe1a..31145c4b9b 100644
  
  		status = fBackBuffer.IsSet()
  			? fBackBuffer->InitCheck() : B_NO_MEMORY;
-@@ -685,6 +767,184 @@ AccelerantHWInterface::GetMode(display_mode* mode)
+@@ -685,6 +733,157 @@ AccelerantHWInterface::GetMode(display_mode* mode)
  }
  
  
@@ -199,7 +172,7 @@ index 2cc739fe1a..31145c4b9b 100644
 +
 +
 +/*!	Opens radeon_dcn's head-1 node "<head-0 node>_1" by path (P3 2.3) with
-+	its own accelerant image, and lights it at its preferred mode. The
++	its own accelerant image, and lights it at its largest mode. The
 +	caller holds the write lock.
 +*/
 +status_t
@@ -245,8 +218,6 @@ index 2cc739fe1a..31145c4b9b 100644
 +		output->hook(B_ACCELERANT_MODE_COUNT, NULL);
 +	get_mode_list getModeList
 +		= (get_mode_list)output->hook(B_GET_MODE_LIST, NULL);
-+	get_preferred_display_mode getPreferredMode = (get_preferred_display_mode)
-+		output->hook(B_GET_PREFERRED_DISPLAY_MODE, NULL);
 +	set_display_mode setMode
 +		= (set_display_mode)output->hook(B_SET_DISPLAY_MODE, NULL);
 +	get_frame_buffer_config getConfig = (get_frame_buffer_config)
@@ -258,16 +229,28 @@ index 2cc739fe1a..31145c4b9b 100644
 +		return B_ERROR;
 +	}
 +
-+	// shortcut: always the preferred (else the first listed) mode; a stored
-+	// configuration per output is P3.4c
-+	if (getPreferredMode == NULL || getPreferredMode(&output->mode) != B_OK) {
-+		uint32 count = getModeCount();
-+		if (count == 0)
-+			return B_ERROR;
-+		ArrayDeleter<display_mode> modes(new(nothrow) display_mode[count]);
-+		if (!modes.IsSet() || getModeList(modes.Get()) != B_OK)
-+			return B_ERROR;
-+		output->mode = modes[0];
++	// The largest listed mode, the fastest of that size (P3 decision 24).
++	// shortcut: no stored configuration per output (one Screen, one
++	// configuration); upgrade when Screen preferences can set the output
++	uint32 count = getModeCount();
++	if (count == 0)
++		return B_ERROR;
++	ArrayDeleter<display_mode> modes(new(nothrow) display_mode[count]);
++	if (!modes.IsSet() || getModeList(modes.Get()) != B_OK)
++		return B_ERROR;
++	output->mode = modes[0];
++	for (uint32 i = 1; i < count; i++) {
++		const display_mode& mode = modes[i];
++		const display_mode& best = output->mode;
++		uint32 area = (uint32)mode.virtual_width * mode.virtual_height;
++		uint32 bestArea = (uint32)best.virtual_width * best.virtual_height;
++		// refresh rates compared as pixel_clock / (h_total * v_total)
++		uint64 rate = (uint64)mode.timing.pixel_clock
++			* best.timing.h_total * best.timing.v_total;
++		uint64 bestRate = (uint64)best.timing.pixel_clock
++			* mode.timing.h_total * mode.timing.v_total;
++		if (area > bestArea || (area == bestArea && rate > bestRate))
++			output->mode = mode;
 +	}
 +
 +	status = setMode(&output->mode);
@@ -303,59 +286,31 @@ index 2cc739fe1a..31145c4b9b 100644
 +}
 +
 +
-+/*!	P3.4b sketch: a radeon_dcn hotplug generation changed the monitor (EDID,
-+	list) of this card's first output. The mode list is dropped so it is
-+	read again; telling the Desktop needs Desktop::MonitorChanged() (keep
-+	the mode if still listed, else BestFit, else preferred), which is P3.4b.
-+*/
-+status_t
-+AccelerantHWInterface::_HotplugWatcher(void* data)
-+{
-+	AccelerantHWInterface* self = (AccelerantHWInterface*)data;
-+
-+	while (atomic_get(&self->fQuitting) == 0) {
-+		status_t status = acquire_sem_etc(self->fHotplugSemaphore, 1,
-+			B_RELATIVE_TIMEOUT, 500000);
-+		if (status == B_TIMED_OUT || status == B_INTERRUPTED)
-+			continue;
-+		if (status != B_OK)
-+			break;
-+				// the driver deleted the semaphore
-+
-+		syslog(LOG_INFO, "app_server: monitor change on %s\n",
-+			self->fCardPath.String());
-+
-+		if (self->LockExclusiveAccess()) {
-+			delete[] self->fModeList;
-+			self->fModeList = NULL;
-+			self->fModeCount = 0;
-+			self->UnlockExclusiveAccess();
-+		}
-+
-+		// TODO (P3.4b): self->_NotifyScreenChanged() once the Desktop
-+		// handles a monitor change without forcing the preferred mode
-+	}
-+
-+	return B_OK;
-+}
-+
-+
  status_t
  AccelerantHWInterface::_UpdateModeList()
  {
-@@ -1014,6 +1274,11 @@ AccelerantHWInterface::SetDPMSMode(uint32 state)
+@@ -1014,7 +1213,19 @@ AccelerantHWInterface::SetDPMSMode(uint32 state)
  	if (!fAccSetDPMSMode)
  		return B_UNSUPPORTED;
  
-+	// every output follows; the first output's result is the answer
-+	// (DPMSMode() and DPMSCapabilities() report the first output only)
-+	if (fSecondOutput.IsSet() && fSecondOutput->setDPMSMode != NULL)
+-	return fAccSetDPMSMode(state);
++	// Every output follows, the first one off last and on first: radeon_dcn
++	// makes no head-1 call while head 0 sleeps. The first output's result is
++	// the answer (DPMSMode() and DPMSCapabilities() report it only).
++	bool second = fSecondOutput.IsSet() && fSecondOutput->setDPMSMode != NULL;
++	if (second && state != B_DPMS_ON)
 +		fSecondOutput->setDPMSMode(state);
 +
- 	return fAccSetDPMSMode(state);
++	status_t status = fAccSetDPMSMode(state);
++
++	if (second && state == B_DPMS_ON)
++		fSecondOutput->setDPMSMode(state);
++
++	return status;
  }
  
-@@ -1235,8 +1500,11 @@ AccelerantHWInterface::SetCursor(ServerCursor* cursor)
+ 
+@@ -1235,8 +1446,11 @@ AccelerantHWInterface::SetCursor(ServerCursor* cursor)
  		return;
  
  	bool cursorSet = false;
@@ -368,7 +323,7 @@ index 2cc739fe1a..31145c4b9b 100644
  		// Bitmap cursor
  		// TODO are x and y switched for this, too?
  		uint16 xHotSpot = (uint16)cursor->GetHotSpot().x;
-@@ -1251,7 +1519,8 @@ AccelerantHWInterface::SetCursor(ServerCursor* cursor)
+@@ -1251,7 +1465,8 @@ AccelerantHWInterface::SetCursor(ServerCursor* cursor)
  			cursor->Bits()) == B_OK;
  	}
  
@@ -378,7 +333,7 @@ index 2cc739fe1a..31145c4b9b 100644
  		// BeOS BCursor, 16x16 monochrome
  		uint8 size = cursor->CursorData()[0];
  		// CursorData()[1] is color depth (always monochrome)
-@@ -1394,6 +1663,36 @@ AccelerantHWInterface::_DrawCursor(IntRect area) const
+@@ -1394,6 +1609,36 @@ AccelerantHWInterface::_DrawCursor(IntRect area) const
  }
  
  
@@ -416,7 +371,7 @@ index 2cc739fe1a..31145c4b9b 100644
  AccelerantHWInterface::_RegionToRectParams(/*const*/ BRegion* region,
  	uint32* count) const
 diff --git a/src/servers/app/drawing/interface/local/AccelerantHWInterface.h b/src/servers/app/drawing/interface/local/AccelerantHWInterface.h
-index 7717b03f8e..f7218615d9 100644
+index 7717b03f8e..815ac262af 100644
 --- a/src/servers/app/drawing/interface/local/AccelerantHWInterface.h
 +++ b/src/servers/app/drawing/interface/local/AccelerantHWInterface.h
 @@ -15,6 +15,7 @@
@@ -435,7 +390,7 @@ index 7717b03f8e..f7218615d9 100644
  
  	virtual status_t			GetDeviceInfo(accelerant_device_info* info);
  
-@@ -90,8 +92,19 @@ protected:
+@@ -90,8 +92,18 @@ protected:
  	virtual	void				_CopyBackToFront(/*const*/ BRegion& region);
  
  	virtual	void				_DrawCursor(IntRect area) const;
@@ -450,12 +405,11 @@ index 7717b03f8e..f7218615d9 100644
 +			bool				_IsRadeonDcn() const;
 +			status_t			_AttachSecondOutput();
 +			BRect				_SpanFrame() const;
-+	static	status_t			_HotplugWatcher(void* data);
 +
  			int					_OpenGraphicsDevice(int deviceNumber);
  			bool				_RecursiveScan(const char* directory, int deviceNumber,
  									int& count, char* _path);
-@@ -175,6 +188,13 @@ private:
+@@ -175,6 +187,10 @@ private:
  	mutable	uint32				fRectParamsCount;
  	mutable	blit_params*		fBlitParams;
  	mutable	uint32				fBlitParamsCount;
@@ -463,9 +417,9 @@ index 7717b03f8e..f7218615d9 100644
 +			BString				fCardPath;
 +			ObjectDeleter<Output>
 +								fSecondOutput;
-+			sem_id				fHotplugSemaphore;
-+			thread_id			fHotplugThread;
-+			int32				fQuitting;
  };
  
  #endif // ACCELERANT_HW_INTERFACE_H
+-- 
+2.43.0
+

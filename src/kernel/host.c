@@ -124,6 +124,9 @@
  * node on, a head-0 SET other than the live mode is refused while head 1 is live (decision 12).
  * P3.3d: a hotplug relight keeps head 1's slot (decision 21, no refill); the node stays published
  * while a client holds it open, the head absent (tail sink 0), until the last close (decision 22).
+ * P3.4c: the last close of the head-1 node (a client's exit or its team's death) with head 1 lit
+ * by a node SET: the poller turns head 1 off as stream-off 1 does (head1_close_off); fail_at
+ * close-off.
  * After each: the write trace (refused writes per register) and the state.
  * /dev/misc/radeon_dcn_trace reads back every kept write (trace_read).
  *
@@ -453,6 +456,7 @@ static bool sDpms;	/* setting dpms (P3.1a, default false): the VESA DPMS ioctls 
 /* P3.2a settings: hotplug (default false: no HPD poller, the P3.1 behaviour), hpd_poll_ms (20..1000),
  * fail_at rescan (the first rescan fails before its detect) */
 static bool sHotplug, sHpdFail;
+static bool sCloseOffFail;	/* fail_at close-off (P3.4c): the first close-off fails before its stream-off */
 static uint32 sHpdPollMs = 100;
 static uint32 sHpdLinks = 3;	/* setting hotplug_links: the links the poller acts on (bit = link) */
 /* DCN_DPMS_* -> the B_DPMS_* word */
@@ -539,6 +543,8 @@ bringup_settings(void)
 			sMs.fail_dpms = f[6] == 'f' ? RDCN_FAIL_DPMS_OFF : RDCN_FAIL_DPMS_ON;
 		else if (strcmp(f, "rescan") == 0)	/* P3.2a */
 			sHpdFail = true;
+		else if (strcmp(f, "close-off") == 0)	/* P3.4c */
+			sCloseOffFail = true;
 		/* P2c 2.7: fail_at cursor, cursor-verify, cursor-move, cursor-refuse */
 		else if ((sCur.fail = strcmp(f, "cursor") == 0 ? CUR_FAIL_SET
 				: strcmp(f, "cursor-verify") == 0 ? CUR_FAIL_VERIFY
@@ -576,9 +582,10 @@ bringup_settings(void)
 	const char* hl = get_driver_parameter(set, "hotplug_links", NULL, NULL);
 	if (hl != NULL)
 		sHpdLinks = strtoul(hl, NULL, 0) & 3;
-	if (sHotplug || hp != NULL || hl != NULL || sHpdFail)
-		report("settings: hotplug %s, hpd_poll_ms %u, hotplug_links 0x%x, fail_at rescan %s\n",
-			sHotplug ? "true" : "false", sHpdPollMs, sHpdLinks, sHpdFail ? "yes" : "no");
+	if (sHotplug || hp != NULL || hl != NULL || sHpdFail || sCloseOffFail)
+		report("settings: hotplug %s, hpd_poll_ms %u, hotplug_links 0x%x, fail_at rescan %s,"
+			" fail_at close-off %s\n", sHotplug ? "true" : "false", sHpdPollMs, sHpdLinks,
+			sHpdFail ? "yes" : "no", sCloseOffFail ? "yes" : "no");
 	sHead1Node = get_driver_boolean_parameter(set, "head1_node", false, true);
 	if (modes != NULL || sMs.fail[0] != RDCN_FAIL_NONE || sMs.fail[1] != RDCN_FAIL_NONE)
 		report("settings: modes %s, fail_at modeset head 0 %u head 1 %u (1 commit, 2 verify)\n",
@@ -4240,6 +4247,7 @@ static thread_id sHpdThread = -1;
 static int32 sHpdStop, sHotplugSem = -1;
 static int32 sRepublish;	/* P3.3a: the head-1 node's publication is due (the poller rescans) */
 static int32 sHead1Opens;	/* P3.3d decision 22: open cookies of the head-1 node */
+static int32 sHead1Off;	/* P3.4c: the last node client gone after a node SET: the poller's close-off */
 
 static uint32
 hpd_sense(uint32 l)
@@ -4336,6 +4344,42 @@ hpd_rescan(uint32 l, int sense)
 	return st;
 }
 
+/*
+ * P3.4c, under the command lock: the last head-1 node client gone (its exit or its team's death)
+ * after a node SET. Head 1 lit: off as "stream-off 1" (rdcn_modeset head 1 off); a sink gone
+ * with its relight pending: the relight dropped (head 1 dark already, so no frozen picture when
+ * the sink is back). A reopened node or a dev head-1 command since: head 1 kept. B_BUSY: the
+ * machine busy, retried at the next poll
+ */
+static status_t
+head1_close_off(void)
+{
+	struct rdcn_ms_head* h = &sMs.head[1];
+	status_t st = B_OK;
+	const char* what;
+	if (atomic_get(&sHead1Opens) != 0)
+		what = "the node open again: head 1 kept";
+	else if (!sHead1App)
+		what = "a dev head-1 command since: head 1 kept";
+	else if (h->live && sCloseOffFail) {
+		sCloseOffFail = false;
+		st = B_ERROR;
+		what = "fail_at close-off (driver settings): failed before the stream-off, head 1 lit";
+	} else if (h->live) {
+		st = rdcn_modeset(&sMs, 1, NULL, 0);
+		if (st == B_BUSY)
+			return st;
+		what = h->live ? "stream-off FAILED, head 1 lit" : "stream-off, head 1 dark";
+	} else if (h->relight) {
+		h->relight = false;	/* the hotplug machine's own flag; its callers hold this lock */
+		what = "sink gone: its pending relight dropped, head 1 dark";
+	} else
+		what = h->asleep ? "head 1 asleep (DPMS off): nothing" : "head 1 dark: nothing";
+	head1_sync();
+	report("head 1 close-off: the last node client gone: %s -> %s\n", what, strerror(st));
+	return st;
+}
+
 static int32
 hpd_poller(void* unused)
 {
@@ -4366,6 +4410,13 @@ hpd_poller(void* unused)
 			cmd_unlock();
 			if (st != B_BUSY)
 				sHpd[l].acted = due;
+		}
+		/* P3.4c: head 1's lit checks read head 0 (run()), so the close-off waits for its wake */
+		if (atomic_get(&sHead1Off) != 0 && !sMs.head[0].asleep && cmd_lock()) {
+			status_t st = head1_close_off();
+			cmd_unlock();
+			if (st != B_BUSY)
+				atomic_set(&sHead1Off, 0);
 		}
 		/* P3.3a, decision 9: outside the command lock; devfs re-runs publish_devices */
 		if (atomic_get_and_set(&sRepublish, 0) != 0) {
@@ -4556,10 +4607,14 @@ static status_t
 rdcn_free(void* cookie)
 {
 	/* decision 22: the last client gone without a sink: the poller unpublishes the node (never
-	 * devfs_rescan_driver from here, inside devfs) */
-	if (cookie == GFX1_COOKIE && atomic_add(&sHead1Opens, -1) == 1 && sShared != NULL
-			&& RDCN_TAIL(sShared)->sink[1] == 0)
-		atomic_set(&sRepublish, 1);
+	 * devfs_rescan_driver from here, inside devfs). P3.4c: and after a node SET the poller's
+	 * close-off (the free hook runs on a team's death too; no DC work inside devfs's close) */
+	if (cookie == GFX1_COOKIE && atomic_add(&sHead1Opens, -1) == 1 && sShared != NULL) {
+		if (sHead1App)
+			atomic_set(&sHead1Off, 1);
+		if (RDCN_TAIL(sShared)->sink[1] == 0)
+			atomic_set(&sRepublish, 1);
+	}
 	return B_OK;
 }
 

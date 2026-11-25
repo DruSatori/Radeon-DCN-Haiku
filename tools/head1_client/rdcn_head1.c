@@ -16,7 +16,8 @@
  *   rdcn_head1 clone <info> <s>               a clone (B_CLONE_ACCELERANT) in this team
  *   rdcn_head1 both <node> <node0>            two images in one team: <node> initialized, <node0>
  *                                              cloned (read-only: no frame buffer, no cursor reset)
- * The mode run and dpms keep the current mode lit at exit (the node keeps its picture).
+ * The mode run and dpms leave the current mode lit at exit; the driver turns head 1 off at the
+ * node's last close (P3.4c), also when this client is killed.
  */
 #include <Accelerant.h>
 #include <FindDirectory.h>

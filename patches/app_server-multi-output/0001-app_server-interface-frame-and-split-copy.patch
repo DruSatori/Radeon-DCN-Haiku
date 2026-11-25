@@ -1,0 +1,118 @@
+diff --git a/src/servers/app/Screen.cpp b/src/servers/app/Screen.cpp
+index 13d283f98f..5789e458dd 100644
+--- a/src/servers/app/Screen.cpp
++++ b/src/servers/app/Screen.cpp
+@@ -227,10 +227,7 @@ Screen::SetFrame(const BRect& rect)
+ BRect
+ Screen::Frame() const
+ {
+-	display_mode mode;
+-	fHWInterface->GetMode(&mode);
+-
+-	return BRect(0, 0, mode.virtual_width - 1, mode.virtual_height - 1);
++	return fHWInterface->Frame();
+ }
+ 
+ 
+diff --git a/src/servers/app/VirtualScreen.cpp b/src/servers/app/VirtualScreen.cpp
+index 0aa82307c5..c7675ac09f 100644
+--- a/src/servers/app/VirtualScreen.cpp
++++ b/src/servers/app/VirtualScreen.cpp
+@@ -173,22 +173,18 @@ VirtualScreen::RemoveScreen(Screen* screen)
+ void
+ VirtualScreen::UpdateFrame()
+ {
+-	int32 virtualWidth = 0, virtualHeight = 0;
+-
++	// the union of the screens' frames; a multi-output interface reports
++	// the span of its outputs as its frame
++	// shortcut: screens still all start at 0,0 (one screen per desktop
++	// today), a real layout needs per-screen origins (P3.4c)
++	BRect frame;
+ 	for (int32 i = 0; i < fScreenList.CountItems(); i++) {
+-		Screen* screen = fScreenList.ItemAt(i)->screen;
+-
+-		uint16 width, height;
+-		uint32 colorSpace;
+-		float frequency;
+-		screen->GetMode(width, height, colorSpace, frequency);
+-
+-		// TODO: compute virtual size depending on the actual screen position!
+-		virtualWidth += width;
+-		virtualHeight = max_c(virtualHeight, height);
++		screen_item* item = fScreenList.ItemAt(i);
++		item->frame = item->screen->Frame();
++		frame = frame | item->frame;
+ 	}
+ 
+-	fFrame.Set(0, 0, virtualWidth - 1, virtualHeight - 1);
++	fFrame = frame;
+ }
+ 
+ 
+diff --git a/src/servers/app/drawing/HWInterface.cpp b/src/servers/app/drawing/HWInterface.cpp
+index 675116a9c6..efa673001d 100644
+--- a/src/servers/app/drawing/HWInterface.cpp
++++ b/src/servers/app/drawing/HWInterface.cpp
+@@ -115,6 +115,16 @@ HWInterface::GetMonitorInfo(monitor_info* info)
+ }
+ 
+ 
++BRect
++HWInterface::Frame()
++{
++	display_mode mode;
++	GetMode(&mode);
++
++	return BRect(0, 0, mode.virtual_width - 1, mode.virtual_height - 1);
++}
++
++
+ // #pragma mark -
+ 
+ 
+@@ -663,8 +673,14 @@ void
+ HWInterface::_CopyToFront(uint8* src, uint32 srcBPR, int32 x, int32 y,
+ 	int32 right, int32 bottom) const
+ {
+-	RenderingBuffer* frontBuffer = FrontBuffer();
++	_CopyToBuffer(FrontBuffer(), src, srcBPR, x, y, right, bottom);
++}
++
+ 
++void
++HWInterface::_CopyToBuffer(RenderingBuffer* frontBuffer, uint8* src,
++	uint32 srcBPR, int32 x, int32 y, int32 right, int32 bottom) const
++{
+ 	uint8* dst = (uint8*)frontBuffer->Bits();
+ 	uint32 dstBPR = frontBuffer->BytesPerRow();
+ 
+diff --git a/src/servers/app/drawing/HWInterface.h b/src/servers/app/drawing/HWInterface.h
+index b0165124ee..91459f3b7d 100644
+--- a/src/servers/app/drawing/HWInterface.h
++++ b/src/servers/app/drawing/HWInterface.h
+@@ -109,6 +109,9 @@ public:
+ 	// screen mode stuff
+ 	virtual	status_t			SetMode(const display_mode& mode) = 0;
+ 	virtual	void				GetMode(display_mode* mode) = 0;
++	// The area the interface shows, in desktop coordinates: the mode's
++	// size, or the span of all outputs of a multi-output interface
++	virtual	BRect				Frame();
+ 
+ 	virtual status_t			GetDeviceInfo(accelerant_device_info* info) = 0;
+ 	virtual status_t			GetModeList(display_mode** _modeList,
+@@ -221,8 +224,12 @@ protected:
+ 	// implement this in derived classes
+ 	virtual	void				_DrawCursor(IntRect area) const;
+ 
+-	// does the actual transfer and handles color space conversion
+-			void				_CopyToFront(uint8* src, uint32 srcBPR, int32 x,
++	// does the actual transfer and handles color space conversion;
++	// virtual so an interface with several outputs can split the area
++	virtual	void				_CopyToFront(uint8* src, uint32 srcBPR, int32 x,
++									int32 y, int32 right, int32 bottom) const;
++			void				_CopyToBuffer(RenderingBuffer* frontBuffer,
++									uint8* src, uint32 srcBPR, int32 x,
+ 									int32 y, int32 right, int32 bottom) const;
+ 
+ 			IntRect				_CursorFrame() const;

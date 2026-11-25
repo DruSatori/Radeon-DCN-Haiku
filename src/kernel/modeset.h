@@ -62,6 +62,10 @@ struct rdcn_ms_head {
 				 * is then ahead of the hardware); head 0 only; zero after a stream-off */
 	uint32 dpms;		/* DCN_DPMS_*: the last request, what B_DPMS_MODE reports (P3.1a) */
 	bool asleep;		/* a DPMS off turned the lit head off: mode and surf kept for the ON */
+	/* P3.2a hotplug: the sink left while the head was awake and is not back; head 1: the hotplug
+	 * turned it off, its mode is relit when a sink lists it again; the head's mode is not in the
+	 * current sink's list */
+	bool gone, relight, lost;
 };
 
 struct rdcn_ms {
@@ -114,6 +118,48 @@ status_t rdcn_ms_set(struct rdcn_ms* ms, const struct rdcn_sink* k, const dcn_mo
 enum { RDCN_GOP_ADOPT, RDCN_GOP_REBUILD, RDCN_GOP_FAIL };
 int rdcn_gop_plan(const dcn_mode* m, const dcn_surface* gop, uint32 fbw, uint32 fbh,
 	uint32 fbpitch, dcn_surface* out);
+/*
+ * P3.2a hotplug (docs/AMDGPU-P3-PLAN.md 2.2, decisions 5-6, R4, R17). A debounced sense: one sample
+ * per poll, RDCN_HPD_SAMPLES equal ones change it (true: it changed). due: the sense a rescan acts
+ * on now, -1 none (unchanged since the last one acted, or a drop while the head sleeps: R4)
+ */
+enum { RDCN_HPD_SAMPLES = 3 };
+struct rdcn_hpd {
+	uint8 sample, run, stable, acted;
+};
+bool rdcn_hpd_sample(struct rdcn_hpd* p, bool sense);
+int rdcn_hpd_due(const struct rdcn_hpd* p, bool asleep);
+/* hpd force: DC_HPDn_INT_STATUS (n < 6) as DC reads it, SENSE and SENSE_DELAYED forced by the masks
+ * (bit n: HPD instance n); every other register v unchanged */
+#define RDCN_HPD_STATUS	0x14f50	/* HPD0_DC_HPD_INT_STATUS, byte offset; instance stride 0x20 */
+static inline uint32
+rdcn_hpd_override(uint32 dword, uint32 v, uint32 on, uint32 off)
+{
+	uint32 d = dword - RDCN_HPD_STATUS / 4, n = d / 8, bits = 1u << 1 | 1u << 4;
+	if (dword < RDCN_HPD_STATUS / 4 || d % 8 != 0 || n >= 6)
+		return v;
+	return on >> n & 1 ? v | bits : off >> n & 1 ? v & ~bits : v;
+}
+/* R17: head 1 only on an HDMI or DVI link (DC programs TMDS); the first link after head0 with a
+ * sink that is one, ~0u none */
+static inline bool
+rdcn_tmds_link(uint32 kind)
+{
+	return kind == DCN_CONN_HDMI || kind == DCN_CONN_DVI;
+}
+uint32 rdcn_head1_pick(const uint32* kind, const bool* sink, uint32 n, uint32 head0);
+uint32 rdcn_edid_hash(const uint8* e, size_t len);	/* 0: no EDID */
+/* m is in the list (policy) of EDID e and in its range */
+bool rdcn_hp_listed(const uint8* e, size_t len, int policy, const dcn_mode* m);
+/*
+ * a rescanned change of head's sink (decision 6). Gone: head 1 live -> stream-off, relit later;
+ * head 0 untouched (keeps scanning). Back (or a changed EDID, changed): the head's mode listed by
+ * the new sink -> relit (head 1 the hotplug turned off; head 0 a FORCE modeset, not while head 1 is
+ * live: P3.3c), never another mode; not listed: lost. A sleeping head stays off (its ON uses the
+ * remembered mode) unless an ON came while it was gone. B_BUSY: retry later (the machine busy,
+ * head 0 asleep for a head-1 action)
+ */
+status_t rdcn_ms_hotplug(struct rdcn_ms* ms, int head, bool present, bool changed, bool listed);
 /* the machine with fake steps and the slot allocator (no GPU access); true: pass */
 bool rdcn_ms_selftest(void (*log)(const char* fmt, ...));
 

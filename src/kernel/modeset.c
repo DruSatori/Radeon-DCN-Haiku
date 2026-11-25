@@ -211,6 +211,7 @@ run(struct rdcn_ms* ms, int head, const dcn_mode* m, uint32 flags)
 	if (m != NULL) {
 		h->mode = *m;
 		h->surf = s;
+		h->lost = false;	/* P3.2a: a mode run is one the sink takes */
 	}
 	if (head == 0 && m != NULL) {
 		o->publish(ms->ctx, 0, m, &s);
@@ -267,7 +268,8 @@ dpms(struct rdcn_ms* ms, int head, uint32 d, uint32 flags)
 		}
 		return st;
 	}
-	if (!h->asleep) {	/* on already (app_server's start, V Desktop.cpp:528), or head 1 dark */
+	if (!h->asleep || h->gone) {	/* on already (app_server's start, V Desktop.cpp:528), head 1
+					 * dark, or (P3.2a) no sink: relit when it is back */
 		h->dpms = DCN_DPMS_ON;
 		return B_OK;
 	}
@@ -356,6 +358,108 @@ rdcn_ms_set(struct rdcn_ms* ms, const struct rdcn_sink* k, const dcn_mode* l, ui
 	if (n != 0 && (m = rdcn_list_match(l, n, m)) == NULL)
 		return B_BAD_VALUE;
 	return rdcn_mode_fits(k, m) ? rdcn_modeset(ms, 0, m, 0) : B_BAD_VALUE;
+}
+
+bool
+rdcn_hpd_sample(struct rdcn_hpd* p, bool sense)
+{
+	p->run = sense != p->sample ? 1 : p->run < RDCN_HPD_SAMPLES ? p->run + 1 : p->run;
+	p->sample = sense;
+	if (p->run < RDCN_HPD_SAMPLES || p->stable == sense)
+		return false;
+	p->stable = sense;
+	return true;
+}
+
+int
+rdcn_hpd_due(const struct rdcn_hpd* p, bool asleep)
+{
+	/* R4: a sink may drop HPD while it sleeps; a drop is acted on only once the head is awake */
+	return p->stable == p->acted || (asleep && !p->stable) ? -1 : p->stable;
+}
+
+uint32
+rdcn_head1_pick(const uint32* kind, const bool* sink, uint32 n, uint32 head0)
+{
+	for (uint32 i = 0; i < n; i++)
+		if (i != head0 && sink[i] && rdcn_tmds_link(kind[i]))
+			return i;
+	return ~0u;
+}
+
+uint32
+rdcn_edid_hash(const uint8* e, size_t len)
+{
+	uint32 h = 2166136261u;	/* FNV-1a, the length folded in */
+	for (size_t i = 0; i < len; i++)
+		h = (h ^ e[i]) * 16777619u;
+	return len == 0 ? 0 : (h ^ (uint32)len) | 1;
+}
+
+bool
+rdcn_hp_listed(const uint8* e, size_t len, int policy, const dcn_mode* m)
+{
+	static dcn_mode l[RDCN_LIST_MAX];	/* 2.5 KiB off the kernel stack; callers hold the command lock */
+	struct rdcn_sink k;
+	uint32 n = rdcn_edid_list(e, len, policy, &k, l, RDCN_LIST_MAX);
+	return rdcn_list_match(l, n, m) != NULL;
+}
+
+static status_t
+hotplug(struct rdcn_ms* ms, int head, bool present, bool changed, bool listed)
+{
+	struct rdcn_ms_head* h = &ms->head[head];
+	if (ms->state == RDCN_MS_DOWN)
+		return B_NO_INIT;
+	/* head 1's lit checks read head 0, so no head-1 call while head 0 sleeps (as run()) */
+	bool wait = head == 1 && ms->head[0].asleep;
+	if (!present) {
+		if (head == 1 && h->live && wait)
+			return B_BUSY;
+		h->gone = true;
+		if (head == 0 || !h->live)
+			return B_OK;
+		status_t st = run(ms, 1, NULL, 0);
+		h->relight = st == B_OK;
+		return st;
+	}
+	if (!h->gone && !changed)
+		return B_OK;	/* the same sink back within a sleep (R4) or a repeated rescan */
+	if (wait && listed && h->relight)
+		return B_BUSY;
+	h->gone = false;
+	h->lost = !listed && (head == 0 || h->live || h->relight);
+	if (!listed)
+		return B_OK;	/* no relight on a new geometry: app_server picks from the new list */
+	if (h->asleep)	/* an ON while it was gone is due now; else it stays off */
+		return h->dpms == DCN_DPMS_ON ? dpms(ms, head, DCN_DPMS_ON, 0) : B_OK;
+	if (head == 1) {
+		if (!h->relight || h->dpms != DCN_DPMS_ON)
+			return B_OK;
+		dcn_mode m = h->mode;
+		status_t st = run(ms, 1, &m, 0);
+		h->relight = st != B_OK && !h->stuck;
+		return st;
+	}
+	/* P3.1b's hazard: a head-0 commit with head 1 lit at its timing timing-syncs head 1 (P3.3c) */
+	if (ms->head[1].live) {
+		ms->ops->log("hotplug: head 0 relight skipped: head 1 is live (P3.3c); the mode kept\n");
+		return B_OK;
+	}
+	dcn_mode m = h->mode;
+	return run(ms, 0, &m, RDCN_MS_FORCE);
+}
+
+status_t
+rdcn_ms_hotplug(struct rdcn_ms* ms, int head, bool present, bool changed, bool listed)
+{
+	if (head < 0 || head >= RDCN_HEADS)
+		return B_BAD_INDEX;
+	if (__atomic_exchange_n(&ms->busy, 1, __ATOMIC_ACQUIRE) != 0)
+		return B_BUSY;
+	status_t st = hotplug(ms, head, present, changed, listed);
+	__atomic_store_n(&ms->busy, 0, __ATOMIC_RELEASE);
+	return st;
 }
 
 /*
@@ -494,6 +598,32 @@ dpms_case(struct rdcn_ms* ms, int head, uint32 d, uint32 flags, uint32 mask, sta
 	sFake.feMask = 0;
 	status_t st = rdcn_ms_dpms(ms, head, d, flags);
 	return st == want && strcmp(sFake.seq, seq) == 0 && ms->state == state && ms->busy == 0;
+}
+
+/* one hotplug call, as fake_case */
+static bool
+hp_case(struct rdcn_ms* ms, int head, bool present, bool changed, bool listed, uint32 mask,
+	status_t want, const char* seq)
+{
+	memset(sFake.seq, 0, sizeof(sFake.seq));
+	sFake.ms = ms;
+	sFake.n = 0;
+	sFake.failMask = mask;
+	sFake.feMask = 0;
+	status_t st = rdcn_ms_hotplug(ms, head, present, changed, listed);
+	return st == want && strcmp(sFake.seq, seq) == 0 && ms->busy == 0;
+}
+
+/* the debounce: feed samples (a string of 0/1), the changes seen as a string of 0/1 */
+static bool
+hpd_feed(struct rdcn_hpd* p, const char* in, const char* want)
+{
+	char got[32] = "";
+	size_t k = 0;
+	for (; *in != '\0'; in++)
+		if (rdcn_hpd_sample(p, *in == '1') && k < sizeof(got) - 1)
+			got[k++] = '0' + p->stable;
+	return strcmp(got, want) == 0;
 }
 
 /* head 0 on at m (published) on the GOP surface, not asleep, the word ON */
@@ -937,11 +1067,105 @@ rdcn_ms_selftest(void (*log)(const char* fmt, ...))
 		&& ms.head[1].stuck && !ms.head[1].live && ms.head[0].live && !ms.head[0].stuck);
 	CASE(dpms_case(&ms, 1, DCN_DPMS_ON, 0, 0, B_NOT_ALLOWED, "", RDCN_MS_UP));
 	CASE(dpms_case(&ms, 0, DCN_DPMS_OFF, 0, 0, B_OK, "cy", RDCN_MS_UP));
+	/* P3.2a debounce (decision 5): 3 equal samples; flaps shorter than that are no event */
+	struct rdcn_hpd p = { 1, RDCN_HPD_SAMPLES, 1, 1 };
+	CASE(hpd_feed(&p, "00", "") && p.stable == 1 && hpd_feed(&p, "0", "0"));
+	CASE(hpd_feed(&p, "1010101001100", "") && p.stable == 0);
+	CASE(hpd_feed(&p, "111000111", "101") && p.stable == 1);
+	/* R4: a drop while asleep is not due; awake it is; back up before the wake: nothing due */
+	p = (struct rdcn_hpd){ 0, RDCN_HPD_SAMPLES, 0, 1 };
+	CASE(rdcn_hpd_due(&p, true) == -1 && rdcn_hpd_due(&p, false) == 0);
+	p.stable = 1;
+	CASE(rdcn_hpd_due(&p, true) == -1 && rdcn_hpd_due(&p, false) == -1);
+	p.acted = 0;	/* a rise while asleep is due (the list; the head stays off) */
+	CASE(rdcn_hpd_due(&p, true) == 1);
+	/* R17: head 1 only on an HDMI/DVI link; a DP sink (USB-C, links 2-3) never */
+	{
+		uint32 kind[5] = { DCN_CONN_HDMI, DCN_CONN_HDMI, DCN_CONN_DP, DCN_CONN_DP, DCN_CONN_DVI };
+		bool sink[5] = { true, false, true, true, false };
+		CASE(rdcn_head1_pick(kind, sink, 5, 0) == ~0u);
+		sink[4] = true;
+		CASE(rdcn_head1_pick(kind, sink, 5, 0) == 4);
+		sink[1] = true;
+		CASE(rdcn_head1_pick(kind, sink, 5, 0) == 1 && rdcn_head1_pick(kind, sink, 5, 1) == 0);
+		CASE(rdcn_hpd_override(RDCN_HPD_STATUS / 4 + 8, 0x0, 2, 0) == 0x12
+			&& rdcn_hpd_override(RDCN_HPD_STATUS / 4 + 8, 0x13, 0, 2) == 0x1
+			&& rdcn_hpd_override(RDCN_HPD_STATUS / 4, 0x13, 0, 2) == 0x13
+			&& rdcn_hpd_override(RDCN_HPD_STATUS / 4 + 9, 0x13, 0, 2) == 0x13
+			&& rdcn_hpd_override(RDCN_HPD_STATUS / 4 + 48, 0, ~0u, 0) == 0);
+	}
+	CASE(rdcn_edid_hash(NULL, 0) == 0 && rdcn_edid_hash((const uint8*)"ab", 2) != 0
+		&& rdcn_edid_hash((const uint8*)"ab", 2) != rdcn_edid_hash((const uint8*)"ba", 2));
+	/* P3.2a policy (decision 6): head 1 gone -> stream-off, back listed -> the same mode relit */
+	fake_reset(&ms, true);
+	ms.real = kOff;
+	CASE(fake_case(&ms, 1, &kX, 0, 0, B_OK, "VFCY", RDCN_MS_UP));
+	CASE(hp_case(&ms, 1, false, false, false, 0, B_OK, "cy") && !ms.head[1].live
+		&& ms.head[1].gone && ms.head[1].relight);
+	CASE(hp_case(&ms, 1, false, false, false, 0, B_OK, "") && ms.head[1].gone);	/* again: no-op */
+	CASE(hp_case(&ms, 1, true, true, false, 0, B_OK, "") && ms.head[1].lost && !ms.head[1].live
+		&& ms.head[1].relight);	/* a sink without the mode: no new geometry */
+	CASE(hp_case(&ms, 1, false, false, false, 0, B_OK, "") && ms.head[1].relight);
+	CASE(hp_case(&ms, 1, true, false, true, 0, B_OK, "VFCY") && ms.head[1].live
+		&& same_timing(&ms.head[1].mode, &kX) && !ms.head[1].relight && !ms.head[1].gone
+		&& !ms.head[1].lost);
+	CASE(hp_case(&ms, 1, true, false, true, 0, B_OK, ""));	/* the same sink: nothing */
+	/* a failed relight: the machine's revert, the relight kept for the next connect */
+	CASE(hp_case(&ms, 1, false, false, false, 0, B_OK, "cy"));
+	CASE(hp_case(&ms, 1, true, false, true, 1u << 2, B_ERROR, "VFCRr") && !ms.head[1].live
+		&& !ms.head[1].stuck && ms.head[1].relight);
+	/* head 1 while head 0 sleeps: retried (B_BUSY), nothing run; a second caller B_BUSY */
+	fake_reset(&ms, true);
+	ms.real = kOff;
+	CASE(fake_case(&ms, 1, &kX, 0, 0, B_OK, "VFCY", RDCN_MS_UP));
+	ms.head[0].asleep = true;
+	CASE(hp_case(&ms, 1, false, false, false, 0, B_BUSY, "") && ms.head[1].live
+		&& !ms.head[1].gone);
+	ms.head[0].asleep = false;
+	ms.busy = 1;
+	CASE(rdcn_ms_hotplug(&ms, 1, false, false, false) == B_BUSY && ms.head[1].live);
+	ms.busy = 0;
+	/* head 0 gone: hardware untouched; back listed: FORCE of the same mode (DC's timing kept: the
+	 * front end); back unlisted: lost, nothing run; not while head 1 is live */
+	fake_reset(&ms, true);
+	ms.real = kOff;
+	CASE(hp_case(&ms, 0, false, false, false, 0, B_OK, "") && ms.head[0].live && ms.head[0].gone);
+	CASE(hp_case(&ms, 0, true, false, true, 0, B_OK, "VFCYP") && sFake.feMask == 1u << 2
+		&& dpms_lit(&ms, &kNative) && !ms.head[0].gone);
+	CASE(hp_case(&ms, 0, true, true, false, 0, B_OK, "") && ms.head[0].lost && ms.head[0].live);
+	CASE(fake_case(&ms, 0, &kNative, RDCN_MS_FORCE, 0, B_OK, "VFCYP", RDCN_MS_UP)
+		&& !ms.head[0].lost);	/* a mode run clears lost */
+	CASE(fake_case(&ms, 1, &kX, 0, 0, B_OK, "VFCY", RDCN_MS_UP));
+	CASE(hp_case(&ms, 0, false, false, false, 0, B_OK, ""));
+	CASE(hp_case(&ms, 0, true, true, true, 0, B_OK, "") && ms.head[1].live && !ms.head[0].gone);
+	/* R4 and DPMS: the same sink back while asleep (no event acted while it slept): nothing; a
+	 * rise while asleep updates the flags, the head stays off; an ON while gone writes nothing
+	 * and the reconnect runs it */
+	fake_reset(&ms, true);
+	ms.real = kOff;
+	CASE(dpms_case(&ms, 0, DCN_DPMS_OFF, 0, 0, B_OK, "cy", RDCN_MS_UP));
+	CASE(hp_case(&ms, 0, true, false, true, 0, B_OK, "") && ms.head[0].asleep);
+	CASE(hp_case(&ms, 0, true, true, true, 0, B_OK, "") && ms.head[0].asleep
+		&& ms.head[0].dpms == DCN_DPMS_OFF);
+	fake_reset(&ms, true);
+	ms.real = kOff;
+	CASE(hp_case(&ms, 0, false, false, false, 0, B_OK, ""));
+	CASE(dpms_case(&ms, 0, DCN_DPMS_OFF, 0, 0, B_OK, "cy", RDCN_MS_UP) && ms.head[0].asleep);
+	CASE(dpms_case(&ms, 0, DCN_DPMS_ON, 0, 0, B_OK, "", RDCN_MS_UP) && ms.head[0].asleep
+		&& ms.head[0].dpms == DCN_DPMS_ON);
+	CASE(hp_case(&ms, 0, true, false, true, 0, B_OK, "VFCYP") && dpms_lit(&ms, &kNative)
+		&& sFake.feMask == 0);
+	/* the machine DEAD: flags only, nothing run */
+	fake_reset(&ms, true);
+	ms.state = RDCN_MS_DEAD;
+	CASE(hp_case(&ms, 0, false, false, false, 0, B_OK, "") && hp_case(&ms, 0, true, false, true, 0,
+		B_NOT_ALLOWED, ""));
 #undef CASE
 	log("selftest: modeset machine (fake steps: gates, dry plan, success, a failure at every"
 		" step, revert, DEAD, head-1 stuck, B_BUSY, fail_at, negatives, head 0 native geometry,"
 		" frontend by DC's mode, revert rule, revert to the previous mode, SET no-op, cursor"
-		" quiesce/rearm, DPMS off/on, failed ON retry at native, DEAD) and"
+		" quiesce/rearm, DPMS off/on, failed ON retry at native, DEAD; P3.2a debounce, R4, R17,"
+		" hpd force, hotplug policy) and"
 		" surfaces GOP/head 1:"
 		" %u cases, wrong %u: %s\n", n, bad, bad == 0 ? "PASS" : "FAIL");
 	return bad == 0;

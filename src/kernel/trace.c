@@ -10,6 +10,7 @@
 #include "host.h"
 #include "gate_modeset.h"
 #include "gate_cursor.h"
+#include "modeset.h"
 #include "rdcn_cursor.h"
 
 #include <stdio.h>
@@ -462,6 +463,33 @@ static const struct { uint32 first, last; } kDdcAllowed[] = {
 	{ 0x17774, 0x17774 },	/* DC_GPIO_AUX_CTRL_5 */
 };
 
+static bool
+ddc_allowed(uint32 dword, uint32 v)
+{
+	for (size_t i = 0; i < sizeof(kDdcAllowed) / sizeof(kDdcAllowed[0]); i++)
+		if (dword >= kDdcAllowed[i].first / 4 && dword <= kDdcAllowed[i].last / 4)
+			return true;
+	/*
+	 * DIO_MEM_PWR_CTRL (0x1ede, seg2): dce_i2c_hw setup_engine clears
+	 * I2C_LIGHT_SLEEP_FORCE (bit 0; dcn31_init_hw set it) and
+	 * release_engine sets it again. Only that bit may change; the
+	 * other DIO memory power fields must stay 0 (their value after
+	 * hwinit, P1c.3 first run: old 0x00000001).
+	 */
+	return dword == 0x14e78 / 4 && (v & ~1u) == 0;
+}
+
+/* P3.2a hpd force: bit n of on/off forces HPD instance n's sense as DC reads it */
+static uint32 sHpdOn, sHpdOff;
+
+void
+trace_hpd_force(uint32 inst, int how)
+{
+	sHpdOn = (sHpdOn & ~(1u << inst)) | (how > 0 ? 1u << inst : 0);
+	sHpdOff = (sHpdOff & ~(1u << inst)) | (how == 0 ? 1u << inst : 0);
+}
+
+
 static const char*
 denied(uint32 dword)
 {
@@ -517,6 +545,13 @@ host_rd32(void* hp, uint32 dword)
 	return cp_read(h, dword);
 }
 
+/* DC's reads (dcn_host_ops.rd32) and the HPD poller's: hpd force overrides only the sense bits */
+uint32
+host_dc_rd32(void* hp, uint32 dword)
+{
+	return rdcn_hpd_override(dword, host_rd32(hp, dword), sHpdOn, sHpdOff);
+}
+
 static bool
 smu_allowed(uint32 msg)
 {
@@ -551,18 +586,10 @@ allowed(struct host* h, uint32 dword, uint32 v)
 					return true;
 			return false;
 		case GATE_DDC:
-			for (size_t i = 0; i < sizeof(kDdcAllowed) / sizeof(kDdcAllowed[0]); i++)
-				if (dword >= kDdcAllowed[i].first / 4 && dword <= kDdcAllowed[i].last / 4)
-					return true;
-			/*
-			 * DIO_MEM_PWR_CTRL (0x1ede, seg2): dce_i2c_hw setup_engine clears
-			 * I2C_LIGHT_SLEEP_FORCE (bit 0; dcn31_init_hw set it) and
-			 * release_engine sets it again. Only that bit may change; the
-			 * other DIO memory power fields must stay 0 (their value after
-			 * hwinit, P1c.3 first run: old 0x00000001).
-			 */
+			if (ddc_allowed(dword, v))
+				return true;
 			if (dword == 0x14e78 / 4)
-				return (v & ~1u) == 0;
+				return false;
 			if (denied(dword) != NULL) {
 				sDenyHits++;
 				report("DENY LIST HIT: [0x%05x] <- 0x%08x (%s); refused\n", dword * 4, v,
@@ -984,6 +1011,29 @@ trace_modeset_report(uint32 from, uint32 to, const char* s)
 		r.count[GM_TRIGGER], r.count[GM_BUDGET], r.count[GM_SHARED], r.count[GM_SMU],
 		r.count[GM_DMUB], r.count[GM_REFUSED], sDmubSent, sDmubRefused);
 	return r.count[GM_REFUSED] == 0 && sDmubRefused == 0;
+}
+
+/* P3.2a plan-detect: a dry detect's writes [from, to) classified as GATE_DDC would; the count outside */
+uint32
+trace_ddc_report(uint32 from, uint32 to, const char* s)
+{
+	uint32 out = 0;
+	if (sTrace == NULL)
+		return 0;
+	if (to - from > TRACE_ENTRIES)
+		from = to - TRACE_ENTRIES;
+	for (uint32 q = from; q != to; q++) {
+		const struct trace_entry* e = &sTrace[q % TRACE_ENTRIES];
+		if (ddc_allowed(e->dword, e->value))
+			continue;
+		out++;
+		report("%s: seq %u [0x%05x] 0x%08x -> 0x%08x (%s) OUTSIDE GATE_DDC%s\n", s, e->seq,
+			e->dword * 4, e->old, e->value, e->who != NULL ? e->who : "?",
+			denied(e->dword) != NULL ? ", deny list" : "");
+	}
+	report("%s as GATE_DDC: %u writes, %u outside kDdcAllowed (DMUB and SMU mailboxes included)\n",
+		s, to - from, out);
+	return out;
 }
 
 /*

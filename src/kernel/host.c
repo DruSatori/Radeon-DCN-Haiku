@@ -108,6 +108,12 @@
  * dpms-off|dpms-on. P3.1b: the poweroff scope frozen from the dry plans
  * (docs/trace/p3-dpms-*-plan.txt), a real head-0 off allowed (RDCN_REAL_HEAD0_OFF)
  * except while head 1 is live (its ON would timing-sync head 1: P3.3c).
+ * P3.2a (docs/AMDGPU-P3-PLAN.md 2.2): behind the setting hotplug (default false: no thread), an HPD
+ * poller on the HDMI/DVI links (hpd_poll_ms, 3 equal samples), a due change rescanned (detect under
+ * GATE_DDC, EDID hash) and handed to rdcn_ms_hotplug (decision 6), the head-0 list, the tail and
+ * RDCN_GET_HOTPLUG_SEM's semaphore updated; a drop while the head sleeps waits for its wake (R4);
+ * fail_at rescan. Head 1 only on an HDMI/DVI link (R17). Dev commands hpd force <link>
+ * on|off|auto (DC's and the poller's sense read) and plan-detect <link> (GATE_PLAN, P3.2b).
  * After each: the write trace (refused writes per register) and the state.
  * /dev/misc/radeon_dcn_trace reads back every kept write (trace_read).
  *
@@ -426,6 +432,10 @@ static struct rdcn_ms sMs;
 static const char* const kModes[] = { "native", "edid", "standard" };
 static int sModes = RDCN_LIST_DEFAULT;	/* setting modes: the policy of the accelerant's list */
 static bool sDpms;	/* setting dpms (P3.1a, default false): the VESA DPMS ioctls and hooks */
+/* P3.2a settings: hotplug (default false: no HPD poller, the P3.1 behaviour), hpd_poll_ms (20..1000),
+ * fail_at rescan (the first rescan fails before its detect) */
+static bool sHotplug, sHpdFail;
+static uint32 sHpdPollMs = 100;
 /* DCN_DPMS_* -> the B_DPMS_* word */
 static const uint32 kDpmsWord[] = { B_DPMS_ON, B_DPMS_STAND_BY, B_DPMS_SUSPEND, B_DPMS_OFF };
 /*
@@ -507,6 +517,8 @@ bringup_settings(void)
 			sMs.fail[h] = *r == '\0' ? RDCN_FAIL_COMMIT : RDCN_FAIL_VERIFY;
 		else if (strcmp(f, "dpms-off") == 0 || strcmp(f, "dpms-on") == 0)	/* P3.1a */
 			sMs.fail_dpms = f[6] == 'f' ? RDCN_FAIL_DPMS_OFF : RDCN_FAIL_DPMS_ON;
+		else if (strcmp(f, "rescan") == 0)	/* P3.2a */
+			sHpdFail = true;
 		/* P2c 2.7: fail_at cursor, cursor-verify, cursor-move, cursor-refuse */
 		else if ((sCur.fail = strcmp(f, "cursor") == 0 ? CUR_FAIL_SET
 				: strcmp(f, "cursor-verify") == 0 ? CUR_FAIL_VERIFY
@@ -535,6 +547,15 @@ bringup_settings(void)
 	if (sDpms || sMs.fail_dpms != RDCN_FAIL_NONE)
 		report("settings: dpms %s, fail_at dpms %u (1 off, 2 on)\n", sDpms ? "true" : "false",
 			sMs.fail_dpms);
+	sHotplug = get_driver_boolean_parameter(set, "hotplug", false, true);
+	const char* hp = get_driver_parameter(set, "hpd_poll_ms", NULL, NULL);
+	if (hp != NULL) {
+		unsigned long ms = strtoul(hp, NULL, 10);
+		sHpdPollMs = ms < 20 ? 20 : ms > 1000 ? 1000 : ms;
+	}
+	if (sHotplug || hp != NULL || sHpdFail)
+		report("settings: hotplug %s, hpd_poll_ms %u, fail_at rescan %s\n", sHotplug ? "true"
+			: "false", sHpdPollMs, sHpdFail ? "yes" : "no");
 	if (modes != NULL || sMs.fail[0] != RDCN_FAIL_NONE || sMs.fail[1] != RDCN_FAIL_NONE)
 		report("settings: modes %s, fail_at modeset head 0 %u head 1 %u (1 commit, 2 verify)\n",
 			kModes[sModes], sMs.fail[0], sMs.fail[1]);
@@ -755,7 +776,7 @@ init_driver(void)
 	probe_connectors();
 
 	gHost.ops = (dcn_host_ops){
-		.rd32 = host_rd32,
+		.rd32 = host_dc_rd32,	/* P3.2a: hpd force overrides DC's sense read */
 		.wr32 = host_wr32,
 		.carve_alloc = host_carve_alloc,
 		.carve_free = host_carve_free,
@@ -1864,6 +1885,7 @@ bringup_step(struct bringup* b, int i, bool fail)
 }
 
 static void ms_up(void);
+static void hpd_start(void);
 
 static status_t
 rdcn_bringup(struct bringup* b)
@@ -1882,6 +1904,8 @@ rdcn_bringup(struct bringup* b)
 				atomic_set(&b->state, BU_FAILED);
 			}
 		}
+		if (st == B_OK && sHotplug)
+			hpd_start();
 	}
 	if (first && st != B_BUSY)
 		report("%s: %s (%s) after %lld us; worker stack high water %u; writes done %u"
@@ -2974,19 +2998,33 @@ ms_up(void)
 	struct rdcn_tail* t = RDCN_TAIL(sShared);
 	t->version = RDCN_TAIL_VERSION;
 	t->dpms[0] = t->dpms[1] = B_DPMS_ON;
+	t->sink[0] = 1;	/* P3.2a: head 1's is the poller's (hpd_start) */
 	sShared->dpms_capabilities = sDpms && sDmubRefused == 0
 		? B_DPMS_ON | B_DPMS_STAND_BY | B_DPMS_SUSPEND | B_DPMS_OFF : 0;
 }
 
-/* the head's link and EDID; head 1 is the first other link with a sink */
+static uint32
+link_kind(uint32 i)
+{
+	dcn_connector_info ci;
+	return kBackends[0]->connector_info(sBackend, i, &ci) == B_OK ? ci.kind : DCN_CONN_UNKNOWN;
+}
+
+/* the head's link and EDID; head 1 is the first other HDMI/DVI link with a sink (R17: the machine
+ * programs TMDS, so a DP sink on links 2-3, USB-C, is never head 1) */
 static bool
 head_edid(int head, uint8* e, size_t* len)
 {
-	uint32 n = kBackends[0]->connector_count(sBackend);
-	for (uint32 i = 0; head == 1 && sHeadConn[1] == ~0u && i < n; i++) {
-		size_t l = *len;
-		if (i != sLive.conn && kBackends[0]->read_edid(sBackend, i, e, &l) == B_OK)
-			sHeadConn[1] = i;
+	uint32 n = kBackends[0]->connector_count(sBackend), kind[16];
+	bool sink[16];
+	if (head == 1 && sHeadConn[1] == ~0u) {
+		n = n < 16 ? n : 16;
+		for (uint32 i = 0; i < n; i++) {
+			size_t l = *len;
+			kind[i] = link_kind(i);
+			sink[i] = kBackends[0]->read_edid(sBackend, i, e, &l) == B_OK;
+		}
+		sHeadConn[1] = rdcn_head1_pick(kind, sink, n, sLive.conn);
 	}
 	return sHeadConn[head] != ~0u && kBackends[0]->read_edid(sBackend, sHeadConn[head], e, len) == B_OK;
 }
@@ -4045,9 +4083,266 @@ modes_build(void)
 	return B_OK;
 }
 
+/*
+ * P3.2a hotplug (docs/AMDGPU-P3-PLAN.md 2.2, decisions 5-7, R4, R17). A thread reads the HPD sense
+ * of the HDMI/DVI links every hpd_poll_ms (reads only), debounced (rdcn_hpd_sample). A due change
+ * (rdcn_hpd_due: a drop while the head sleeps waits for its wake) is rescanned under the command
+ * lock and the machine: detect under GATE_DDC, the EDID compared by hash, rdcn_ms_hotplug, then on
+ * a change the head-0 list rebuilt, the tail (generation, sink, lost) and the hotplug semaphore.
+ * The lock or the machine busy, or head 1's change while head 0 sleeps: retried at the next poll.
+ * shortcut: HPD instance = link index, true for the HDMI links 0-1 of this VBIOS (links 2-3 are
+ * HPD2 and HPD4); P3.2f maps the DP links when it polls them
+ */
+#define HPD_LINKS	2
+static struct rdcn_hpd sHpd[HPD_LINKS];
+static bool sHpdPolled[HPD_LINKS];
+static uint32 sHpdHash[HPD_LINKS];	/* the last sink's EDID hash on the link, 0: none yet */
+static thread_id sHpdThread = -1;
+static int32 sHpdStop, sHotplugSem = -1;
+
+static uint32
+hpd_sense(uint32 l)
+{
+	return host_dc_rd32(&gHost, (RDCN_HPD_STATUS + l * 0x20) / 4) >> 1 & 1;
+}
+
+/* the head a link serves: head 0's link, else head 1's (or the link that will be: R17, polled
+ * links are HDMI/DVI only); -1 none */
+static int
+hpd_head(uint32 l)
+{
+	return l == sHeadConn[0] ? 0 : sHeadConn[1] == ~0u || l == sHeadConn[1] ? 1 : -1;
+}
+
+/* under the command lock: the rescan and the policy; B_BUSY: retry at the next poll */
+static status_t
+hpd_rescan(uint32 l, int sense)
+{
+	static uint8 e[2048];
+	int head = hpd_head(l);
+	if (sHpdFail) {
+		sHpdFail = false;
+		report("hpd: link %u rescan: fail_at rescan (driver settings): B_ERROR before detect, no"
+			" action\n", l);
+		return B_ERROR;
+	}
+	/* holding the machine: a head-1 watch re-arm sets the gate too */
+	if (__atomic_exchange_n(&sMs.busy, 1, __ATOMIC_ACQUIRE) != 0)
+		return B_BUSY;
+	dcn_connection c;
+	memset(&c, 0, sizeof(c));
+	uint32 seq = trace_seq(), refused = gHost.writes_dropped;
+	bigtime_t t0 = system_time();
+	gHost.gate = GATE_DDC;
+	status_t st = kBackends[0]->detect(sBackend, l, &c);
+	gHost.gate = GATE_CLOSED;
+	__atomic_store_n(&sMs.busy, 0, __ATOMIC_RELEASE);
+	size_t len = sizeof(e);
+	bool present = st == B_OK && c.connected
+		&& kBackends[0]->read_edid(sBackend, l, e, &len) == B_OK;
+	uint32 hash = present ? rdcn_edid_hash(e, len) : 0;
+	bool changed = present && hash != sHpdHash[l];
+	report("hpd: link %u rescan (sense %d, head %d): detect %s, %s, EDID %s; %lld us, writes seq"
+		" %u..%u, refused %u\n", l, sense, head, strerror(st), present ? "a sink" : "no sink",
+		!present ? "-" : !changed ? "the same" : sHpdHash[l] == 0 ? "new" : "ANOTHER",
+		(long long)(system_time() - t0), seq, trace_seq(), gHost.writes_dropped - refused);
+	if (st != B_OK || head < 0)
+		return st;
+	if (head == 1 && present)
+		sHeadConn[1] = l;
+	bool listed = present && rdcn_hp_listed(e, len, sModes, &sMs.head[head].mode);
+	st = rdcn_ms_hotplug(&sMs, head, present, changed, listed);
+	if (st == B_BUSY)
+		return st;
+	struct rdcn_tail* t = RDCN_TAIL(sShared);
+	bool gen = changed || present != (t->sink[head] != 0);
+	report("hotplug: head %d %s -> %s%s\n", head, !present ? "sink gone" : changed ? "a sink"
+		" (another EDID)" : "sink back", strerror(st), sMs.head[head].lost
+		? "; its mode is not in the new list (lost), the head as it is" : "");
+	if (present)
+		sHpdHash[l] = hash;
+	if (gen && head == 0) {
+		sModeList.version = 0;	/* RDCN_GET_MODES rebuilds it (no sink: the live mode alone) */
+		if (present)
+			modes_build();
+		/* shortcut: no EDID decoder in the kernel, so B_GET_EDID_INFO only for the boot EDID's
+		 * sink (product, serial); another sink has none until a decoder (P3.4) */
+		const edid1_info* b = get_boot_item(VESA_EDID_BOOT_INFO, NULL);
+		sShared->has_edid = present && b != NULL && b->vendor.prod_id == (e[10] | e[11] << 8)
+			&& b->vendor.serial == le32(e + 12);
+		if (sShared->has_edid)
+			memcpy(&sShared->edid_info, b, sizeof(*b));
+	}
+	t->sink[head] = present;
+	t->lost[head] = sMs.head[head].lost;
+	t->dpms[head] = kDpmsWord[sMs.head[head].dpms];	/* an ON that waited for the sink ran */
+	if (gen) {
+		t->generation++;
+		sem_id s = atomic_get(&sHotplugSem);
+		if (s >= 0)
+			release_sem_etc(s, 1, B_DO_NOT_RESCHEDULE);
+		report("hotplug: generation %u, head %d sink %u lost %u, list %s\n", t->generation, head,
+			t->sink[head], t->lost[head], head != 0 ? "unchanged (head 0's only)"
+				: sModeList.version != 0 ? "rebuilt" : "none (the live mode alone)");
+	}
+	return st;
+}
+
+static int32
+hpd_poller(void* unused)
+{
+	bool planned = false;
+	while (atomic_get(&sHpdStop) == 0) {
+		for (uint32 l = 0; l < HPD_LINKS; l++) {
+			if (!sHpdPolled[l])
+				continue;
+			int head = hpd_head(l);
+			bool asleep = head >= 0 && sMs.head[head].asleep;
+			if (rdcn_hpd_sample(&sHpd[l], hpd_sense(l)))
+				report("hpd: link %u sense %u (%u equal samples)%s\n", l, sHpd[l].stable,
+					RDCN_HPD_SAMPLES, asleep && !sHpd[l].stable ? "; head asleep (DPMS): not acted"
+						" until it wakes (R4)" : "");
+			int due = rdcn_hpd_due(&sHpd[l], asleep);
+			/* head 1's lit checks read head 0: no head-1 call while head 0 sleeps */
+			if (due < 0 || (head == 1 && sMs.head[0].asleep))
+				continue;
+			if (sMs.planned) {	/* DC's state is ahead of the hardware: no rescan */
+				if (!planned)
+					report("hpd: a dry plan ran: no rescans until reboot\n");
+				planned = true;
+				continue;
+			}
+			if (!cmd_lock())
+				continue;	/* a head command or an accelerant call: the next poll */
+			status_t st = hpd_rescan(l, due);
+			cmd_unlock();
+			if (st != B_BUSY)
+				sHpd[l].acted = due;
+		}
+		snooze(sHpdPollMs * 1000LL);
+	}
+	return 0;
+}
+
+/* after the bring-up's UP (setting hotplug): the links' state as boot detect left it, the thread */
+static void
+hpd_start(void)
+{
+	static uint8 e[2048];
+	struct rdcn_tail* t = RDCN_TAIL(sShared);
+	uint32 n = kBackends[0]->connector_count(sBackend);
+	for (uint32 l = 0; l < HPD_LINKS && l < n; l++) {
+		size_t len = sizeof(e);
+		uint8 s = hpd_sense(l);
+		sHpdPolled[l] = rdcn_tmds_link(link_kind(l));
+		sHpd[l] = (struct rdcn_hpd){ s, RDCN_HPD_SAMPLES, s, s };
+		sHpdHash[l] = kBackends[0]->read_edid(sBackend, l, e, &len) == B_OK
+			? rdcn_edid_hash(e, len) : 0;
+		if (sHpdPolled[l] && hpd_head(l) == 1)
+			t->sink[1] = sHpdHash[l] != 0;
+		report("hpd: link %u %s, sense %u, EDID hash 0x%08x\n", l, sHpdPolled[l] ? "polled"
+			: "not polled (not HDMI/DVI)", s, sHpdHash[l]);
+	}
+	thread_id th = spawn_kernel_thread(hpd_poller, DRIVER_NAME " hpd", B_NORMAL_PRIORITY, NULL);
+	status_t st = th < 0 ? th : resume_thread(th);
+	sHpdThread = st == B_OK ? th : -1;
+	report("hpd: poller every %u ms, %u equal samples: %s\n", sHpdPollMs, RDCN_HPD_SAMPLES,
+		strerror(st));
+}
+
+/* RDCN_GET_HOTPLUG_SEM: as retrace_sem, the semaphore for the caller's team when none is alive */
+static status_t
+hotplug_sem(sem_id* out)
+{
+	static int32 busy;
+	int32 count;
+	thread_info ti;
+	status_t st = B_OK;
+	if (atomic_test_and_set(&busy, 1, 0) != 0)
+		return B_BUSY;
+	sem_id sem = atomic_get(&sHotplugSem);
+	if (get_sem_count(sem, &count) != B_OK) {
+		sem = create_sem(0, DRIVER_NAME " hotplug");
+		st = sem < 0 ? sem : get_thread_info(find_thread(NULL), &ti);
+		if (st == B_OK)
+			st = set_sem_owner(sem, ti.team);
+		if (st != B_OK && sem >= 0)
+			delete_sem(sem);
+		atomic_set(&sHotplugSem, st == B_OK ? sem : -1);
+	}
+	*out = atomic_get(&sHotplugSem);
+	atomic_set(&busy, 0);
+	return st;
+}
+
+/*
+ * hpd force <0|1> on|off|auto: the link's HPD sense as DC and the poller read it (no write);
+ * plan-detect <0|1> (P3.2b): one detect of the link under GATE_PLAN (every write dropped and
+ * recorded), classified as GATE_DDC would; the boot is planned after it (DC's link state)
+ */
+static status_t
+cmd_hpd(const char* cmd)
+{
+	static const char* const kHow[] = { "off", "on", "auto" };
+	bool plan = cmd[0] == 'p';
+	const char* a = plan ? cmd + 12 : strncmp(cmd, "hpd force ", 10) == 0 ? cmd + 10 : "?";
+	uint32 l = a[0] - '0';
+	int how = 0;
+	while (!plan && how < 3 && (a[1] != ' ' || strcmp(a + 2, kHow[how]) != 0))
+		how++;
+	if (l >= HPD_LINKS || (plan ? a[1] != '\0' : how == 3)) {
+		report("%s: usage: hpd force <0|1> on|off|auto | plan-detect <0|1>\n", cmd);
+		return B_BAD_VALUE;
+	}
+	if (!plan) {
+		trace_hpd_force(l, how == 2 ? -1 : how);
+		report("hpd: link %u sense %s for DC's and the poller's reads (no write)\n", l,
+			how == 2 ? "from the wire" : how ? "forced on" : "forced off");
+		return B_OK;
+	}
+	if (!sReady) {
+		report("%s: refused: load-time checks failed\n", cmd);
+		return B_NOT_ALLOWED;
+	}
+	if (atomic_get(&sMs.state) == RDCN_MS_DOWN)
+		rdcn_bringup(&sBu);
+	if (atomic_get(&sMs.state) == RDCN_MS_DOWN) {
+		report("%s: refused: the bring-up is not UP\n", cmd);
+		return B_NO_INIT;
+	}
+	if (!cmd_lock())
+		return B_BUSY;
+	if (__atomic_exchange_n(&sMs.busy, 1, __ATOMIC_ACQUIRE) != 0) {
+		cmd_unlock();
+		return B_BUSY;
+	}
+	dcn_connection c;
+	memset(&c, 0, sizeof(c));
+	uint32 seq = trace_seq();
+	report("--- plan-detect link %u from write seq %u: gate %d (every write dropped)\n", l, seq,
+		GATE_PLAN);
+	gHost.gate = GATE_PLAN;
+	status_t st = kBackends[0]->detect(sBackend, l, &c);
+	gHost.gate = GATE_CLOSED;
+	sMs.planned = true;
+	__atomic_store_n(&sMs.busy, 0, __ATOMIC_RELEASE);
+	uint32 end = trace_seq(), out = trace_ddc_report(seq, end, "plan-detect");
+	report("plan-detect: link %u: detect %s, connected %u, %u writes dropped, outside GATE_DDC %u:"
+		" %s; DC's link state may be ahead of the hardware: real modesets refused until reboot\n",
+		l, strerror(st), c.connected, end - seq, out, st == B_OK && out == 0 ? "PASS" : "FAIL");
+	cmd_unlock();
+	report_state("plan-detect");
+	return st == B_OK && out == 0 ? B_OK : B_ERROR;
+}
+
 EXPORT void
 uninit_driver(void)
 {
+	if (sHpdThread >= 0) {	/* the poller's code is in this add-on */
+		status_t r;
+		atomic_set(&sHpdStop, 1);
+		wait_for_thread(sHpdThread, &r);
+	}
 	if (sWatchThread >= 0) {	/* the head-1 watch's code is in this add-on */
 		status_t r;
 		atomic_set(&sWatchStop, 1);
@@ -4134,6 +4429,16 @@ rdcn_control(void* cookie, uint32 op, void* arg, size_t len)
 			if (atomic_get(&sBu.state) != BU_UP)
 				return B_NO_INIT;
 			status_t st = retrace_sem(&sem);
+			return st != B_OK ? st : user_memcpy(arg, &sem, sizeof(sem));
+		}
+		case RDCN_GET_HOTPLUG_SEM:	/* P3.2a, decision 7 */
+		{
+			sem_id sem;
+			if (!sHotplug)
+				return B_UNSUPPORTED;
+			if (atomic_get(&sBu.state) != BU_UP)
+				return B_NO_INIT;
+			status_t st = hotplug_sem(&sem);
 			return st != B_OK ? st : user_memcpy(arg, &sem, sizeof(sem));
 		}
 		case RDCN_GET_MODES:
@@ -4314,6 +4619,12 @@ rdcn_write(void* cookie, off_t pos, const void* buf, size_t* len)
 	}
 	if (strncmp(cmd, "cursor ", 7) == 0 || strncmp(cmd, "cursor-test ", 12) == 0) {
 		status_t st = cmd_cursor(cmd);
+		if (st != B_OK)
+			*len = 0;
+		return st;
+	}
+	if (strncmp(cmd, "hpd ", 4) == 0 || strncmp(cmd, "plan-detect ", 12) == 0) {	/* P3.2a */
+		status_t st = cmd_hpd(cmd);
 		if (st != B_OK)
 			*len = 0;
 		return st;

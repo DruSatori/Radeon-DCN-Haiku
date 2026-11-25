@@ -22,6 +22,9 @@
  * P3.1a (docs/AMDGPU-P3-PLAN.md 2.1): B_DPMS_CAPABILITIES, B_DPMS_MODE (the
  * shared tail) and B_SET_DPMS_MODE (VESA_SET_DPMS_MODE), and B_DPMS in the mode
  * flags, only when the driver reports capabilities (setting dpms, bring-up UP).
+ * P3.2a (docs/AMDGPU-P3-PLAN.md 2.2, decision 7): B_ACCELERANT_MODE_COUNT refetches the list when
+ * the tail's hotplug generation moved; the private hook RDCN_HOOK_HOTPLUG_SEM returns the
+ * driver's hotplug semaphore (RDCN_GET_HOTPLUG_SEM; NULL with the setting hotplug false).
  */
 #include <Accelerant.h>
 #include <OS.h>
@@ -46,14 +49,25 @@ static struct {
 	area_id shared_area, fb_area;
 	const struct vesa_shared_info* shared;
 	void* fb;
-	sem_id retrace;
+	sem_id retrace, hotplug;
+	uint32 generation;	/* the tail's when the list was fetched */
 	struct rdcn_modes modes;	/* count 0: the live mode alone */
 	display_mode mode;	/* what SET_DISPLAY_MODE accepted (app_server compares it) */
 	bool cursor;		/* the driver offers the hardware cursor (primary only) */
 	struct rdcn_cursor_move pos;	/* the last position, kept across failed moves */
-} sInfo = { -1, false, -1, -1, NULL, NULL, -1 };
+} sInfo = { -1, false, -1, -1, NULL, NULL, -1, -1 };
 
 _Static_assert((int)B_RGB32 == RDCN_SPACE_RGB32 && (int)B_RGBA32 == RDCN_SPACE_RGBA32, "color spaces");
+
+/* the driver's list, and the generation it belongs to (read first: a later change refetches) */
+static void
+get_modes(void)
+{
+	sInfo.generation = RDCN_TAIL(sInfo.shared)->generation;
+	if (ioctl(sInfo.device, RDCN_GET_MODES, &sInfo.modes, sizeof(sInfo.modes)) != 0
+		|| sInfo.modes.version != RDCN_MODES_VERSION)
+		sInfo.modes.count = 0;
+}
 
 /* the primary and every clone */
 static status_t
@@ -72,9 +86,9 @@ init_common(int device, bool isClone)
 	/* the driver gives a new semaphore to the caller's team only when it has none alive */
 	if (ioctl(device, RDCN_GET_RETRACE_SEM, &sInfo.retrace, sizeof(sem_id)) != 0)
 		sInfo.retrace = -1;	/* app_server paces by a timer */
-	if (ioctl(device, RDCN_GET_MODES, &sInfo.modes, sizeof(sInfo.modes)) != 0
-		|| sInfo.modes.version != RDCN_MODES_VERSION)
-		sInfo.modes.count = 0;
+	if (ioctl(device, RDCN_GET_HOTPLUG_SEM, &sInfo.hotplug, sizeof(sem_id)) != 0)
+		sInfo.hotplug = -1;
+	get_modes();
 	sInfo.mode = sInfo.shared->current_mode;	/* also after an app_server restart */
 	return B_OK;
 }
@@ -164,9 +178,18 @@ rdcn_retrace_semaphore(void)
 	return sInfo.retrace;
 }
 
+static sem_id
+rdcn_hotplug_semaphore(void)
+{
+	return sInfo.hotplug;
+}
+
+/* app_server sizes GET_MODE_LIST's buffer from this count, so only here is the list refetched */
 static uint32
 rdcn_mode_count(void)
 {
+	if (RDCN_TAIL(sInfo.shared)->generation != sInfo.generation)
+		get_modes();
 	return sInfo.modes.count != 0 ? sInfo.modes.count : 1;
 }
 
@@ -362,6 +385,8 @@ get_accelerant_hook(uint32 feature, void* data)
 			return dpms_offered() ? (void*)rdcn_dpms_mode : NULL;
 		case B_SET_DPMS_MODE:
 			return dpms_offered() ? (void*)rdcn_set_dpms_mode : NULL;
+		case RDCN_HOOK_HOTPLUG_SEM:
+			return sInfo.hotplug >= 0 ? (void*)rdcn_hotplug_semaphore : NULL;
 	}
 	return NULL;
 }

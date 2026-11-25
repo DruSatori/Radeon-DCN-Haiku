@@ -34,7 +34,14 @@ enum {
 	/* no argument: the cursor off, its shape forgotten; B_OK = the accelerant may offer the
 	 * cursor hooks (its INIT_ACCELERANT) */
 	RDCN_CURSOR_RESET,
+	/* P3.2a (docs/AMDGPU-P3-PLAN.md 2.2, decision 7): out: sem_id (count 0) for the caller's team,
+	 * released once per hotplug generation; B_UNSUPPORTED with the setting hotplug false */
+	RDCN_GET_HOTPLUG_SEM,
 };
+/* radeon_dcn.accelerant's private hook (B_ACCELERANT_PRIVATE_START + 1): sem_id (*)(void), the
+ * hotplug semaphore; NULL without one. On a release the list (B_ACCELERANT_MODE_COUNT refetches
+ * it) and B_GET_EDID_INFO are the new sink's */
+#define RDCN_HOOK_HOTPLUG_SEM	(0x80000000u + 1)
 
 /* pitch * height premultiplied ARGB8888 pixels, rows padded with 0 (rdcn_cursor_convert) */
 struct rdcn_cursor_shape {
@@ -53,10 +60,14 @@ struct rdcn_cursor_move {
  * B_DPMS_* word) act on the node's head; B_UNSUPPORTED with the setting dpms false.
  * vesa_shared_info.dpms_capabilities is non-zero only when the accelerant may offer the hooks
  */
-#define RDCN_TAIL_VERSION	1
+#define RDCN_TAIL_VERSION	2
 struct rdcn_tail {
 	uint32 version;
 	uint32 dpms[2];		/* per head: the B_DPMS_* word of the last request */
+	/* P3.2a: bumped once per hotplug change (a sink gone, back or another); per head: a sink is
+	 * present; the head's mode is not in its sink's list (app_server should pick another) */
+	uint32 generation;
+	uint32 sink[2], lost[2];
 };
 #define RDCN_TAIL_OFFSET(info)	((sizeof(*(info)) + 7) & ~(size_t)7)
 #define RDCN_TAIL(info)		((struct rdcn_tail*)((uint8*)(info) + RDCN_TAIL_OFFSET(info)))

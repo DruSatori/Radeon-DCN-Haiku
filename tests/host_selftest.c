@@ -780,6 +780,49 @@ ms_samsung(struct rdcn_ms* ms, const dcn_mode* native, uint32 real)
 	sCalls = 0;
 }
 
+/*
+ * P3.2a: a monitor swap on head 0 (Samsung -> Kiwi 1920a -> Kiwi default0 -> Samsung) through the
+ * policy with the lists rebuilt from the fixtures: the hash tells the sinks apart, the head-0 list
+ * is rebuilt (native first), the live mode is relit only where the new sink lists it, else lost
+ */
+static void
+hotplug_cases(const char* dir)
+{
+	static uint8 sam[256], k1[256], k0[256];
+	struct rdcn_ms ms;
+	dcn_mode nat, l[RDCN_LIST_MAX];
+	struct rdcn_sink k;
+	size_t ns = load(dir, "samsung-c27f591", sam, sizeof(sam));
+	size_t n1 = load(dir, "kiwi-1920a", k1, sizeof(k1)), n0 = load(dir, "kiwi-default0", k0,
+		sizeof(k0));
+	check(ns == 256 && n1 == 256 && n0 == 256 && rdcn_dtd(sam + 54, &nat), "hotplug: fixtures");
+	uint32 hs = rdcn_edid_hash(sam, ns), h1 = rdcn_edid_hash(k1, n1), h0 = rdcn_edid_hash(k0, n0);
+	check(hs != h1 && hs != h0 && h1 != h0 && hs == rdcn_edid_hash(sam, ns),
+		"hotplug: EDID hash tells Samsung, Kiwi 1920a, Kiwi default0 apart");
+	ms_samsung(&ms, &nat, 3 | RDCN_REAL_HEAD0_ANY | RDCN_REAL_HEAD0_OFF);
+	/* gone: nothing run; Kiwi 1920a (1080p60 at 142.38 MHz only): the Samsung's 148.5 MHz lost */
+	check(rdcn_ms_hotplug(&ms, 0, false, false, false) == B_OK && sCalls == 0 && ms.head[0].gone,
+		"hotplug: head 0 gone, hardware untouched");
+	bool listed = rdcn_hp_listed(k1, n1, RDCN_LIST_EDID, &ms.head[0].mode);
+	check(!listed && rdcn_ms_hotplug(&ms, 0, true, true, listed) == B_OK && sCalls == 0
+		&& ms.head[0].lost && ms.head[0].live, "hotplug: Kiwi 1920a lacks the mode: lost, no relight");
+	uint32 n = rdcn_edid_list(k1, n1, RDCN_LIST_EDID, &k, l, RDCN_LIST_MAX);
+	check(rdcn_ms_list(&ms, l, &n, RDCN_LIST_MAX) == B_OK && n == 2 && l[0].clock_khz == 148500
+		&& l[1].clock_khz == 142380, "hotplug: list rebuilt for Kiwi 1920a: native first, its 1080p60");
+	/* Kiwi default0 lists 1080p60 at 148.5 MHz: relit (FORCE, the front end) */
+	sCalls = 0;
+	listed = rdcn_hp_listed(k0, n0, RDCN_LIST_EDID, &ms.head[0].mode);
+	check(listed && rdcn_ms_hotplug(&ms, 0, true, true, listed) == B_OK && sCalls == 5
+		&& !ms.head[0].lost, "hotplug: Kiwi default0 lists it: relit (V F C Y P)");
+	n = rdcn_edid_list(k0, n0, RDCN_LIST_EDID, &k, l, RDCN_LIST_MAX);
+	check(rdcn_ms_list(&ms, l, &n, RDCN_LIST_MAX) == B_OK && n == 8 && l[0].clock_khz == 148500,
+		"hotplug: list rebuilt for Kiwi default0: 8 modes, native first");
+	sCalls = 0;
+	listed = rdcn_hp_listed(sam, ns, RDCN_LIST_EDID, &ms.head[0].mode);
+	check(listed && rdcn_ms_hotplug(&ms, 0, true, true, listed) == B_OK && sCalls == 5,
+		"hotplug: the Samsung back: relit");
+}
+
 /* Screen preferences' get_refresh_rate (to 0.1 Hz) and an absolute value, without libm */
 static double
 scr_rate(const display_mode* d)
@@ -1806,6 +1849,7 @@ main(int argc, char** argv)
 	rate_cases();
 	check(rdcn_ms_selftest(say), "modeset machine and slots");
 	accel_cases(dir);
+	hotplug_cases(dir);
 	gop_cases();
 	cursor_cases(dir);
 	cursor_plan_cases(dir);

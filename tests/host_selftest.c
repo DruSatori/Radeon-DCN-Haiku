@@ -200,6 +200,9 @@ pattern_cases(void)
 	free(small);
 }
 
+/* writes with seq in [lo, hi] left out of the next replay (P3.1d: a message DC no longer sends) */
+static uint32 sSkipLo = 1, sSkipHi;
+
 /*
  * P2b.3b replay: a recorded dry plan (docs/trace/p2b*-head*-plan.txt) through GATE_MODESET.
  * Returns the refused writes (~0u: no fixture); with show, one line per refusal.
@@ -226,7 +229,7 @@ replay(const char* dir, const char* name, const struct gm_scope* s, bool show, s
 			if (show && !ok)
 				printf("     dmub %u/%u %08x %08x %08x REFUSED\n", type, sub, c[1], c[2], c[3]);
 		} else if (sscanf(line, "%u g6 R 0x%x new 0x%x old 0x%x", &seq, &b, &v, &o) == 4
-			&& gm_replay_write(r, s, b / 4, v, o) == GM_REFUSED && show)
+			&& (seq < sSkipLo || seq > sSkipHi) && gm_replay_write(r, s, b / 4, v, o) == GM_REFUSED && show)
 			printf("     seq %u [0x%05x] 0x%08x -> 0x%08x REFUSED\n", seq, b, o, v);
 	}
 	fclose(f);
@@ -1727,6 +1730,38 @@ poweroff_cases(const char* dir)
 			kCmd[i].c[0], kCmd[i].c[1], kCmd[i].c[2], kCmd[i].c[3], kCmd[i].what,
 			kCmd[i].ok ? "allowed" : "REFUSED");
 		check(gm_dmub_ok(po, kCmd[i].c) == kCmd[i].ok, what);
+	}
+	/*
+	 * P3.1d: the real head-0 off of 0.4.0~p31b-1 (head 1 dark) refused exactly SMU 0x12 = 7
+	 * (SetDisplayIdleOptimizations: no display left), which its dry plan did not record; without
+	 * that message (the backend's update_clocks hook, dc_backend.c w_clocks) it replays clean,
+	 * the later SMU 0x07 = 1, DPPCLK_DTO_CTRL x4, NOTIFY_CLOCKS and GPINT notify included
+	 */
+	const struct gm_scope* dark = &kPlan[0].s;
+	uint32 bad, n, ref = replay(dir, "p3-dpms-head0-off-p31d-real.txt", dark, true, &r, &bad, &n);
+	snprintf(what, sizeof(what), "replay p3-dpms-head0-off-p31d-real.txt (the P3.1d failure): %u"
+		" refused (want 1: SMU 0x12 = 7), SMU %u, DMUB commands %u, refused %u", ref,
+		r.count[GM_SMU], n, bad);
+	check(ref == 1 && r.count[GM_SMU] == 5 && n == 4 && bad == 0, what);
+	sSkipLo = 851;	/* C2PMSG_91, _83 = 7, _67 = 0x12 (853 is the host's put-back, not recorded) */
+	sSkipHi = 854;
+	ref = replay(dir, "p3-dpms-head0-off-p31d-real.txt", dark, true, &r, &bad, &n);
+	sSkipLo = 1;
+	sSkipHi = 0;
+	snprintf(what, sizeof(what), "replay the P3.1d failure without the 0x12 message (the fix):"
+		" %u refused, SMU %u, DMUB commands %u, refused %u", ref, r.count[GM_SMU], n, bad);
+	check(ref == 0 && r.count[GM_SMU] == 3 && n == 4 && bad == 0, what);
+	/* the gate's 0x12 rule after the dry plan: 0 only (idle optimisations off); 7 aborts */
+	replay(dir, kPlan[0].name, dark, false, &r, &bad, &n);
+	static const struct { uint32 param; int want; } kIdle[] = { { 7, GM_REFUSED }, { 0, GM_SMU } };
+	for (size_t i = 0; i < sizeof(kIdle) / sizeof(kIdle[0]); i++) {
+		static struct gm_replay q;
+		q = r;
+		gm_replay_write(&q, dark, 0x58a4c / 4, kIdle[i].param, 0);
+		int c = gm_replay_write(&q, dark, 0x58a0c / 4, 0x12, 0x06);
+		snprintf(what, sizeof(what), "poweroff scope, head 1 dark: SMU 0x12 = %u after the dry plan:"
+			" %s", kIdle[i].param, gm_class_name[kIdle[i].want]);
+		check(c == kIdle[i].want, what);
 	}
 }
 

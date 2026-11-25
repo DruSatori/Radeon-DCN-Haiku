@@ -110,7 +110,8 @@ struct rdcn_sink;
 /* RDCN_SET_MODE (P2b.9 D2, D5, 9a LIST-MATCH; P3.3a per head, the head's list and sink): m not in
  * l[0..n) (n 0: no list, m itself) or outside the sink's range B_BAD_VALUE (no step, head not
  * stuck); with node1 a head-0 mode other than the live one while head 1 is live B_NOT_ALLOWED (no
- * step, not stuck); else rdcn_modeset(head, the listed entry, 0): the live mode is a no-op */
+ * step, not stuck); else rdcn_modeset(head, the listed entry, 0): the live mode is a no-op. P3.3b:
+ * head 1 lit at another timing: validate, then stream-off and the modeset from dark (one lock) */
 status_t rdcn_ms_set(struct rdcn_ms* ms, int head, const struct rdcn_sink* k, const dcn_mode* l,
 	uint32 n, const dcn_mode* m);
 /* P2b.9b fix B: the bring-up's head-0 surface for the GOP's scanout gop (offset, pitch, format

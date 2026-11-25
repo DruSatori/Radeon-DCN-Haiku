@@ -373,7 +373,22 @@ rdcn_ms_set(struct rdcn_ms* ms, int head, const struct rdcn_sink* k, const dcn_m
 	if (head == 0 && ms->node1 && ms->head[1].live
 		&& !(ms->head[0].live && same_timing(m, &ms->head[0].mode)))
 		return B_NOT_ALLOWED;
-	return rdcn_modeset(ms, head, m, 0);
+	/* P3.3b: a lit-to-lit head-1 commit turns link 1's transmitter off, a write the gate refuses;
+	 * so a different timing runs the dev path's sequence: stream-off, then the modeset from dark
+	 * (validated first, so a mode DC refuses leaves head 1 lit) */
+	struct rdcn_ms_head* h = &ms->head[1];
+	dcn_surface s;
+	if (head == 0 || !h->live || same_timing(m, &h->mode))
+		return rdcn_modeset(ms, head, m, 0);
+	if (__atomic_exchange_n(&ms->busy, 1, __ATOMIC_ACQUIRE) != 0)
+		return B_BUSY;
+	/* the validate only where run() would call DC (not DEAD, not stuck); else its gates answer */
+	status_t st = ms->state == RDCN_MS_UP && !h->stuck && (!sane(m) || !rdcn_slot_pick(ms, 1, m, &s)
+		|| ms->ops->validate(ms->ctx, 1, m, &s) != B_OK) ? B_BAD_VALUE : run(ms, 1, NULL, 0);
+	if (st == B_OK)
+		st = run(ms, 1, m, 0);
+	__atomic_store_n(&ms->busy, 0, __ATOMIC_RELEASE);
+	return st;
 }
 
 bool
@@ -627,6 +642,21 @@ hp_case(struct rdcn_ms* ms, int head, bool present, bool changed, bool listed, u
 	sFake.failMask = mask;
 	sFake.feMask = 0;
 	status_t st = rdcn_ms_hotplug(ms, head, present, changed, listed);
+	return st == want && strcmp(sFake.seq, seq) == 0 && ms->busy == 0;
+}
+
+/* one SET (no list: m itself; a sink without limits), as fake_case */
+static bool
+set_case(struct rdcn_ms* ms, int head, const dcn_mode* m, uint32 mask, status_t want,
+	const char* seq)
+{
+	static const struct rdcn_sink k;
+	memset(sFake.seq, 0, sizeof(sFake.seq));
+	sFake.ms = ms;
+	sFake.n = 0;
+	sFake.failMask = mask;
+	sFake.feMask = 0;
+	status_t st = rdcn_ms_set(ms, head, &k, NULL, 0, m);
 	return st == want && strcmp(sFake.seq, seq) == 0 && ms->busy == 0;
 }
 
@@ -1176,6 +1206,38 @@ rdcn_ms_selftest(void (*log)(const char* fmt, ...))
 		&& ms.head[0].dpms == DCN_DPMS_ON);
 	CASE(hp_case(&ms, 0, true, false, true, 0, B_OK, "VFCYP") && dpms_lit(&ms, &kNative)
 		&& sFake.feMask == 0);
+	/* P3.3b fix 1: a head-1 SET of another timing while lit: validate, stream-off, the modeset
+	 * from dark; the same timing the no-op; a failure of either step reverts by run()'s rules */
+	fake_reset(&ms, true);
+	CASE(set_case(&ms, 1, &kX, 0, B_OK, "VFCY") && ms.head[1].live);	/* from dark: as before */
+	CASE(set_case(&ms, 1, &kX, 0, B_OK, "V"));
+	CASE(set_case(&ms, 1, &kY, 0, B_OK, "VcyVFCY") && ms.head[1].live
+		&& same_timing(&ms.head[1].mode, &kY) && !ms.head[1].stuck);
+	CASE(set_case(&ms, 1, &kX, 1u << 0, B_BAD_VALUE, "V") && ms.head[1].live
+		&& same_timing(&ms.head[1].mode, &kY));	/* refused by DC: head 1 stays lit */
+	CASE(set_case(&ms, 1, &kX, 1u << 1, B_ERROR, "VcRr") && !ms.head[1].live
+		&& !ms.head[1].stuck);	/* the stream-off fails, its revert turns head 1 off */
+	CASE(set_case(&ms, 1, &kY, 0, B_OK, "VFCY") && ms.head[1].live);
+	CASE(set_case(&ms, 1, &kX, 1u << 5, B_ERROR, "VcyVFCRr") && !ms.head[1].live
+		&& !ms.head[1].stuck);	/* the modeset fails: stream-off revert, dark */
+	CASE(set_case(&ms, 1, &kY, 0, B_OK, "VFCY"));
+	CASE(set_case(&ms, 1, &kX, 1u << 1 | 1u << 2, B_ERROR, "VcR") && ms.head[1].stuck);
+	CASE(set_case(&ms, 1, &kY, 0, B_NOT_ALLOWED, ""));	/* stuck: no step, not even validate */
+	fake_reset(&ms, true);
+	CASE(set_case(&ms, 1, &kX, 0, B_OK, "VFCY"));
+	ms.busy = 1;
+	sFake.n = 0;
+	CASE(rdcn_ms_set(&ms, 1, &(struct rdcn_sink){ 0 }, NULL, 0, &kY) == B_BUSY && sFake.n == 0);
+	ms.busy = 0;
+	sFake.litHit = true;	/* a step saw the lit head disturbed: stuck after the revert */
+	CASE(set_case(&ms, 1, &kY, 0, B_ERROR, "VCRr") && ms.head[1].stuck && !ms.head[1].live);
+	sFake.litHit = false;
+	/* head 0 unchanged: its lit-to-lit stays one modeset (the reprogram path), no stream-off */
+	fake_reset(&ms, true);
+	CASE(set_case(&ms, 1, &kX, 0, B_OK, "VFCY"));
+	CASE(set_case(&ms, 0, &kY, 0, B_OK, "VFCYP") && ms.head[1].live);
+	ms.node1 = true;
+	CASE(set_case(&ms, 0, &kNative, 0, B_NOT_ALLOWED, "") && same_timing(&ms.head[0].mode, &kY));
 	/* the machine DEAD: flags only, nothing run */
 	fake_reset(&ms, true);
 	ms.state = RDCN_MS_DEAD;
@@ -1186,7 +1248,7 @@ rdcn_ms_selftest(void (*log)(const char* fmt, ...))
 		" step, revert, DEAD, head-1 stuck, B_BUSY, fail_at, negatives, head 0 native geometry,"
 		" frontend by DC's mode, revert rule, revert to the previous mode, SET no-op, cursor"
 		" quiesce/rearm, DPMS off/on, failed ON retry at native, DEAD; P3.2a debounce, R4, R17,"
-		" hpd force, hotplug policy) and"
+		" hpd force, hotplug policy; P3.3b head-1 SET stream-off first) and"
 		" surfaces GOP/head 1:"
 		" %u cases, wrong %u: %s\n", n, bad, bad == 0 ? "PASS" : "FAIL");
 	return bad == 0;

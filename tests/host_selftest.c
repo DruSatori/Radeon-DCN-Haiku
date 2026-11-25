@@ -891,7 +891,8 @@ head1_cases(const char* dir)
 	/* P3.1b's timing sync is a head-0 commit's hazard: head 1 at head 0's timing runs (P3.1c) */
 	sCalls = 0;
 	check(memcmp(p1080, &nat, sizeof(nat)) == 0 && rdcn_ms_set(&ms, 1, &k, all, n, p1080) == B_OK
-		&& sCalls == 4, "SET head 1 1080p60 = head 0's timing: runs (the head-1 side of the sync)");
+		&& sCalls == 7, "SET head 1 1080p60 = head 0's timing, from 720p60 lit: validate, stream-off"
+		" (C Y), the modeset from dark (V F C Y)");
 	/* with head 1 live: the guards on head 0 */
 	ms.node1 = true;
 	sCalls = 0;

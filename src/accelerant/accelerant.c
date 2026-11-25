@@ -58,18 +58,22 @@ static struct {
 	display_mode mode;	/* what SET_DISPLAY_MODE accepted (app_server compares it) */
 	bool cursor;		/* the driver offers the hardware cursor (primary only) */
 	struct rdcn_cursor_move pos;	/* the last position, kept across failed moves */
-} sInfo = { -1, false, -1, -1, NULL, NULL, -1, -1 };
+} sInfo = { -1, false, -1, -1, NULL, NULL, -1, -1, ~0u };	/* ~0u: no list fetched yet */
 
 _Static_assert((int)B_RGB32 == RDCN_SPACE_RGB32 && (int)B_RGBA32 == RDCN_SPACE_RGBA32, "color spaces");
 
-/* the driver's list, and the generation it belongs to (read first: a later change refetches) */
+/* the driver's list, and the generation it belongs to (read first: a later change refetches). A
+ * failed fetch (B_BUSY: the poller holds the command lock) keeps the generation stale, so the next
+ * MODE_COUNT retries (P3.3b R8) */
 static void
 get_modes(void)
 {
-	sInfo.generation = RDCN_TAIL(sInfo.shared)->generation;
+	uint32 g = RDCN_TAIL(sInfo.shared)->generation;
 	if (ioctl(sInfo.device, RDCN_GET_MODES, &sInfo.modes, sizeof(sInfo.modes)) != 0
 		|| sInfo.modes.version != RDCN_MODES_VERSION)
 		sInfo.modes.count = 0;
+	else
+		sInfo.generation = g;
 }
 
 /* the primary and every clone */
@@ -211,7 +215,8 @@ rdcn_get_mode_list(display_mode* modes)
 		modes[i] = rdcn_display_mode(&sInfo.modes.modes[i]);
 		modes[i].flags |= sInfo.cursor ? B_HARDWARE_CURSOR : 0;	/* decision 9 (app_server ignores it) */
 	}
-	for (uint32 i = 0; i < rdcn_mode_count(); i++)
+	/* the count app_server sized the buffer from: no refetch here (a retry could grow the list) */
+	for (uint32 i = 0; i < (sInfo.modes.count != 0 ? sInfo.modes.count : 1); i++)
 		modes[i].flags |= dpms_offered() ? B_DPMS : 0;
 	return B_OK;
 }

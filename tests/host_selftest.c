@@ -835,7 +835,7 @@ hotplug_cases(const char* dir)
  * P3.3a: the second node. The cookie's head and the publication rule; head 1's list and SET on its
  * own sink (Kiwi default0) through the same machine as head 0 (list-match, its slot, no publish);
  * the guards with head 1 live: a head-0 SET other than the live mode (decision 12, the node on
- * only), a head-0 off (19b) and a head-0 relight (P3.2a) refused with no step
+ * only) refused with no step; P3.3c: a head-0 off, on and relight run, head 1 left lit
  */
 static void
 head1_cases(const char* dir)
@@ -920,11 +920,25 @@ head1_cases(const char* dir)
 		"SET head 0 1080p50, head 1 live, node on: B_NOT_ALLOWED, no step, not stuck (decision 12)");
 	check(rdcn_ms_set(&ms, 0, &ks, l, sn, &nat) == B_OK && sCalls == 1,
 		"SET head 0 its live mode, head 1 live, node on: the no-op (validate only)");
-	check(rdcn_ms_dpms(&ms, 0, DCN_DPMS_OFF, 0) == B_NOT_ALLOWED && sCalls == 1
-		&& !ms.head[0].asleep, "head 0 off, head 1 live: B_NOT_ALLOWED, no step (19b)");
-	check(rdcn_ms_hotplug(&ms, 0, false, false, false) == B_OK
-		&& rdcn_ms_hotplug(&ms, 0, true, true, true) == B_OK && sCalls == 1 && ms.head[0].live
-		&& !ms.head[0].gone, "head 0 sink gone and back, head 1 live: relight skipped, no step");
+	/* P3.3c (19b and decision 20 lifted): head 0 off, on and relit with head 1 left lit */
+	sCalls = 0;
+	st = rdcn_ms_dpms(&ms, 0, DCN_DPMS_OFF, 0);
+	snprintf(what, sizeof(what), "head 0 off, head 1 live: %d after %u steps, head 1 left lit",
+		st, sCalls);
+	check(st == B_OK && sCalls == 2 && ms.head[0].asleep && ms.head[1].live, what);
+	sCalls = 0;
+	st = rdcn_ms_dpms(&ms, 0, DCN_DPMS_ON, 0);
+	snprintf(what, sizeof(what), "head 0 on, head 1 live: %d after %u steps, head 1 left lit",
+		st, sCalls);
+	check(st == B_OK && sCalls == 5 && !ms.head[0].asleep && ms.head[0].live && ms.head[1].live
+		&& memcmp(&ms.head[0].mode, &nat, sizeof(nat)) == 0, what);
+	sCalls = 0;
+	st = rdcn_ms_hotplug(&ms, 0, false, false, false);
+	if (st == B_OK)
+		st = rdcn_ms_hotplug(&ms, 0, true, true, true);
+	snprintf(what, sizeof(what), "head 0 sink gone and back, head 1 live: %d after %u steps, relit,"
+		" head 1 left lit", st, sCalls);
+	check(st == B_OK && sCalls == 5 && ms.head[0].live && !ms.head[0].gone && ms.head[1].live, what);
 	/* the node off: the p32a-2 behaviour, the head-0 SET runs (V F C Y P) */
 	ms.node1 = false;
 	sCalls = 0;

@@ -259,9 +259,8 @@ dpms(struct rdcn_ms* ms, int head, uint32 d, uint32 flags)
 			h->dpms = d;
 			return B_OK;
 		}
-		/* P3.1b: with head 1 lit at head 0's timing the ON timing-syncs head 1 (7 writes the
-		 * reprogram scope refuses, docs/trace/p3-dpms-head0-on-lit-plan.txt): P3.3c */
-		if (head == 0 && (!(ms->real & RDCN_REAL_HEAD0_OFF) || ms->head[1].live))
+		/* P3.3c: a lit head 1 no longer refuses (19b lifted): DC's timing sync is off (faef180) */
+		if (head == 0 && !(ms->real & RDCN_REAL_HEAD0_OFF))
 			return B_NOT_ALLOWED;
 		uint32 f = ms->fail_dpms == RDCN_FAIL_DPMS_OFF ? MS_FAIL : 0;
 		if (f != 0)
@@ -476,11 +475,6 @@ hotplug(struct rdcn_ms* ms, int head, bool present, bool changed, bool listed)
 		status_t st = run(ms, 1, &m, MS_KEEP);	/* decision 21: the slot survived the stream-off */
 		h->relight = st != B_OK && !h->stuck;
 		return st;
-	}
-	/* P3.1b's hazard: a head-0 commit with head 1 lit at its timing timing-syncs head 1 (P3.3c) */
-	if (ms->head[1].live) {
-		ms->ops->log("hotplug: head 0 relight skipped: head 1 is live (P3.3c); the mode kept\n");
-		return B_OK;
 	}
 	dcn_mode m = h->mode;
 	return run(ms, 0, &m, RDCN_MS_FORCE);
@@ -997,11 +991,13 @@ rdcn_ms_selftest(void (*log)(const char* fmt, ...))
 	CASE(dpms_case(&ms, 0, DCN_DPMS_SUSPEND, 0, 0, B_OK, "qcy", RDCN_MS_UP) && ms.head[0].asleep);
 	CASE(dpms_case(&ms, 0, DCN_DPMS_ON, 0, 0, B_OK, "VFqCYPa", RDCN_MS_UP) && dpms_lit(&ms, &kNative));
 	CASE(fake_case(&ms, 0, &kX, 0, 0, B_OK, "VFqCYPa", RDCN_MS_UP));	/* awake: modesets again */
-	/* a non-native mode is the one kept; head 1 lit beside, off and on by DPMS too; P3.1b: no
-	 * head-0 off while head 1 is live */
+	/* a non-native mode is the one kept; head 1 lit beside, off and on by DPMS too; P3.3c: a
+	 * head-0 off and on while head 1 is live, head 1 left lit */
 	CASE(fake_case(&ms, 1, &kY, 0, 0, B_OK, "VFqCY", RDCN_MS_UP) && ms.head[1].live);
-	CASE(dpms_case(&ms, 0, DCN_DPMS_OFF, 0, 0, B_NOT_ALLOWED, "", RDCN_MS_UP) && ms.head[0].live
-		&& !ms.head[0].asleep && ms.head[0].dpms == DCN_DPMS_ON);
+	CASE(dpms_case(&ms, 0, DCN_DPMS_OFF, 0, 0, B_OK, "qcy", RDCN_MS_UP) && ms.head[0].asleep
+		&& ms.head[1].live && !ms.head[1].asleep);
+	CASE(dpms_case(&ms, 0, DCN_DPMS_ON, 0, 0, B_OK, "VFqCYPa", RDCN_MS_UP) && dpms_lit(&ms, &kX)
+		&& ms.head[1].live && same_timing(&ms.head[1].mode, &kY));
 	CASE(dpms_case(&ms, 1, DCN_DPMS_OFF, 0, 0, B_OK, "qcy", RDCN_MS_UP) && !ms.head[1].live
 		&& ms.head[1].asleep && same_timing(&ms.head[1].mode, &kY));
 	CASE(fake_case(&ms, 1, &kY, 0, 0, B_NOT_ALLOWED, "", RDCN_MS_UP));
@@ -1191,7 +1187,7 @@ rdcn_ms_selftest(void (*log)(const char* fmt, ...))
 	CASE(rdcn_ms_hotplug(&ms, 1, false, false, false) == B_BUSY && ms.head[1].live);
 	ms.busy = 0;
 	/* head 0 gone: hardware untouched; back listed: FORCE of the same mode (DC's timing kept: the
-	 * front end); back unlisted: lost, nothing run; not while head 1 is live */
+	 * front end); back unlisted: lost, nothing run; P3.3c: relit while head 1 is live too */
 	fake_reset(&ms, true);
 	ms.real = kOff;
 	CASE(hp_case(&ms, 0, false, false, false, 0, B_OK, "") && ms.head[0].live && ms.head[0].gone);
@@ -1202,7 +1198,8 @@ rdcn_ms_selftest(void (*log)(const char* fmt, ...))
 		&& !ms.head[0].lost);	/* a mode run clears lost */
 	CASE(fake_case(&ms, 1, &kX, 0, 0, B_OK, "VFCY", RDCN_MS_UP));
 	CASE(hp_case(&ms, 0, false, false, false, 0, B_OK, ""));
-	CASE(hp_case(&ms, 0, true, true, true, 0, B_OK, "") && ms.head[1].live && !ms.head[0].gone);
+	CASE(hp_case(&ms, 0, true, true, true, 0, B_OK, "VFCYP") && sFake.feMask == 1u << 2
+		&& ms.head[1].live && dpms_lit(&ms, &kNative) && !ms.head[0].gone);
 	/* R4 and DPMS: the same sink back while asleep (no event acted while it slept): nothing; a
 	 * rise while asleep updates the flags, the head stays off; an ON while gone writes nothing
 	 * and the reconnect runs it */

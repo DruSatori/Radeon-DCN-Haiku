@@ -106,8 +106,8 @@
  * [<s>] (head 0 off needs <s>: the auto-ON dead-man) and plan-dpms <head> off|on
  * (GATE_PLAN, the head-0 off classified in the poweroff scope); fail_at
  * dpms-off|dpms-on. P3.1b: the poweroff scope frozen from the dry plans
- * (docs/trace/p3-dpms-*-plan.txt), a real head-0 off allowed (RDCN_REAL_HEAD0_OFF)
- * except while head 1 is live (its ON would timing-sync head 1: P3.3c).
+ * (docs/trace/p3-dpms-*-plan.txt), a real head-0 off allowed (RDCN_REAL_HEAD0_OFF), with head
+ * 1 live too since P3.3c (DC's timing sync off).
  * P3.2a (docs/AMDGPU-P3-PLAN.md 2.2): behind the setting hotplug (default false: no thread), an HPD
  * poller on the HDMI/DVI links (hpd_poll_ms, 3 equal samples), a due change rescanned (detect under
  * GATE_DDC, EDID hash) and handed to rdcn_ms_hotplug (decision 6), the head-0 list, the tail and
@@ -3586,10 +3586,7 @@ dpms_call(int head, uint32 d, uint32 flags, const char* s)
 	status_t st = rdcn_ms_dpms(&sMs, head, d, flags);
 	RDCN_TAIL(sShared)->dpms[head] = kDpmsWord[sMs.head[head].dpms];
 	head1_sync();
-	report("%s: head %d %s -> %s%s\n", s, head, kDpmsName[d], strerror(st), st == B_NOT_ALLOWED
-		&& head == 0 && d != DCN_DPMS_ON && !(flags & RDCN_MS_DRY)
-		&& sMs.head[1].live ? " (head 1 is live: a head-0 off with head 1 lit waits for P3.3c)"
-			: "");
+	report("%s: head %d %s -> %s\n", s, head, kDpmsName[d], strerror(st));
 	return st;
 }
 

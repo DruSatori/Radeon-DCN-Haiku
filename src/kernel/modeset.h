@@ -101,7 +101,7 @@ status_t rdcn_ms_list(struct rdcn_ms* ms, int head, dcn_mode* l, uint32* n, uint
 /*
  * P3.1a DPMS (docs/AMDGPU-P3-PLAN.md 2.1): dpms DCN_DPMS_*. OFF, STANDBY and SUSPEND are one
  * hardware state, the machine's stream-off with the mode and surface kept (head 0 only with
- * RDCN_REAL_HEAD0_OFF, and not while head 1 is live: P3.3c); ON is a FORCE modeset of the remembered mode; ON while on, or a request
+ * RDCN_REAL_HEAD0_OFF, head 1 live or not since P3.3c); ON is a FORCE modeset of the remembered mode; ON while on, or a request
  * for a head that is off already, changes only the word. A failed ON: head 1 stream-off and stuck;
  * head 0 one retry at native, stuck after it, DEAD (head 1 stuck) if it fails too. While head 0
  * sleeps head 1 takes no real call; a sleeping head no modeset. RDCN_MS_DRY: the step's dry
@@ -168,8 +168,8 @@ bool rdcn_hp_listed(const uint8* e, size_t len, int policy, const dcn_mode* m);
 /*
  * a rescanned change of head's sink (decision 6). Gone: head 1 live -> stream-off, relit later;
  * head 0 untouched (keeps scanning). Back (or a changed EDID, changed): the head's mode listed by
- * the new sink -> relit (head 1 the hotplug turned off; head 0 a FORCE modeset, not while head 1 is
- * live: P3.3c), never another mode; not listed: lost. A sleeping head stays off (its ON uses the
+ * the new sink -> relit (head 1 the hotplug turned off; head 0 a FORCE modeset, head 1 live or not
+ * since P3.3c), never another mode; not listed: lost. A sleeping head stays off (its ON uses the
  * remembered mode) unless an ON came while it was gone. B_BUSY: retry later (the machine busy,
  * head 0 asleep for a head-1 action)
  */

@@ -55,7 +55,7 @@
  *   CC_DC_PIPE_DIS 0xca (OFF:1784) 0x0d628
  *   DMCUB_REGION5_OFFSET/_HIGH 0x198/0x199 (OFF:2116/2118) 0x0d960/0x0d964
  *   DMCUB_REGION5_TOP_ADDRESS 0x1a2 (OFF:2136) 0x0d988
- *   DMCUB_REGION3_CWw_BASE/TOP/OFFSET(_HIGH): see driver/p1a/p1a_gate.h
+ *   DMCUB_REGION3_CWw_BASE/TOP/OFFSET(_HIGH): see include/p1a_gate.h
  *   DMCUB_INST_FETCH_FAULT_ADDR/DATA_WRITE_FAULT_ADDR 0x1cc/0x1cd 0x0da30/34
  *   DMCUB_SEC_CNTL 0x1ce (OFF:2224) 0x0da38
  *   DMCUB_INBOX1_BASE/SIZE/WPTR/RPTR 0x1d4-0x1d7 (OFF:2236-2242) 0x0da50-5c
@@ -116,7 +116,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
-#include "../p1a/p1a_gate.h"
+#include "../../include/p1a_gate.h"
 
 #define DRIVER_NAME	"radeon_dcn_p1b"
 #define DEVICE_NAME	"misc/" DRIVER_NAME

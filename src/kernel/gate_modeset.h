@@ -3,7 +3,7 @@
  *
  * GATE_MODESET (docs/AMDGPU-P2B-PLAN.md 2.5, P2b.3b): the write, DMUB and SMU
  * rules of a full modeset of one head, frozen from the P2b.3 dry plans
- * (docs/trace/p2b3-head*-plan.txt). Portable C on the backend types, so the
+ * (tests/fixtures/p2b3-head*-plan.txt). Portable C on the backend types, so the
  * kernel gate (trace.c) and the host replay (tests/host_selftest.c) run the
  * same tables.
  */

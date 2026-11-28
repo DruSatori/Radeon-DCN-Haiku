@@ -2,7 +2,7 @@
  * Copyright 2026 Druware. Distributed under the terms of the MIT License.
  *
  * GATE_MODESET (docs/AMDGPU-P2B-PLAN.md 2.5), frozen from the P2b.3 dry plans
- * (docs/trace/p2b3-head1-plan.txt: 1280x720@60 on head 1, 285 registers;
+ * (tests/fixtures/p2b3-head1-plan.txt: 1280x720@60 on head 1, 285 registers;
  * p2b3-head0-plan.txt: native on head 0, 192). A write is classified by where
  * it lands:
  *   the scope head's own pipe or link instance     open

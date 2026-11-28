@@ -47,7 +47,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
-#include "../../driver/p1a/p1a_gate.h"
+#include "../../include/p1a_gate.h"
 
 /* loose install first (shadows the package, as find_paths orders them) */
 static const char* const kFwDirs[] = {

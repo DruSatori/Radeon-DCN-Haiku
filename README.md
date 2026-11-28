@@ -1,79 +1,118 @@
-# haiku-radeon-dcn
+# radeon_dcn for Haiku
 
-`radeon_dcn` is a 2D display driver for Haiku that targets AMD's DCN display
-engine, starting with the Radeon 780M (Phoenix, DCN 3.1.4). The display code is
-ported from the Linux `amdgpu` DC/DMUB stack. It ships as a standalone package
-(`radeon_dcn`, with the firmware in `radeon_dcn_firmware`) built from this repo.
-Upstreaming into Haiku is a separate decision for later. The plans are in
-`docs/`.
+`radeon_dcn` is a 2D display driver for Haiku for the AMD Radeon 780M integrated GPU (Phoenix, display engine DCN 3.1.4). The display code is ported from the Linux `amdgpu` display stack (DC and DMUB). It is installed as a package onto a running Haiku system; the firmware it needs is a second package, `radeon_dcn_firmware`.
 
 ## Status
 
-- **P0 (done):** probe add-on and IP-discovery dump. Both are read-only.
-- **P1a (in progress):** P1a.0 is the read-only DCN survey and address-model
-  gate (`tools/dcn_survey`). P1a.1, the GOP plane flip, has not started.
+As of November 28, 2026 the 2D work is complete and a release for x86_64 is available on the [Releases page](https://github.com/DruSatori/Radeon-DCN-Haiku/releases). The current package is `radeon_dcn` 0.3.0-2 (features as 0.3.0-1: 2D desktop, any mode in the monitor's EDID list up to a 165 MHz pixel clock, optional hardware cursor, firmware package `radeon_dcn_firmware-20261019-1`). 3D acceleration is planned but not started, see [3D-PROJECT.md](3D-PROJECT.md).
 
-## Layout
+This project is kept out of the Haiku source tree and is installed as a package. The reason is not that the code is under the GPL: the code taken from Linux `amdgpu` is MIT (and a few files HPND) licensed, and the driver's own code is MIT. The reasons are the size of the port (a vendored subset of about 640 files from the Linux tree, plus a Linux API shim) which is too large to merge into Haiku in pieces, and that the AMD firmware is not open source (see Licence). Whether to propose it for Haiku is a separate decision for later, once the driver is stable.
 
-| Path | What |
-|---|---|
-| `driver/p0/` | `amdgpu_p0` reference P0 add-on (makefile-engine) |
-| `tools/ipdisc/` | `amdgpu_ipdisc`: IP discovery table dump |
-| `tools/dcn_survey/` | `dcn_survey`: P1a.0 survey and gate |
-| `tools/license_gate.sh` | fails on any `.c`/`.h` without an MIT grant |
-| `tools/fetch_firmware.sh` | fetches the PSP/DMUB blobs and `LICENSE.amdgpu` |
-| `docs/` | port scope and P1 plan |
+## Supported hardware
 
-## Build and run (on Haiku, stock gcc)
+Only AMD GPUs with the PCI ID `1002:1900` or `1002:15bf` (Radeon 780M, Phoenix / Hawk Point APUs). Anything else is ignored by the driver and keeps using Haiku's stock driver. To check yours, run in Terminal:
 
 ```
-# P0 add-on
-cd driver/p0 && make            # output: objects.*/amdgpu_p0
-
-# tools (each BUILD.txt has the exact line)
-cd tools/ipdisc && gcc -O2 -Wall -I/boot/system/develop/headers/private \
-    -o amdgpu_ipdisc amdgpu_ipdisc.c && ./amdgpu_ipdisc -o discovery.bin
-cd tools/dcn_survey && gcc -O2 -Wall -I/boot/system/develop/headers/private \
-    -o dcn_survey dcn_survey.c && ./dcn_survey
-
-# licence check (any POSIX sh)
-tools/license_gate.sh driver tools
-
-# firmware (not in git)
-tools/fetch_firmware.sh firmware
+listdev | grep -i -B2 -A2 1002
 ```
 
-## Cross build of `radeon_dcn` (P1c, on the dev PC)
-
-The DC-based add-on is cross-compiled in WSL Ubuntu 24.04 (no root needed);
-see `docs/AMDGPU-P1C-PLAN.md` section 3 and `UPSTREAM.md`.
+and look for a display controller with vendor `1002` and device `1900` or `15bf`, for example:
 
 ```
-# one time
-tools/setup_toolchain.sh ~/xtools                    # Ubuntu gcc-13 x86_64 cross + meson (apt-get download, venv)
-tools/sync_haiku_sysroot.sh haiku780 SYSROOT         # from a shell with ssh to the box; scp only, read-only
-. ~/xtools/env.sh
-tools/fetch_regs.py ~/rdcn-regs                      # 37 register headers, sha256-verified (kernel.org)
-# build
-meson setup ~/build/rdcn --cross-file tools/haiku-x86_64.ini -Dhaiku_sysroot=SYSROOT -Dlinux_regs=$HOME/rdcn-regs
-ninja -C ~/build/rdcn                                # radeon_dcn, radeon_dcn_p1b (parity build)
-REGS=~/rdcn-regs tools/check_build.sh ~/build/rdcn SYSROOT [box-built radeon_dcn_p1b]
+device Display controller (VGA compatible controller, VGA controller) [3|0|0]
+  vendor 1002: Advanced Micro Devices, Inc. [AMD/ATI]
+  device 1900: Phoenix3
 ```
 
-| Path | What |
-|---|---|
-| `include/dcn_backend.h` | the display-backend boundary (19 ops + host ops) |
-| `upstream/` | unmodified Linux DC/DMUB subset (`MANIFEST.txt`, `EXCLUDED.txt`) |
-| `overlay/` | our stand-ins for dead-path and unlicensed upstream functions |
-| `shim/` | clean-room Linux API subset for DC (`hdcn_linux.h`, `hdcn_os.h`) |
-| `backend/dc/` | dm-lite (the 44 DM callbacks), FPU wrapper, atom-lite, backend #1 |
-| `src/kernel/` | host: driver hooks, register gate/trace, carve-out, DC worker, shim impl |
-| `patches/` | generated diff of the single-ASIC transform (review only) |
+It has been tested on one machine: Ryzen 9 8945HS (PCI `1002:1900`, revision c4) with a Samsung C27F591 monitor over HDMI. Other machines with these IDs should work but have not been tested, so please say which machine you used when you report results.
+
+## Requirements
+
+* Haiku `r1~beta6_hrev60072` or later, x86_64.
+* The packages `radeon_dcn` and `radeon_dcn_firmware` (the driver package requires the firmware package).
+* A monitor connected before you boot (hotplug is not supported yet).
+
+## Download
+
+Go to the [Releases page](https://github.com/DruSatori/Radeon-DCN-Haiku/releases) and download, from the newest release:
+
+* `radeon_dcn-0.3.0-2-x86_64.hpkg`
+* `radeon_dcn_firmware-20261019-1-any.hpkg`
+
+The release notes list an md5 for each file; compare it with `md5sum` after downloading.
+
+## Install
+
+1. Move both `.hpkg` files into `/boot/system/packages/` (replace an older `radeon_dcn` package if you have one). Both are needed: the firmware package carries the AMD firmware files, `/boot/system/data/firmware/amdgpu/`.
+2. Before you reboot, check that `/boot/system/packages/administrative/activated-packages` lists both packages.
+3. Reboot. The driver takes over the display at the first start of the desktop.
+
+To check that it loaded, open the syslog (`/var/log/syslog`) and look for lines containing `radeon_dcn`:
+
+```
+grep radeon_dcn /var/log/syslog | tail -40
+```
+
+You should see the bring-up complete and the accelerant `radeon_dcn.accelerant` in use.
+
+Change the screen resolution with Screen preferences or the `screenmode` command. The list contains the modes the monitor reports in its EDID (up to a 165 MHz pixel clock). A mode change causes one short blink. Saved modes are restored at boot.
+
+## Hardware cursor (optional)
+
+The mouse pointer can be drawn by the display hardware. It is off by default. Create or edit the file `/boot/home/config/settings/kernel/drivers/radeon_dcn` and add this line:
+
+```
+hw_cursor true
+```
+
+then reboot. To go back, remove the line (or set it to `hw_cursor false`) and reboot.
+
+Why it is off: with a hardware cursor, stock Haiku `app_server` draws no drag image while you drag a file or a Tracker item. A patch for `app_server` exists in this repository (`patches/app_server-drag-hwcursor.patch`, background in `docs/DRAG-IMAGE-HWCURSOR.md`) but it is not in Haiku yet. The default will change once it is.
+
+Optional: `cursor_tint true` tints the hardware cursor magenta so you can tell it from the software cursor.
+
+## If the screen is wrong or black
+
+* At boot, hold Shift for the boot menu and enable "Use fail-safe video mode". The standard framebuffer driver takes over and `radeon_dcn` is not started.
+* To disable the driver without removing it: put `disabled true` in `/boot/home/config/settings/kernel/drivers/radeon_dcn` and reboot.
+* To uninstall: remove both packages (`radeon_dcn` and `radeon_dcn_firmware`) from `/boot/system/packages/` and reboot.
+* To turn off only the hardware cursor: remove `hw_cursor true` and reboot.
+
+## What works and what does not
+
+Works (tested on the one machine above):
+
+* The desktop on the integrated GPU in any mode from the monitor's EDID list, up to a 165 MHz pixel clock, 32-bit colour.
+* Mode switching through Screen preferences and `screenmode`; saved modes restored at boot.
+* Optional hardware cursor (ARGB shapes up to 128x128; larger cursors fall back to software by themselves), surviving mode changes and an `app_server` restart.
+* A fail-safe path: if the driver cannot bring the display up, Haiku falls back to the framebuffer driver by itself.
+
+Known limitations (from the 0.3.0-1 release notes; 0.3.0-2 has the same features):
+
+* No 3D acceleration, no page flipping.
+* No DPMS (the monitor does not go to sleep), no hotplug (connect the monitor before booting), no multi-monitor, no HDMI audio, no 16-bit or 8-bit colour modes.
+* Under load, a rare hardware-cursor move can take longer than 2 ms (a single late pointer frame). The cause is not confirmed.
+* Video playing under the hardware cursor has not been tested.
+* With the hardware cursor, drag images do not appear unless `app_server` is patched (see above).
+
+## Reporting problems
+
+Please open an issue on GitHub and attach the `radeon_dcn` lines of the syslog:
+
+```
+grep radeon_dcn /var/log/syslog > radeon_dcn-log.txt
+```
+
+Include: the output of `listdev` for the GPU (PCI IDs), the monitor and how it is connected, the Haiku revision (`uname -a`), the package version, and what you saw (black screen, wrong colours, blink, hang). If the machine went to the kernel debugger, a photo of the screen helps.
 
 ## Licence
 
-Our code is MIT (`LICENSE`, Copyright 2026 Druware). Any code taken from Linux
-`amdgpu` keeps its AMD MIT notice. The firmware blobs are AMD's and are
-covered by `LICENSE.amdgpu`, not MIT. They are fetched by
-`tools/fetch_firmware.sh`, never committed, and ship only in the separate
-`radeon_dcn_firmware` package.
+The driver code written for this project is MIT licensed (see `LICENSE`, Copyright 2026 Druware). The display code vendored from Linux `amdgpu` keeps its upstream notices: it is MIT, plus two header files from Linux's DRM display helpers under the HPND licence (Keith Packard). The notices travel with the binary package in `data/licenses/radeon_dcn/THIRD-PARTY-NOTICES`. Two files of the Linux display code that carry no licence grant or a proprietary AMD licence are deliberately not used (see `upstream/EXCLUDED.txt`).
+
+The firmware is AMD's, taken unmodified from `linux-firmware`, and is covered by AMD's `LICENSE.amdgpu` (redistribution in binary form only). It is not MIT and is shipped only in the separate `radeon_dcn_firmware` package.
+
+## More
+
+* [DEVELOPER.md](DEVELOPER.md): building the driver, architecture, packaging, and how to add another DCN chipset.
+* [3D-PROJECT.md](3D-PROJECT.md): the planned 3D work.
+* Plans of the earlier development phases are retired from the tree; they are available at the tag `v0.3.0-1`.

@@ -128,7 +128,7 @@ typedef enum bios_type_enum bios_type_enum;
 #include <sys/stat.h>
 #include <unistd.h>
 
-#include "../../driver/p1a/p1a_gate.h"
+#include "../../include/p1a_gate.h"
 #include "gate_cursor.h"
 #include "hdcn_os.h"
 #include "gate_modeset.h"

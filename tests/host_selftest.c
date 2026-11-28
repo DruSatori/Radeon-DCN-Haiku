@@ -14,7 +14,7 @@
  * run by tools/check_build.sh:
  *   cc -Iinclude -Isrc/kernel tests/host_selftest.c src/kernel/modeset.c
  *     src/kernel/gate_modeset.c src/kernel/gate_cursor.c
- *   ./a.out docs/trace
+ *   ./a.out tests/fixtures
  */
 #include <stdarg.h>
 #include <stdio.h>
@@ -28,7 +28,7 @@
 #include "modeset.h"
 #include "rdcn_cursor.h"
 #define P1A_HOST_TYPES
-#include "../driver/p1a/p1a_gate.h"
+#include "../include/p1a_gate.h"
 
 /* the Accelerant.h types and flags rdcn_dmode.h (the accelerant's conversion) uses */
 typedef struct {
@@ -65,7 +65,7 @@ say(const char* fmt, ...)
 	va_end(ap);
 }
 
-/* a docs/trace/p2b-edid-*.txt fixture: '#' lines skipped, hex bytes otherwise */
+/* a tests/fixtures/p2b-edid-*.txt fixture: '#' lines skipped, hex bytes otherwise */
 static size_t
 load(const char* dir, const char* name, uint8* buf, size_t max)
 {
@@ -201,7 +201,7 @@ pattern_cases(void)
 }
 
 /*
- * P2b.3b replay: a recorded dry plan (docs/trace/p2b*-head*-plan.txt) through GATE_MODESET.
+ * P2b.3b replay: a recorded dry plan (tests/fixtures/p2b*-head*-plan.txt) through GATE_MODESET.
  * Returns the refused writes (~0u: no fixture); with show, one line per refusal.
  */
 static uint32
@@ -1471,7 +1471,7 @@ cursor_cases(const char* dir)
 }
 
 /*
- * P2c.1: the dry cursor plans of the box (docs/trace/p2c1-native-plans.txt) through GATE_CURSOR,
+ * P2c.1: the dry cursor plans of the box (tests/fixtures/p2c1-native-plans.txt) through GATE_CURSOR,
  * one gc_call per "call" line, the programmed address kept across calls as in the kernel
  */
 enum { CP_MAX = 512 };
@@ -1560,7 +1560,7 @@ cursor_plan_cases(const char* dir)
 {
 	char what[320];
 	if (!cp_load(dir, "p2c1-native-plans.txt")) {
-		check(0, "cursor plan: docs/trace/p2c1-native-plans.txt missing");
+		check(0, "cursor plan: tests/fixtures/p2c1-native-plans.txt missing");
 		return;
 	}
 	uint32 calls, most, ref = cp_replay(sCpW, 0, sCpN, &calls, &most);
@@ -1632,7 +1632,7 @@ cursor_plan_cases(const char* dir)
 int
 main(int argc, char** argv)
 {
-	const char* dir = argc > 1 ? argv[1] : "docs/trace";
+	const char* dir = argc > 1 ? argv[1] : "tests/fixtures";
 	list_case(dir, "samsung-c27f591", RDCN_LIST_EDID,
 		"640x480@60 720x480@60 720x576@50 800x600@56 800x600@60 800x600@72 1024x768@60"
 		" 1024x768@70 1280x720@50 1280x720@60 1280x800@60 1280x1024@60 1440x900@60 1600x900@60"

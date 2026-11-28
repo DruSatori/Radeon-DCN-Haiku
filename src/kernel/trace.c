@@ -957,7 +957,7 @@ trace_commit_report(uint32 from, uint32 to, const char* s)
 
 /*
  * A dry plan's writes [from, to) through GATE_MODESET for sGm (as the host
- * replay of docs/trace/p2b3-head*-plan.txt): one line per write that is not
+ * replay of tests/fixtures/p2b3-head*-plan.txt): one line per write that is not
  * open or same value, then the totals.
  */
 bool

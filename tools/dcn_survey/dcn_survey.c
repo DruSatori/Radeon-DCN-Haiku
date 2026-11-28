@@ -127,7 +127,7 @@
 #define VESA_CLONE_FRAME_BUFFER	(B_DEVICE_OP_CODES_END + 2)
 
 /* DMCUB window tables and p1a_vram_offset() */
-#include "../../driver/p1a/p1a_gate.h"
+#include "../../include/p1a_gate.h"
 
 /* per-instance byte offsets, from the table above */
 static const uint32 rSurfConfig[4]  = { 0x0ea94, 0x0ee04, 0x0f174, 0x0f4e4 };
@@ -251,7 +251,7 @@ same_permille(const volatile uint8* a, const volatile uint8* b, size_t n)
  * DMCUB_UNDEFINED_ADDRESS_FAULT_ADDR 2306                     0x0dae8
  * DMCUB_TIMER_CURRENT               2312                      0x0daf4
  * DMCUB_CNTL2                       2316                      0x0db00
- * DMCUB_REGIONr / REGION3_CWw       see driver/p1a/p1a_gate.h
+ * DMCUB_REGIONr / REGION3_CWw       see include/p1a_gate.h
  * MP0_SMN_C2PMSG_33/35/36           mp_13_0_4_offset.h:33/37/39   0x58184 0x5818c 0x58190
  * MP0_SMN_C2PMSG_64/67/69/70/71     mp_13_0_4_offset.h:95/101/105/107/109
  *                                   0x58200 0x5820c 0x58214 0x58218 0x5821c

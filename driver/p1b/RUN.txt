@@ -9,7 +9,7 @@ never through BAR0. The TMR is at VRAM 128 MiB and is never mapped by us.
 0. Reboot first: P1b.1 left the DMCUB held in reset, and only a reboot brings
    back the VBIOS DMUB. Wait for the desktop, then build (read-only):
    ssh haiku780 'shutdown -r'
-   scp driver/p1a/p1a_gate.h haiku780:radeon_dcn/p1a/
+   scp include/p1a_gate.h haiku780:radeon_dcn/include/
    scp driver/p1b/Makefile driver/p1b/radeon_dcn_p1b.c driver/p1b/p1b_parsecheck.c haiku780:radeon_dcn/p1b/
    ssh haiku780 'cd ~/radeon_dcn/p1b && make && gcc -w -I/boot/system/develop/headers/private/kernel -o p1b_parsecheck p1b_parsecheck.c && ./p1b_parsecheck | tail -1'
    Expect no warnings and "parsecheck PASS: fw_inst_size 0x556a0 fb_size

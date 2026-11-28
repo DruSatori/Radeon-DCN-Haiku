@@ -41,7 +41,7 @@ endforeach
 haiku_kernel_inc = ['-isystem', sysroot / 'headers/private/kernel']
 
 fs = import('fs')
-objcopy = find_program('x86_64-linux-gnu-objcopy')
+objcopy = find_program(meson.is_cross_build() ? 'x86_64-linux-gnu-objcopy' : 'objcopy')
 link_addon = files('tools/link_addon.py')
 
 # Kernel add-ons are linked by tools/link_addon.py: like makefile-engine

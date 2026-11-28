@@ -4,7 +4,7 @@
 
 ## Status
 
-As of November 28, 2026 the 2D work is complete and a release for x86_64 is available on the [Releases page](https://github.com/DruSatori/Radeon-DCN-Haiku/releases). The current package is `radeon_dcn` 0.3.0-2 (features as 0.3.0-1: 2D desktop, any mode in the monitor's EDID list up to a 165 MHz pixel clock, optional hardware cursor, firmware package `radeon_dcn_firmware-20261019-1`). 3D acceleration is planned but not started, see [3D-PROJECT.md](3D-PROJECT.md).
+As of November 28, 2026 the 2D work is complete and a release for x86_64 is available on the [Releases page](https://github.com/DruSatori/Radeon-DCN-Haiku/releases). The current package is `radeon_dcn` 0.3.0-3 (features as 0.3.0-1: 2D desktop, any mode in the monitor's EDID list up to a 165 MHz pixel clock, optional hardware cursor, firmware package `radeon_dcn_firmware-20261019-1`). 3D acceleration is planned but not started, see [3D-PROJECT.md](3D-PROJECT.md).
 
 This project is kept out of the Haiku source tree and is installed as a package. The reason is not that the code is under the GPL: the code taken from Linux `amdgpu` is MIT (and a few files HPND) licensed, and the driver's own code is MIT. The reasons are the size of the port (a vendored subset of about 640 files from the Linux tree, plus a Linux API shim) which is too large to merge into Haiku in pieces, and that the AMD firmware is not open source (see Licence). Whether to propose it for Haiku is a separate decision for later, once the driver is stable.
 
@@ -28,7 +28,7 @@ It has been tested on one machine: Ryzen 9 8945HS (PCI `1002:1900`, revision c4)
 
 ## Requirements
 
-* Haiku `r1~beta6_hrev60072` or later, x86_64.
+* Haiku R1/beta6 (`r1~beta6_hrev59866`) or later, x86_64.
 * The packages `radeon_dcn` and `radeon_dcn_firmware` (the driver package requires the firmware package).
 * A monitor connected before you boot (hotplug is not supported yet).
 
@@ -36,7 +36,7 @@ It has been tested on one machine: Ryzen 9 8945HS (PCI `1002:1900`, revision c4)
 
 Go to the [Releases page](https://github.com/DruSatori/Radeon-DCN-Haiku/releases) and download, from the newest release:
 
-* `radeon_dcn-0.3.0-2-x86_64.hpkg`
+* `radeon_dcn-0.3.0-3-x86_64.hpkg`
 * `radeon_dcn_firmware-20261019-1-any.hpkg`
 
 The release notes list an md5 for each file; compare it with `md5sum` after downloading.
@@ -87,7 +87,7 @@ Works (tested on the one machine above):
 * Optional hardware cursor (ARGB shapes up to 128x128; larger cursors fall back to software by themselves), surviving mode changes and an `app_server` restart.
 * A fail-safe path: if the driver cannot bring the display up, Haiku falls back to the framebuffer driver by itself.
 
-Known limitations (from the 0.3.0-1 release notes; 0.3.0-2 has the same features):
+Known limitations (from the 0.3.0-1 release notes; 0.3.0-3 has the same features):
 
 * No 3D acceleration, no page flipping.
 * No DPMS (the monitor does not go to sleep), no hotplug (connect the monitor before booting), no multi-monitor, no HDMI audio, no 16-bit or 8-bit colour modes.

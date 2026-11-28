@@ -32,13 +32,15 @@ target_args = [
   '-nostdinc', '-I' + gcc_include,
   '-D_KERNEL_MODE=1', '-mno-red-zone',
 ]
-# the box gcc's built-in include order (cc -v -E), kernel subset
+# the box gcc's built-in include order (cc -v -E), kernel subset. Native: these are gcc's default
+# dirs, and meson drops '-isystem' of a default dir; '-idirafter' is kept.
+isys = meson.is_cross_build() ? '-isystem' : '-idirafter'
 haiku_inc = []
 foreach d : ['os', 'os/app', 'os/device', 'os/drivers', 'os/kernel', 'os/storage',
              'os/support', 'os/interface', 'bsd', 'glibc', 'gnu', 'posix', '']
-  haiku_inc += ['-isystem', sysroot / 'headers' / d]
+  haiku_inc += [isys, sysroot / 'headers' / d]
 endforeach
-haiku_kernel_inc = ['-isystem', sysroot / 'headers/private/kernel']
+haiku_kernel_inc = [isys, sysroot / 'headers/private/kernel']
 
 fs = import('fs')
 objcopy = find_program(meson.is_cross_build() ? 'x86_64-linux-gnu-objcopy' : 'objcopy')
@@ -141,10 +143,10 @@ host_lib = static_library('host',
   'src/kernel/scanout.c', 'src/kernel/modeset.c', 'src/kernel/gate_modeset.c',
   'src/kernel/gate_cursor.c',
   c_args: addon_args + haiku_inc + haiku_kernel_inc + dc_nofpu + ours + [
-    '-isystem', sysroot / 'headers/private/graphics/common',
+    isys, sysroot / 'headers/private/graphics/common',
     # P2a: vesa_info.h (the framebuffer driver's ioctls and shared info) and its Accelerant.h
-    '-isystem', sysroot / 'headers/private/graphics/vesa',
-    '-isystem', sysroot / 'headers/os/add-ons/graphics',
+    isys, sysroot / 'headers/private/graphics/vesa',
+    isys, sysroot / 'headers/os/add-ons/graphics',
     '-I' + meson.project_source_root() / 'include', '-I' + meson.project_source_root() / 'shim'])
 
 radeon_dcn = custom_target('radeon_dcn',
@@ -155,9 +157,9 @@ radeon_dcn = custom_target('radeon_dcn',
 
 # ---- radeon_dcn.accelerant (P2a.5, plan 3.1): user space, linked against the box's libroot.so ----
 accel_args = ['-std=gnu11', '-O2'] + ours + haiku_inc + [
-  '-isystem', sysroot / 'headers/private/graphics/common',
-  '-isystem', sysroot / 'headers/private/graphics/vesa',
-  '-isystem', sysroot / 'headers/os/add-ons/graphics',
+  isys, sysroot / 'headers/private/graphics/common',
+  isys, sysroot / 'headers/private/graphics/vesa',
+  isys, sysroot / 'headers/os/add-ons/graphics',
   '-I' + meson.project_source_root() / 'include']
 foreach a : target_args
   if a not in ['-D_KERNEL_MODE=1', '-mno-red-zone']

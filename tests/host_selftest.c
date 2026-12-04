@@ -10,10 +10,11 @@
  * accelerant's list, SET policy, display_mode conversion and pixel-clock
  * limits on the Samsung fixture; (P2c.0a) the cursor layout, shape checks,
  * converter, A/B choice, GATE_CURSOR and the machine's quiesce/rearm; (P2c.1) the
- * box's dry cursor plans replayed through GATE_CURSOR, with mutated copies. Built and
+ * box's dry cursor plans replayed through GATE_CURSOR, with mutated copies; (3D S2) the GFX
+ * firmware part parser (gfx_fw.c), with an optional firmware directory as argv[2]. Built and
  * run by tools/check_build.sh:
  *   cc -Iinclude -Isrc/kernel tests/host_selftest.c src/kernel/modeset.c
- *     src/kernel/gate_modeset.c src/kernel/gate_cursor.c
+ *     src/kernel/gate_modeset.c src/kernel/gate_cursor.c src/kernel/gfx_fw.c
  *   ./a.out tests/fixtures
  */
 #include <stdarg.h>
@@ -27,6 +28,7 @@
 #include "gate_cursor.h"
 #include "modeset.h"
 #include "rdcn_cursor.h"
+#include "gfx_fw.h"
 #define P1A_HOST_TYPES
 #include "../include/p1a_gate.h"
 
@@ -1629,6 +1631,179 @@ cursor_plan_cases(const char* dir)
 	}
 }
 
+/*
+ * 3D S2: the GFX firmware part parser (gfx_fw.c). Zero-payload images of the 20261019 files are
+ * rebuilt from their recorded headers (tests/fixtures/gfx-fw-headers-20261019.txt) and must give
+ * docs/3D-BRINGUP-SEQUENCE.md 7.3's parts, order, types, sizes and 4 KiB slots (0x197000 in all);
+ * mutated headers must be refused (RS64, unknown RLC version, wrong size, a part outside its file,
+ * 32-bit wrap) or change the list as Linux would (an RLC sub-image of size 0 skipped, one of
+ * non-zero size added). With a firmware directory (argv[2]), the real files must give the same.
+ */
+static const struct { const char* name; uint32 type, off, size; } kGfxParts[] = {
+	{ "SDMA_UCODE_TH0", 71, 256, 17408 }, { "SDMA_UCODE_TH1", 72, 17664, 16896 },
+	{ "CP_PFP", 2, 256, 263168 }, { "CP_ME", 1, 256, 263168 }, { "CP_MEC1", 4, 256, 267008 },
+	{ "CP_MES", 33, 256, 135648 }, { "CP_MES_DATA", 34, 135904, 131072 },
+	{ "CP_MES1", 81, 256, 104272 }, { "CP_MES1_DATA", 82, 104528, 131072 },
+	{ "IMU_I", 68, 256, 66048 }, { "IMU_D", 69, 66304, 66048 },
+	{ "RLC_RESTORE_LIST_GPM_MEM", 20, 25344, 2560 }, { "RLC_RESTORE_LIST_SRM_MEM", 21, 27904, 21104 },
+	{ "RLC_IRAM", 26, 49008, 66048 }, { "RLC_DRAM", 48, 115056, 33280 },
+	{ "RLC_P", 25, 148336, 8704 }, { "RLC_G", 8, 256, 25088 },
+};
+static uint8* sGfxImg[GFX_FW_FILES];
+
+static void
+put32(uint8* p, uint32 v)
+{
+	p[0] = v;
+	p[1] = v >> 8;
+	p[2] = v >> 16;
+	p[3] = v >> 24;
+}
+
+static bool
+gfx_images(const char* dir, struct gfx_fw_file f[GFX_FW_FILES])
+{
+	char path[512], line[4096];
+	snprintf(path, sizeof(path), "%s/gfx-fw-headers-20261019.txt", dir);
+	FILE* fp = fopen(path, "r");
+	uint32 got = 0;
+	if (fp == NULL)
+		return false;
+	while (fgets(line, sizeof(line), fp) != NULL) {
+		char* tok = strtok(line, " \r\n");
+		int i = 0;
+		while (tok != NULL && tok[0] != '#' && i < GFX_FW_FILES && strcmp(tok, gfx_fw_names[i]) != 0)
+			i++;
+		if (tok == NULL || tok[0] == '#' || i == GFX_FW_FILES)
+			continue;
+		uint32 w[64], n = 0;
+		while (n < 64 && (tok = strtok(NULL, " \r\n")) != NULL)
+			w[n++] = strtoul(tok, NULL, 16);
+		if (n < 8 || w[0] < n * 4)
+			continue;
+		free(sGfxImg[i]);
+		sGfxImg[i] = calloc(1, w[0]);
+		for (uint32 k = 0; k < n; k++)
+			put32(sGfxImg[i] + k * 4, w[k]);
+		f[i] = (struct gfx_fw_file){ sGfxImg[i], w[0] };
+		got |= 1u << i;
+	}
+	fclose(fp);
+	return got == (1u << GFX_FW_FILES) - 1;
+}
+
+/* the parts match 7.3 exactly: order, type, offset, size, contiguous aligned slots */
+static bool
+gfx_parts_ok(const struct gfx_fw_file f[GFX_FW_FILES])
+{
+	struct gfx_fw_part p[GFX_FW_MAX_PARTS];
+	uint32 total, slot = 0;
+	const char* why = NULL;
+	int n = gfx_fw_parts(f, p, &total, &why);
+	bool ok = n == (int)(sizeof(kGfxParts) / sizeof(kGfxParts[0])) && total == 0x197000;
+	for (int i = 0; ok && i < n; i++) {
+		ok = strcmp(p[i].name, kGfxParts[i].name) == 0 && p[i].fw_type == kGfxParts[i].type
+			&& p[i].offset == kGfxParts[i].off && p[i].size == kGfxParts[i].size && p[i].slot == slot
+			&& p[i].slot % GFX_FW_SLOT_ALIGN == 0;
+		slot += (p[i].size + 4095) & ~4095u;
+	}
+	if (!ok)
+		printf("     want 17 parts of 7.3, total 0x197000; got %d (%s), total 0x%x\n", n,
+			n < 0 ? why : "list differs", n < 0 ? 0 : total);
+	return ok;
+}
+
+/* one mutation of file i's header dword at byte off: the parse result, then restored */
+static int
+gfx_mutated(struct gfx_fw_file f[GFX_FW_FILES], int i, uint32 off, uint32 v, struct gfx_fw_part* p,
+	const char** why)
+{
+	uint8* b = (uint8*)f[i].data;
+	uint32 old = b[off] | b[off + 1] << 8 | b[off + 2] << 16 | (uint32)b[off + 3] << 24, total;
+	put32(b + off, v);
+	int n = gfx_fw_parts(f, p, &total, why);
+	put32(b + off, old);
+	return n;
+}
+
+static void
+gfx_cases(const char* dir, const char* fwdir)
+{
+	struct gfx_fw_file f[GFX_FW_FILES];
+	struct gfx_fw_part p[GFX_FW_MAX_PARTS];
+	const char* why = "";
+	memset(f, 0, sizeof(f));
+	bool have = gfx_images(dir, f);
+	check(have && gfx_parts_ok(f), "gfx firmware: the 20261019 headers give the 17 parts of 7.3"
+		" in order, slots 4 KiB aligned, 0x197000 bytes");
+	if (!have)
+		return;
+	static const struct { int file; uint32 off, v; const char* what; } kBad[] = {
+		{ GFX_FW_PFP, 8, 2, "PFP header v2.0 (RS64)" },
+		{ GFX_FW_MEC, 8, 0x00010002, "MEC header v2.1" },
+		{ GFX_FW_RLC, 8, 0x00040002, "RLC header v2.4 (tap delays)" },
+		{ GFX_FW_SDMA, 8, 0x00000003, "SDMA header v3.0 (RS64)" },
+		{ GFX_FW_ME, 0, 0x00040504, "ME size_bytes != file size" },
+		{ GFX_FW_IMU, 4, 0x10000000, "IMU header_size_bytes past the file" },
+		{ GFX_FW_RLC, 4, 0x00000030, "RLC header too short for v2.3" },
+		{ GFX_FW_SDMA, 48, 0x00008600, "SDMA TH1 offset: part past the file" },
+		{ GFX_FW_SDMA, 36, 0, "SDMA TH0 size 0" },
+		{ GFX_FW_MEC, 40, 0x40000000, "MEC jt_size * 4 wraps" },
+		{ GFX_FW_MEC, 40, 0x00010600, "MEC jump table larger than the ucode" },
+		{ GFX_FW_IMU, 32, 0xffffff00, "IMU iram size wraps the IMU_D offset" },
+		{ GFX_FW_MES, 52, 0xfffffff0, "MES data offset wraps" },
+		{ GFX_FW_MES1, 36, 0x00039751, "MES1 ucode size past the file" },
+		{ GFX_FW_RLC, 164, 0x00020000, "RLC DRAM size past the file" },
+		{ GFX_FW_PFP, 24, 0x00040600, "PFP array offset past the file" },
+	};
+	uint32 bad = 0;
+	for (size_t i = 0; i < sizeof(kBad) / sizeof(kBad[0]); i++)
+		if (gfx_mutated(f, kBad[i].file, kBad[i].off, kBad[i].v, p, &why) >= 0) {
+			printf("     not refused: %s\n", kBad[i].what);
+			bad++;
+		}
+	check(bad == 0, "gfx firmware: 16 mutated headers refused");
+	bool rs64 = gfx_mutated(f, GFX_FW_PFP, 8, 2, p, &why) < 0 && strstr(why, "RS64") != NULL;
+	check(rs64, "gfx firmware: RS64 CP firmware refused with a clear reason");
+	struct gfx_fw_file miss[GFX_FW_FILES];
+	memcpy(miss, f, sizeof(miss));
+	miss[GFX_FW_MES1].data = NULL;
+	uint32 total;
+	check(gfx_fw_parts(miss, p, &total, &why) < 0, "gfx firmware: a missing file refused");
+	/* an RLC_RESTORE_LIST_CNTL of 100 bytes at 25344 is sent (type 22) before GPM; RLC_G last */
+	int n = gfx_mutated(f, GFX_FW_RLC, 116, 100, p, &why);
+	check(n == 18 && p[11].fw_type == 22 && p[11].size == 100 && p[11].offset == 25344
+		&& p[12].fw_type == 20 && p[17].fw_type == 8, "gfx firmware: a non-zero RLC CNTL image"
+		" added in Linux order");
+	n = gfx_mutated(f, GFX_FW_RLC, 156, 0, p, &why);
+	check(n == 16 && p[13].fw_type == 48 && p[15].fw_type == 8, "gfx firmware: an RLC IRAM of"
+		" size 0 skipped");
+	check(gfx_parts_ok(f), "gfx firmware: the images unchanged after the mutations");
+	if (fwdir == NULL)
+		return;
+	/* the real files (tools/fetch_firmware.sh output, its amdgpu/ directory) */
+	uint8* real[GFX_FW_FILES] = { 0 };
+	bool read = true;
+	for (int i = 0; i < GFX_FW_FILES; i++) {
+		char path[512];
+		snprintf(path, sizeof(path), "%s/%s", fwdir, gfx_fw_names[i]);
+		FILE* fp = fopen(path, "rb");
+		long len = 0;
+		if (fp != NULL && fseek(fp, 0, SEEK_END) == 0 && (len = ftell(fp)) > 0) {
+			rewind(fp);
+			real[i] = malloc(len);
+			read = read && fread(real[i], 1, len, fp) == (size_t)len;
+		} else
+			read = false;
+		if (fp != NULL)
+			fclose(fp);
+		f[i] = (struct gfx_fw_file){ real[i], (uint32)len };
+	}
+	check(read && gfx_parts_ok(f), "gfx firmware: the real 20261019 files give the same parts");
+	for (int i = 0; i < GFX_FW_FILES; i++)
+		free(real[i]);
+}
+
 int
 main(int argc, char** argv)
 {
@@ -1672,6 +1847,7 @@ main(int argc, char** argv)
 	gop_cases();
 	cursor_cases(dir);
 	cursor_plan_cases(dir);
+	gfx_cases(dir, argc > 2 ? argv[2] : NULL);
 	printf("host selftest: %s (%d failed)\n", sBad == 0 ? "PASS" : "FAIL", sBad);
 	return sBad != 0;
 }

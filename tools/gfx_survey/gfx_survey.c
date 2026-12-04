@@ -19,7 +19,7 @@
  *
  * Register byte offsets into BAR5 = (segment base + dword offset) * 4.
  * Segment bases from this box's IP discovery table (tools/ipdisc -m on
- * haiku780, tests/fixtures/gfx-survey-haiku780.txt has the run):
+ * haiku780, tests/fixtures/ipdisc-haiku780.txt has the run):
  *   GC 11.0.1      0x1260 0xa000 0x2402c00   (SDMA0 6.0.1 has the same bases)
  *   MMHUB 3.0.1    0x13200 0x1a000 0x2408800
  *   OSSSYS(IH) 6.0.1  0x10a0 0x240a000
@@ -140,7 +140,8 @@ static const struct reg kRegs[] = {
 	{ "RLC_CNTL",                                  0x3b000 },	/* :9800  0x4c00 1 */
 	{ "RLC_STAT",                                  0x3b010 },	/* :9804  0x4c04 1 */
 	{ "RLC_GPM_STAT",                              0x3b9ac },	/* :10370 0x4e6b 1 */
-	{ "RLC_RLCS_BOOTLOAD_STATUS",                  0x3ba08 },	/* :10418 0x4e82 1 */
+	/* the GC 11.0.1 variant (gfx_v11_0.c:62-63, 3165-3174), not the header's 0x4e82 (0x3ba08) */
+	{ "RLC_RLCS_BOOTLOAD_STATUS",                  0x3b9f8 },	/* gfx_v11_0.c:62 0x4e7e 1 */
 	{ "RLC_PG_CNTL",                               0x3b10c },	/* :9888  0x4c43 1 */
 	{ "RLC_CGCG_CGLS_CTRL",                        0x3b124 },	/* :9898  0x4c49 1 */
 	{ "RLC_SAFE_MODE",                             0x2a600 },	/* :10574 0x0980 1 */

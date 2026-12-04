@@ -63,7 +63,7 @@
  * set_mode ADOPT with the plane on the GOP surface, no CRC, under
  * GATE_COMMIT; the gate is closed after it); exclusive with the commands
  * above. Settings ~/config/settings/kernel/drivers/radeon_dcn: disabled,
- * fail_at <step>, stop_after <step|none>, framebuffer_accelerant.
+ * fail_at <step>, stop_after <step|none>, framebuffer_accelerant, gfx_bringup (3D S0-S4, psp.c).
  * P2a.5: the signature is radeon_dcn.accelerant (framebuffer_accelerant true:
  * framebuffer.accelerant as in P2a.4); RDCN_GET_RETRACE_SEM gives the caller's
  * team a semaphore that a read-only poller thread releases once per frame.
@@ -165,7 +165,7 @@ EXPORT int32 api_version = B_CUR_DRIVER_API_VERSION;
 struct host gHost;
 
 static pci_module_info* sPci;
-static area_id sMmioArea = -1, sCarveArea = -1;
+static area_id sMmioArea = -1, sCarveArea = -1, sGfxArea = -1;
 static uint64 sBar0, sBar0Size;
 static struct dcn_backend* sBackend;
 static int32 sCommandRan;
@@ -350,6 +350,19 @@ map_carve_out(void)
 		(unsigned long long)CARVE_OFFSET, (unsigned long long)vram,
 		sCarveArea >= 0 ? "mapped" : strerror(sCarveArea),
 		(unsigned long long)(CARVE_OFFSET + DC_CARVE_OFF), DC_CARVE_SIZE);
+	if (!gHost.gfx)
+		return;
+	/* 3D S1: the GFX staging window, same alias and attributes (psp.c checks its placement) */
+	if (GFX_CARVE_OFFSET + GFX_CARVE_MAP <= vram)
+		sGfxArea = map_physical_memory(DRIVER_NAME " gfx staging", phys + GFX_CARVE_OFFSET,
+			GFX_CARVE_MAP, B_ANY_KERNEL_ADDRESS | B_UNCACHED_MEMORY,
+			B_KERNEL_READ_AREA | B_KERNEL_WRITE_AREA, &virt);
+	if (sGfxArea >= 0)
+		gHost.gfx_carve = virt;
+	report("carve-out: GFX staging window VRAM 0x%llx + 0x%llx %s\n",
+		(unsigned long long)GFX_CARVE_OFFSET, (unsigned long long)GFX_CARVE_MAP,
+		sGfxArea >= 0 ? "mapped" : "NOT mapped (3D path off)");
+	gHost.gfx = sGfxArea >= 0;
 }
 
 static void
@@ -363,10 +376,12 @@ free_all(void)
 	worker_stop();
 	if (sCarveArea >= 0)
 		delete_area(sCarveArea);
+	if (sGfxArea >= 0)
+		delete_area(sGfxArea);
 	if (sMmioArea >= 0)
 		delete_area(sMmioArea);
-	sCarveArea = sMmioArea = -1;
-	gHost.carve = NULL;
+	sCarveArea = sMmioArea = sGfxArea = -1;
+	gHost.carve = gHost.gfx_carve = NULL;
 	gHost.mmio = NULL;
 	psp_free();
 	free(gHost.vbios);
@@ -712,6 +727,14 @@ init_driver(void)
 	}
 	gHost.mmio = virt;
 	gHost.mmio_size = bar5Size;
+	/* 3D S0-S4 (docs/3D-BRINGUP-SEQUENCE.md 3): off by default; off, nothing of it runs */
+	void* set = load_driver_settings(DRIVER_NAME);
+	gHost.gfx = get_driver_boolean_parameter(set, "gfx_bringup", false, true);
+	if (set != NULL)
+		unload_driver_settings(set);
+	if (gHost.gfx)
+		report("settings: gfx_bringup true: GFX firmware, EnableGfxImu and the RLC bootload poll"
+			" at the bring-up's PSP step (3D S0-S4)\n");
 	map_carve_out();
 
 	uint32 strap = rd(NBIO_STRAP0);

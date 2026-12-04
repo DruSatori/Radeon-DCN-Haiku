@@ -48,6 +48,7 @@
 #include <unistd.h>
 
 #include "../../include/p1a_gate.h"
+#include "gfx_fw.h"
 
 /* loose install first (shadows the package, as find_paths orders them) */
 static const char* const kFwDirs[] = {
@@ -98,6 +99,18 @@ static const char* const kFwDirs[] = {
 #define PSP_WAIT_US		100000		/* PSP:768-781 */
 #define PSP_CMD_WAIT_US		6000000		/* PSP:303, 918-929 */
 #define WIN_TOP_MASK		0x1fffffffu
+/* 3D S2-S4 (docs/3D-BRINGUP-SEQUENCE.md 7.4, 8, 9.1, Appendix A) */
+#define GFX_CMD_AUTOLOAD_RLC	0x21		/* GIF:110 */
+#define PCIE_INDEX2		0x00038		/* BIF_BX0_PCIE_INDEX2, nbio_7_7_0_offset.h dword 0xe */
+#define PCIE_DATA2		0x0003c
+#define SMN_MP1_FW_FLAGS	0x3b10028u	/* MP1_Public | smnMP1_V13_0_4_FIRMWARE_FLAGS */
+#define MP1_C2PMSG_66		0x58a08		/* message (smu_v13_0_4_ppt.c:1134-1136) */
+#define MP1_C2PMSG_82		0x58a48		/* argument */
+#define MP1_C2PMSG_90		0x58a68		/* response */
+#define PPSMC_ENABLE_GFX_IMU	0x16		/* smu_v13_0_4_ppsmc.h */
+#define RLC_BOOTLOAD_STATUS	0x3b9f8		/* GC 11.0.1 variant, dword 0x4e7e idx 1 (gfx_v11_0.c:62-63) */
+#define CP_STAT			0x08680
+#define GFX_WAIT_US		2000000		/* SMU response and bootload budget (spec 8, 9.1) */
 
 static uint8* sFw;
 static size_t sFwSize;
@@ -107,6 +120,13 @@ static uint32 sTocSize, sTocOff;
 static uint32 sFence, sTmrSize;
 static bool sRingCreated, sWriteFault;
 static int sWrites;
+/* 3D (setting gfx_bringup): the GFX firmware files and their parts (gfx_fw.c) */
+static uint8* sGfxFile[GFX_FW_FILES];
+static struct gfx_fw_part sGfxPart[GFX_FW_MAX_PARTS];
+static int sGfxN;
+static uint32 sGfxTotal;
+static void gfx_prepare(void);
+static bool windows_clear(const struct p1a_gate* g, const char* what, uint64 off, uint64 len);
 
 static uint32
 rd(uint32 off)
@@ -176,9 +196,9 @@ report_poll(const char* s, const char* what, bool ok, bigtime_t dt, uint32 v,
 }
 
 static bool
-fill_at(const char* s, const char* name, uint32 boOff, const uint8* src, uint32 len)
+fill_ptr(const char* s, const char* name, volatile uint32* dst, uint64 vram, const uint8* src,
+	uint32 len)
 {
-	volatile uint32* dst = carve(boOff);
 	uint32 n = (len + 3) / 4, bad = 0, v;
 	for (uint32 i = 0; i < n; i++) {
 		v = 0;
@@ -193,9 +213,15 @@ fill_at(const char* s, const char* name, uint32 boOff, const uint8* src, uint32 
 		bad += dst[i] != v;
 	}
 	report("%s: %s %s 0x%x bytes at VRAM 0x%llx, read back %s\n", s,
-		src != NULL ? "copied" : "zeroed", name, len,
-		(unsigned long long)(CARVE_OFFSET + boOff), bad ? "MISMATCH" : "ok");
+		src != NULL ? "copied" : "zeroed", name, len, (unsigned long long)vram,
+		bad ? "MISMATCH" : "ok");
 	return bad == 0;
+}
+
+static bool
+fill_at(const char* s, const char* name, uint32 boOff, const uint8* src, uint32 len)
+{
+	return fill_ptr(s, name, carve(boOff), CARVE_OFFSET + boOff, src, len);
 }
 
 static bool
@@ -260,7 +286,76 @@ psp_prepare(void)
 	}
 	report("toc: %s 0x%lx bytes, ucode_size 0x%x array_offset 0x%x\n", TOC_NAME,
 		(unsigned long)tocFile, sTocSize, sTocOff);
+	if (gHost.gfx)
+		gfx_prepare();
 	return true;
+}
+
+/* 3D: stop the path (log why); the 2D bring-up goes on */
+static void
+gfx_stop(const char* why)
+{
+	report("gfx: %s; 3D path stopped\n", why);
+	gHost.gfx = false;
+	for (int i = 0; i < GFX_FW_FILES; i++) {
+		free(sGfxFile[i]);
+		sGfxFile[i] = NULL;
+	}
+}
+
+/* 3D S0 (read only): the GFX firmware files and their parts (gfx_fw.c) */
+static void
+gfx_prepare(void)
+{
+	struct gfx_fw_file f[GFX_FW_FILES];
+	const char* why;
+	for (int i = 0; i < GFX_FW_FILES; i++) {
+		size_t size = 0;
+		bool ok = read_file(gfx_fw_names[i], &sGfxFile[i], &size, FW_MAX_SIZE);
+		if (!ok && i == GFX_FW_MES) {	/* the scheduler pipe's fallback (spec 7.2) */
+			free(sGfxFile[i]);
+			sGfxFile[i] = NULL;
+			ok = read_file(gfx_fw_mes_fallback, &sGfxFile[i], &size, FW_MAX_SIZE);
+		}
+		if (!ok) {
+			gfx_stop("a GFX firmware file is missing or unreadable");
+			return;
+		}
+		f[i] = (struct gfx_fw_file){ sGfxFile[i], (uint32)size };
+	}
+	sGfxN = gfx_fw_parts(f, sGfxPart, &sGfxTotal, &why);
+	if (sGfxN < 0) {
+		report("gfx: firmware parts: %s\n", why);
+		gfx_stop("firmware headers refused");
+		return;
+	}
+	for (int i = 0; i < sGfxN; i++)
+		report("gfx: part %2d %-24s fw_type %2u %s +0x%05x size 0x%05x slot 0x%06x\n", i + 1,
+			sGfxPart[i].name, sGfxPart[i].fw_type, gfx_fw_names[sGfxPart[i].file],
+			sGfxPart[i].offset, sGfxPart[i].size, sGfxPart[i].slot);
+	report("gfx: %d parts, staging 0x%x bytes (window 0x%llx at VRAM 0x%llx), CP F32 (header"
+		" v1.0)\n", sGfxN, sGfxTotal, (unsigned long long)GFX_CARVE_MAP,
+		(unsigned long long)GFX_CARVE_OFFSET);
+}
+
+/* 3D S1 checks: the staging window clear of the first mapping, the TMR, the reserved top
+ * and every enabled DMCUB window; parts fit, every slot page aligned */
+static void
+gfx_checks(struct p1a_gate* g)
+{
+	bool ok = gHost.gfx_carve != NULL && sGfxN > 0 && sGfxTotal <= GFX_CARVE_MAP
+		&& GFX_CARVE_OFFSET >= CARVE_OFFSET + CARVE_MAP
+		&& GFX_CARVE_OFFSET + GFX_CARVE_MAP <= TMR_OFFSET
+		&& TMR_OFFSET + TMR_MAX <= g->vramSize - P1A_TOP_RESERVED;
+	for (int i = 0; ok && i < sGfxN; i++)
+		ok = sGfxPart[i].slot % GFX_FW_SLOT_ALIGN == 0
+			&& sGfxPart[i].slot + sGfxPart[i].size <= sGfxTotal;
+	if (!ok) {
+		gfx_stop("staging window unmapped, parts do not fit, or it overlaps the 2D buffers/TMR");
+		return;
+	}
+	if (!windows_clear(g, "GFX staging", GFX_CARVE_OFFSET, GFX_CARVE_MAP))
+		gfx_stop("the staging window overlaps a DMCUB window");
 }
 
 /* enabled DMCUB windows vs [off, off + len) (p1b windows_clear) */
@@ -330,6 +425,8 @@ psp_checks(struct p1a_gate* g)
 	uint32 pipeDis = rd(CC_DC_PIPE_DIS);	/* dmub_dcn31_is_supported */
 	if (pipeDis == 0xffffffff || !(pipeDis & DC_DMCUB_ENABLE))
 		ok = false;
+	if (ok && gHost.gfx)
+		gfx_checks(g);
 	return ok;
 }
 
@@ -422,6 +519,155 @@ submit(const char* s, const uint32 cmd[256], uint32 resp[8])
 	return done;
 }
 
+/*
+ * 3D S1 + S2 (docs/3D-BRINGUP-SEQUENCE.md 7.3-7.5), in the DMCUB's PSP session after SETUP_TMR
+ * (no second LOAD_TOC/SETUP_TMR): the staging window zeroed, each part copied to its slot and
+ * read back, LOAD_IP_FW per part in AMDGPU_UCODE_ID order, then AUTOLOAD_RLC
+ * (psp_load_non_psp_fw, PSP:3978-4057; the DMCUB follows, as its id is later). A non-zero
+ * resp.status is logged and counted and the load goes on, as Linux on bare metal (PSP:933-960).
+ * false: a fence timeout or write fault, the ring state unknown (fatal, as for the DMCUB)
+ */
+static __attribute__((noinline)) bool
+gfx_load_parts(void)
+{
+	const char* s = "S2.gfx";
+	uint32 cmd[256], resp[8], nonzero = 0;
+	volatile uint32* w = (volatile uint32*)gHost.gfx_carve;
+	bool filled = fill_ptr("S1.gfx", "GFX staging window", w, GFX_CARVE_OFFSET, NULL, GFX_CARVE_MAP);
+	for (int i = 0; filled && i < sGfxN; i++) {
+		const struct gfx_fw_part* p = &sGfxPart[i];
+		filled = fill_ptr("S1.gfx", p->name, w + p->slot / 4, GFX_CARVE_OFFSET + p->slot,
+			sGfxFile[p->file] + p->offset, p->size);
+	}
+	for (int i = 0; i < GFX_FW_FILES; i++) {	/* copied: the VRAM slots are the source now */
+		free(sGfxFile[i]);
+		sGfxFile[i] = NULL;
+	}
+	if (!filled) {
+		gfx_stop("the staging window did not read back");
+		return true;
+	}
+	gHost.gate = GATE_PSP_FW;
+	bool ok = true;
+	for (int i = 0; i <= sGfxN; i++) {
+		const char* what = i < sGfxN ? sGfxPart[i].name : "AUTOLOAD_RLC";
+		memset(cmd, 0, sizeof(cmd));
+		if (i < sGfxN) {
+			uint64 mc = gHost.fb_mc_base + GFX_CARVE_OFFSET + sGfxPart[i].slot;
+			cmd[CMDB_CMD_ID / 4] = GFX_CMD_LOAD_IP_FW;
+			cmd[CMDB_CMD / 4 + 0] = (uint32)mc;
+			cmd[CMDB_CMD / 4 + 1] = (uint32)(mc >> 32);
+			cmd[CMDB_CMD / 4 + 2] = sGfxPart[i].size;
+			cmd[CMDB_CMD / 4 + 3] = sGfxPart[i].fw_type;
+		} else
+			cmd[CMDB_CMD_ID / 4] = GFX_CMD_AUTOLOAD_RLC;	/* PSP:4368-4381, no payload */
+		ok = submit(s, cmd, resp);
+		report("%s: %2d %-24s fw_type %2u -> %s, resp.status 0x%08x\n", s, i + 1, what,
+			i < sGfxN ? sGfxPart[i].fw_type : 0, ok ? "fence ok" : "FENCE TIMEOUT", resp[0]);
+		if (!ok)
+			break;
+		nonzero += resp[0] != 0;
+	}
+	gHost.gate = GATE_DMUB;
+	if (!ok) {
+		gfx_stop("PSP fence timeout on a GFX command");
+		return false;
+	}
+	report("%s: %d LOAD_IP_FW + AUTOLOAD_RLC sent, %u with resp.status != 0\n", s, sGfxN, nonzero);
+	return true;
+}
+
+/*
+ * 3D S3 + S4 (spec 8, 9.1), after the DMCUB load, before dc_create (Linux: SMU hw_init before
+ * DM and GFX hw_init). S3: MP1 firmware flags INTERRUPTS_ENABLED through PCIE_INDEX2/DATA2
+ * (smu_v13_0_check_fw_status, smu_v13_0.c:237-259), then EnableGfxImu(1) on the 13.0.4 driver
+ * mailbox 66/82/90 (smu_cmn.c:485-627: clear the response, argument, message; poll the response
+ * up to 2 s), once, no retry. S4 (read only): RLC_RLCS_BOOTLOAD_STATUS bit 31 and CP_STAT == 0
+ * within 2 s (gfx_v11_0.c:3149-3232, budget 100 ms there), then the Appendix B checkpoints.
+ * Nothing else: no AllowGfxOff, no gating. A failure stops the 3D path only.
+ */
+static __attribute__((noinline)) void
+gfx_start(void)
+{
+	const char* s = "S3.smu";
+	bigtime_t t0;
+	uint32 r = 0;
+	sWriteFault = false;
+	gHost.gate = GATE_SMU_GFX;
+	WR(s, PCIE_INDEX2, SMN_MP1_FW_FLAGS, "smu_v13_0.c:245-246 MP1 FIRMWARE_FLAGS index");
+	uint32 flags = rd(PCIE_DATA2);
+	report("%s: MP1 FIRMWARE_FLAGS (SMN 0x%x) 0x%08x: INTERRUPTS_ENABLED %u; C2PMSG_90 before"
+		" 0x%08x\n", s, SMN_MP1_FW_FLAGS, flags, flags & 1, rd(MP1_C2PMSG_90));
+	if (sWriteFault || flags == 0xffffffff || !(flags & 1)) {
+		gfx_stop("MP1 firmware flags: PMFW not ready (EnableGfxImu not sent)");
+		goto out;
+	}
+	WR(s, MP1_C2PMSG_90, 0, "smu_cmn.c clear the response");
+	WR(s, MP1_C2PMSG_82, 1, "ENABLE_IMU_ARG_GFXOFF_ENABLE (smu_v13_0.c:86)");
+	if (sWriteFault) {
+		gfx_stop("an SMU mailbox write did not stick (EnableGfxImu not sent)");
+		goto out;
+	}
+	/* the PMFW may consume the message register: not verified */
+	wr(s, "MP1_C2PMSG_66", MP1_C2PMSG_66, PPSMC_ENABLE_GFX_IMU, false,
+		"EnableGfxImu 0x16 (smu_v13_0_4_ppsmc.h)");
+	t0 = system_time();
+	while ((r = rd(MP1_C2PMSG_90)) == 0 && system_time() - t0 < GFX_WAIT_US)
+		snooze(10);
+	report("%s: EnableGfxImu(1) response 0x%08x after %lld us (%s)\n", s, r,
+		(long long)(system_time() - t0), r == 1 ? "OK" : r == 0 ? "TIMEOUT" : r == 0xff ? "failed"
+		: r == 0xfe ? "unknown command" : r == 0xfd ? "prerequisite not met" : r == 0xfc ? "busy"
+		: "unexpected");
+	if (r != 1) {
+		gfx_stop("EnableGfxImu not acknowledged with 0x1");
+		goto out;
+	}
+
+	s = "S4.bootload";
+	uint32 boot, cp;
+	t0 = system_time();
+	for (;;) {
+		boot = rd(RLC_BOOTLOAD_STATUS);
+		cp = rd(CP_STAT);
+		if ((boot >> 31) == 1 && boot != 0xffffffff && cp == 0)
+			break;
+		if (system_time() - t0 > GFX_WAIT_US)
+			break;
+		snooze(100);
+	}
+	bool done = (boot >> 31) == 1 && boot != 0xffffffff && cp == 0;
+	report("%s: RLC_RLCS_BOOTLOAD_STATUS [0x%05x] 0x%08x, CP_STAT [0x%05x] 0x%08x: %s after %lld"
+		" us\n", s, RLC_BOOTLOAD_STATUS, boot, CP_STAT, cp, done ? "BOOTLOAD_COMPLETE" : "TIMEOUT",
+		(long long)(system_time() - t0));
+	static const struct { const char* name; uint32 off; } kRead[] = {
+		{ "GB_ADDR_CONFIG", 0x098f8 }, { "GFX_IMU_CORE_CTRL", 0x382d8 },
+		{ "CP_ME_CNTL", 0x2a00c }, { "CP_MEC_CNTL", 0x2a008 }, { "GFX_IMU_CORE_STATUS", 0x382dc },
+		{ "GFX_IMU_GFX_RESET_CTRL", 0x382f0 }, { "GFX_IMU_STATUS", 0x38154 },
+		{ "GFX_IMU_SCRATCH_0", 0x381a0 }, { "RLC_CNTL", 0x3b000 }, { "RLC_STAT", 0x3b010 },
+		{ "RLC_GPM_STAT", 0x3b9ac }, { "GRBM_STATUS", 0x08010 }, { "CP_MES_CNTL", 0x3201c },
+		{ "SDMA0_F32_CNTL", 0x3e268 }, { "GCMC_VM_FB_LOCATION_BASE", 0x0a360 },
+		{ "GCMC_VM_FB_LOCATION_TOP", 0x0a364 }, { "GCMC_VM_FB_OFFSET", 0x0a01c },
+		{ "MP1_C2PMSG_90", MP1_C2PMSG_90 },
+	};
+	uint32 v[sizeof(kRead) / sizeof(kRead[0])];
+	for (size_t i = 0; i < sizeof(kRead) / sizeof(kRead[0]); i++) {
+		v[i] = rd(kRead[i].off);
+		report("%s: %-24s [0x%05x] 0x%08x\n", s, kRead[i].name, kRead[i].off, v[i]);
+	}
+	/* Appendix B, S4 rows: bootload bit 31 and CP_STAT 0, GB_ADDR_CONFIG != 0, CRESET clear,
+	 * CP_ME_CNTL 0x15000000 (halted) */
+	bool gb = v[0] != 0 && v[0] != 0xffffffff, imu = v[1] != 0xffffffff && !(v[1] & 1);
+	bool me = v[2] == 0x15000000;
+	report("%s: Appendix B: BOOTLOAD_COMPLETE %s, CP_STAT 0 %s, GB_ADDR_CONFIG != 0 %s,"
+		" IMU CRESET clear %s, CP_ME_CNTL 0x15000000 %s: %s\n", s, (boot >> 31) == 1 ? "yes" : "NO",
+		cp == 0 ? "yes" : "NO", gb ? "yes" : "NO", imu ? "yes" : "NO", me ? "yes" : "NO",
+		done && gb && imu && me ? "S4 PASS" : "S4 FAIL");
+	if (!(done && gb && imu && me))
+		gfx_stop("S4 checkpoints not met");
+out:
+	gHost.gate = GATE_DMUB;
+}
+
 /* S1: psp_hw_init -> psp_load_fw (PSP:4151-4166, 4060-4082), DMCUB only */
 status_t
 psp_load_dmcub(void)
@@ -468,6 +714,11 @@ psp_load_dmcub(void)
 	if (!submit(s, cmd, resp))
 		goto fail;
 
+	if (gHost.gfx && !gfx_load_parts()) {
+		s = "S2.gfx";
+		goto fail;
+	}
+
 	s = "S1.load_ip_fw";
 	uint64 fwMc = carve_mc(PSP_FWBUF_OFF);
 	memset(cmd, 0, sizeof(cmd));
@@ -482,6 +733,10 @@ psp_load_dmcub(void)
 	gHost.fw.tmr_mc_addr = tmrMc;
 	report("%s: DMCUB loaded by the PSP at TMR 0x%08x_%08x; %d PSP register writes\n", s,
 		resp[3], resp[2], sWrites);
+	if (gHost.gfx)
+		gfx_start();
+	if (gHost.gfx)
+		report("gfx: 3D S0-S4 PASS: GC 11.0.1 firmware autoloaded, RLC bootload complete\n");
 	return B_OK;
 
 fail:
@@ -496,5 +751,9 @@ psp_free(void)
 	free(sFw);
 	free(sToc);
 	sFw = sToc = NULL;
+	for (int i = 0; i < GFX_FW_FILES; i++) {
+		free(sGfxFile[i]);
+		sGfxFile[i] = NULL;
+	}
 	gHost.fw.image = NULL;
 }

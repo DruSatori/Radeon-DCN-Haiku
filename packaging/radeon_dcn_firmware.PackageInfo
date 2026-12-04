@@ -1,8 +1,8 @@
 name			radeon_dcn_firmware
-version			20261019-1
+version			20261019-2
 architecture		any
 summary			"Firmware for the radeon_dcn display driver"
-description		"DMCUB and PSP firmware for the AMD Phoenix integrated GPU (Radeon 780M), unmodified from linux-firmware tag 20261019 (tools/fetch_firmware.sh)."
+description		"DMCUB and PSP firmware, and the GC 11.0.1 (CP PFP/ME/MEC, RLC, IMU, MES) and SDMA 6.0.1 firmware for the 3D bring-up, for the AMD Phoenix integrated GPU (Radeon 780M), unmodified from linux-firmware tag 20261019 (tools/fetch_firmware.sh)."
 packager		"Druware"
 vendor			"Advanced Micro Devices, Inc."
 copyrights		{

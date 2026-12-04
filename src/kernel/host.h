@@ -23,6 +23,11 @@
 /* DC/DMUB slice [0, 2 MiB): the first allocation (the DMUB bo) lands at 0, where P1b had it */
 #define DC_CARVE_OFF	0
 #define DC_CARVE_SIZE	0x200000	/* PSP buffers start at 0x200000 (psp.c) */
+/* 3D S1 (docs/3D-BRINGUP-SEQUENCE.md 5.5, 7.5.2): a second window for the GFX firmware staging
+ * area, mapped only with the setting gfx_bringup; above the first, below the TMR (128 MiB).
+ * shortcut: 2 MiB holds the firmware parts (0x197000) only; grow it for rings and GART (S5+) */
+#define GFX_CARVE_OFFSET	(72ull << 20)
+#define GFX_CARVE_MAP		(2ull << 20)
 
 /* write gate stages (plan 8.4) */
 enum {
@@ -36,6 +41,8 @@ enum {
 	GATE_COMMIT,	/* P1d.2 seamless commit: lit path by class (trace.c commit_class) */
 	GATE_MODESET,	/* P2b.3b full modeset of one head (gate_modeset.c), any refusal aborts */
 	GATE_CURSOR,	/* P2c one cursor call on head 0 (gate_cursor.c), only over GATE_CLOSED */
+	GATE_PSP_FW,	/* 3D S2: the GFX LOAD_IP_FW / AUTOLOAD_RLC submissions: MP0_C2PMSG_67 only */
+	GATE_SMU_GFX,	/* 3D S3: PCIE_INDEX2 (MP1 firmware flags), EnableGfxImu(1) on C2PMSG_66/82/90 */
 };
 /* P2c.0b: 0 = no cursor call reaches the backend and GATE_CURSOR refuses every write; P2c.2
  * (the first real cursor, a U stage) sets 1; the setting hw_cursor still gates every call */
@@ -54,6 +61,8 @@ struct host {
 	int gate;
 	uint32 writes_dropped, writes_done, oob;
 	uint32 hw_rev_id;		/* NBIO strap ATI_REV_ID (soc21 adev->rev_id) */
+	bool gfx;			/* setting gfx_bringup and the 3D path not stopped (psp.c) */
+	uint8* gfx_carve;		/* the GFX staging window (GFX_CARVE_OFFSET), uncached */
 	dcn_host_ops ops;
 };
 
@@ -124,6 +133,8 @@ uint32 hdcn_regwait_timeouts(void);
 struct p1a_gate;
 bool psp_prepare(void);
 bool psp_checks(struct p1a_gate* g);
+/* with gHost.gfx also 3D S2-S4 in the same PSP session (GFX parts, AUTOLOAD_RLC, then the
+ * DMCUB; EnableGfxImu; the bootload poll); a 3D failure only clears gHost.gfx */
 status_t psp_load_dmcub(void);
 void psp_ring_stop(const char* s);
 void psp_free(void);

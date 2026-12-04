@@ -25,6 +25,15 @@
 #define DMCUB_LAST	(0x0db00 / 4)	/* DMCUB_CNTL2 */
 #define MMHUBBUB_SOFT_RESET	(0x0e008 / 4)
 #define MP0_C2PMSG(n)	((0x58200 + ((n) - 64) * 4) / 4)
+/* GATE_SMU_GFX (docs/3D-BRINGUP-SEQUENCE.md 8): the 13.0.4 driver mailbox C2PMSG_66/82/90
+ * (smu_v13_0_4_ppt.c:1134-1136), never 67/83/91; BIF_BX0_PCIE_INDEX2 (nbio_7_7_0_offset.h, dword
+ * 0xe, seg0 0) with the MP1 firmware flags' SMN address (smu_v13_0.h:33,38) */
+#define C2PMSG_66	(0x58a08 / 4)
+#define C2PMSG_82	(0x58a48 / 4)
+#define C2PMSG_90	(0x58a68 / 4)
+#define PCIE_INDEX2	(0x38 / 4)
+#define SMN_MP1_FW_FLAGS	0x3b10028u
+#define PPSMC_ENABLE_GFX_IMU	0x16	/* smu_v13_0_4_ppsmc.h */
 
 /*
  * SMU messages dc_create may send (dcn314_clk_mgr_construct ->
@@ -535,6 +544,12 @@ allowed(struct host* h, uint32 dword, uint32 v)
 				|| dword == MMHUBBUB_SOFT_RESET || dword == MP0_C2PMSG(64)
 				|| dword == MP0_C2PMSG(67) || dword == MP0_C2PMSG(69)
 				|| dword == MP0_C2PMSG(70) || dword == MP0_C2PMSG(71);
+		case GATE_PSP_FW:	/* 3D S2: the ring is up; a submission writes the wptr only */
+			return dword == MP0_C2PMSG(67);
+		case GATE_SMU_GFX:	/* 3D S3, exact values: no other message (AllowGfxOff ...) */
+			return (dword == PCIE_INDEX2 && v == SMN_MP1_FW_FLAGS)
+				|| (dword == C2PMSG_66 && v == PPSMC_ENABLE_GFX_IMU)
+				|| (dword == C2PMSG_82 && v == 1) || (dword == C2PMSG_90 && v == 0);
 		case GATE_SMU:
 			if (dword == C2PMSG_67)
 				return smu_allowed(v);

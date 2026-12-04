@@ -1,0 +1,918 @@
+# 3D kernel interface (phase 3.4): the shared amdgpu / virtio-gpu userland ABI and the amdgpu kernel model
+
+Status: specification, 2026-12-04. Nothing in this document is implemented. It turns the decisions already taken (hosting option 3, native Mesa winsys at the `ac_drm_*` and `vn_renderer` seams, RADV-first and Venus-first, virtio-gpu 3D extends the RenkuOS native driver, target OS RenkuOS) into one interface header, one kernel model and a hardware-testable build order. Companion documents: [3D-PROJECT.md](../3D-PROJECT.md) (phases 3.1, 3.3, 3.4), [3D-PRIOR-ART.md](3D-PRIOR-ART.md) (7.2-7.6), [3D-SHIM-MEASUREMENT.md](3D-SHIM-MEASUREMENT.md) (9-10), [3D-BRINGUP-SEQUENCE.md](3D-BRINGUP-SEQUENCE.md).
+
+## 0. How to read this document
+
+* **[F]** FACT: read from source, with file and line or a commit. Repository HEAD for repo facts is `c767c9f` (branch `3d-phase-3.0`). The working tree also carries **uncommitted** IH/MSI work (phase 3.2: `GATE_IH`, `host_ih_wr32`, `GFX_SLOT_IH_RING`, `pm4_release_mem(..., intr)`); it is cited only where marked "uncommitted" and is not a fact about HEAD.
+* **[P]** PROPOSAL: this document's design. Not checked against hardware.
+* **[U]** UNVERIFIED: could not be checked here. Collected in section 10.
+* Decisions that need the user are marked **D1..D14** and collected in section 9.
+
+Source pins used for the facts below, all read on 2026-12-04:
+
+| Tree | Pin |
+|---|---|
+| This repository | `c767c9f` (HEAD, branch `3d-phase-3.0`) |
+| Linux (the repo's UPSTREAM.md pin) | `65e4fd942f72a9dba0e4e257290c4fa1aa756854`, scratch copy of `drivers/gpu/drm/amd/amdgpu` |
+| Mesa | `fa5a7cc10e98af16023c67eb7ecd6a9d679682a7` (gitlab.freedesktop.org, 2026-12-04; newer than the `3cab3758c7c1` that 3D-PRIOR-ART read) |
+| RenkuOS/Source | `2c4d255534c90d7f744b1304894126d318afee47` (newer than the `5ff8207d90a2` that 3D-PRIOR-ART read) |
+
+Scratch clones were made outside the repository and are not kept.
+
+## 1. Summary
+
+1. One small MIT header, `gpu3d.h`, defines everything both drivers share: info, client handshake, contexts, buffer objects (BOs), a timeline fence object, and a SUBMIT envelope. Each driver adds a second header with its own opcodes above a boundary (`gpu3d_amdgpu.h`, `gpu3d_virtgpu.h`). Opcodes are `B_DEVICE_OP_CODES_END + 0x6000 + n` (section 3).
+2. The amdgpu extension is deliberately thin: only `GPU3D_AMDGPU_INFO`, `GPU3D_AMDGPU_VA_OP` and `GPU3D_AMDGPU_BO_METADATA` are new opcodes. IB lists and the user fence are two payload chunk types of the common SUBMIT. Everything else RADV needs maps onto the common BO and fence ioctls (section 4, 59-function table).
+3. The virtgpu extension adds `GETPARAM`, `GET_CAPS`, `CONTEXT_INIT`, `BLOB_CREATE`, `RESOURCE_INFO`; command streams ride the common SUBMIT with `engine = VIRT`, `ring = ring_idx` (section 5, 22-row `vn_renderer` table).
+4. **One Mesa abstraction serves both sides and all the sync traffic: `struct util_sync_provider`** (14 ops, `src/util/u_sync_provider.h`). `ac_drm_cs_*syncobj*`, `vk_drm_syncobj` (the Vulkan runtime's semaphores and fences) and `vn_renderer` sync all call through it. One Haiku provider over the `GPU3D_FENCE_*` ioctls replaces `util_sync_provider_drm` everywhere. This is the single most useful piece of shared userland code.
+5. Two corrections to 3D-PRIOR-ART that change the Mesa patch size (section 4.4): `ac_linux_drm.h` declares **59** `ac_drm_*` functions, not "about 70", and the RADV winsys is **not** free of direct DRM calls (`radv_amdgpu_bo.c:743`), while RADV proper (`radv_physical_device.c`) enumerates and opens the device through `drmGetDevices2`/`drmGetVersion`, outside the `ac_drm_*` seam. The seam is real but narrower than the prior note says.
+6. The kernel model (section 6): per-client VM with VMIDs 1-15 and 4-level GMC v11 page tables in carve-out VRAM; a page-granular VRAM allocator over a 3D heap plus wired-system-page GTT BOs; fence = 64-bit ring sequence written by `RELEASE_MEM` plus the CP EOP interrupt through the IH; one in-order scheduler per ring with CPU-resolved dependencies; a 2 s job timeout and a recovery ladder that never resets the whole ASIC in v1.
+7. Security (section 7) rests on four things: kernel-only page tables, never mapping kernel memory into a client VM, nulling every area clone when a BO dies (the `powervr_jh7110` precedent), and a validated SUBMIT. The one piece of the model this repository cannot prove is that the gfx11 F32 CP firmware refuses privileged register writes from a user IB; that needs a hostile-IB test before anything ships (U1).
+8. Build order (section 8): 12 steps, each with an exit test, from today's state (S0-S8 pass, IH in progress) to "a userland test client allocates a BO, maps it, submits a `WRITE_DATA` IB through the ioctl and waits on the fence" (step 8) and then the Mesa `ac_drm_*` Haiku backend (steps 11-12).
+
+## 2. Facts this specification rests on
+
+### 2.1 State of this repository (HEAD `c767c9f`) [F]
+
+| # | Fact | Where |
+|---|---|---|
+| R1 | S0-S8 are **native code written from the bring-up spec**, not vendored Linux IP files: `gfx.c` (734 lines), `gfx_ring.c` (324), `gfx_ring.h` (209), `gfx_fw.c`, `psp.c`. `upstream/linux` holds only the DC subset. So the "what the vendored IP files expect" question (section 6.5) is about a future option, not about code that exists. | `meson.build:144`, `upstream/MANIFEST.txt` (no `gfx_v11_0`, no `amdgpu_drm.h`) |
+| R2 | The 3D path runs **once at load, behind the setting `gfx_bringup`**, then halts: CP PFP/ME and MEC ME1 halted, SDMA0 queue 0 disabled and F32 halted, ring 0 still programmed, GFXHUB stays programmed. Nothing runs afterwards. | `gfx.c:11-17`, `DEVELOPER.md` (settings paragraph) |
+| R3 | Rings, IBs and write-back live in a fixed 4 MiB window at VRAM offset 72 MiB (`GFX_CARVE_OFFSET`), 8 KiB rings (`GFX_RING_BYTES`), all addressed with VMID 0 as FB-aperture MC addresses. | `host.h:29-30`, `gfx_ring.h:148-156`, `gfx_ring.c:74-87` |
+| R4 | S5 context 0 is enabled over a 2 MiB GART range at `0x7fff00000000` whose single-level table (512 PTEs, depth 0) is all invalid. VMID 1-15 are **not** configured (`setup_vmid_config` skipped); the invalidate engine programmed is engine 17 only; no PTE writer exists; no GART mapping of system memory exists. Fixture: `GCVM_CONTEXT0_PAGE_TABLE_BASE_ADDR_LO32` `0x64a00001`, START `0x7fff00000`, END `...1ff`, `GCMC_VM_MX_L1_TLB_CNTL` `0x1859`, `GCVM_L2_CNTL` `0x00080e01`. | `gfx.c:204-297`, `tests/fixtures/gfx-survey-haiku780-s8.txt` (GFXHUB block) |
+| R5 | MMHUB (display, PSP, DMUB) is **not programmed** by 3D: `MMMC_VM_MX_L1_TLB_CNTL` still `0x501`, `SYSTEM_APERTURE_HIGH_ADDR` still the firmware's `0x0800003f`. GFXHUB has Linux's narrow aperture (`LOW 0x200000`, `HIGH 0x203fff`). | s8 fixture, `gfx.c:241-243` |
+| R6 | Fault decode already exists: `GCVM_L2_PROTECTION_FAULT_STATUS` read twice, client CID from bits 16:9, VMID from bits 23:20, address from `ADDR_LO32/HI32`. The stages pass only with the status still 0. | `gfx.c:384-399`, `gfx_ring.c:118-` |
+| R7 | The write gate is a **single global** `gHost.gate` (`int gate` in `struct host`); `trace.c allowed()` switches on it. Stages set it around their writes and restore `GATE_DMUB`. Display code runs under other gates on other threads. (Uncommitted: IH adds `host_ih_wr32`, "IH_RB_RPTR / IH_RB_CNTL only, any gate, untraced", i.e. the first run-time write class that does not use the global.) | `host.h:66`, `trace.c:540-562`, `gfx.c:228,295` |
+| R8 | The 2D ioctl pattern: legacy `device_hooks`; `rdcn_open` returns a **constant** sentinel cookie per node (`TRACE_COOKIE`, `GFX_COOKIE`, no per-client state); ops are `B_DEVICE_OP_CODES_END + 0x100..0x105`; user buffers are copied with `user_memcpy`/`user_strlcpy` (never dereferenced); a user-visible area is made by `create_area(... B_CLONEABLE_AREA)` and returned as an `area_id`; the frame buffer is cloned into the caller with `vm_clone_area(B_CURRENT_TEAM, ..., sFbArea, true)` (prototype declared locally from hrev60107 `vm.h:111,180`). | `host.c:159-160,3989-4156`, `rdcn_ioctl.h:17-37` |
+| R9 | VRAM map of the 4 GiB carve-out as used today: `[8 MiB, 56 MiB)` scanout slots, `56 MiB` cursor, `[64, 68 MiB)` DC/PSP window (first 2 MiB for DC), `[72, 76 MiB)` GFX window, TMR at `128 MiB` (max 64 MiB), top 128 MiB reserved (`P1A_TOP_RESERVED`). `vramSize` = `FB_LOCATION_TOP - BASE`, FB_OFFSET `0x760` gives the physical alias `0x760000000`. | `modeset.h:18-22`, `rdcn_cursor.h:21`, `host.h:19-34`, `psp.c:69-70,416-425`, `p1a_gate.h:113` |
+| R10 | PCI: GPU `1002:1900`, MSI capability present (4 vectors capable, disabled), MSI-X present (4 entries, BAR5+0x42000), INTx line 38; BAR5 only (doorbell BAR not surveyed). | s8 fixture header |
+
+### 2.2 Haiku / RenkuOS precedents [F]
+
+| # | Fact | Where |
+|---|---|---|
+| H1 | `B_DEVICE_OP_CODES_END = 9999`. radeon_dcn graphics node uses `END + 0x100..0x105` (+ the VESA/framebuffer ops `END + 1..3`); virtio_gpu uses `END + 1..3`; powervr uses `END + 0x5000..0x5011`; nvidia-haiku uses `END + 1 + <NVIDIA escape number>`. | RenkuOS `headers/os/drivers/Drivers.h:123`; `virtio_info.h:40-42`; `powervr_jh7110.h:30-48`; 3D-PRIOR-ART 3 |
+| H2 | powervr's design is the template: open file = client = GPU address space; buffer = **kernel area cloned into the calling team** (`create_area(B_FULL_LOCK)` then `vm_clone_area(team, ..., B_ANY_ADDRESS, B_READ_AREA\|B_WRITE_AREA, REGION_NO_PRIVATE_MAP, kernelArea, true)`); handle = per-client counter; `IMPORT_AREA` clones the caller's own `B_FULL_LOCK`, writable, non-kernel area, `lock_memory`s it and takes `get_memory_map_etc`; delete does `vm_change_clones_to_null_areas(kernelArea)` then `vm_delete_area(team, userArea)` then `delete_area`; `SET_BUFFER_CPU_ACCESS` begin/end nests for cache sync; `WAIT` drops the client lock before blocking and `copy_out`s status flags; the uncached view is `vm_map_physical_memory_vecs`. | `driver.cpp:251-447,1618-1700,1819-1860` |
+| H3 | powervr rejects, in `import_area`: an area not owned by the caller's team, `lock != B_FULL_LOCK`, no `B_WRITE_AREA`, `B_KERNEL_AREA`, unaligned or out-of-range offsets/sizes, buffers over 512 MiB. | `driver.cpp:255-259,344-372` |
+| H4 | Haiku has no driver mmap hook; the nvidia-haiku pattern is a Haiku-only ioctl returning an `area_id` made with `vm_clone_area` / `vm_map_physical_memory(_vecs)` + `vm_set_area_memory_type`. | 3D-PRIOR-ART 3 (nvidia-haiku `BaseDevice.cpp`) |
+| H5 | RenkuOS virtio_gpu is a **device_manager** driver (`driver_module_info` + `device_module_info`), one `commandBuffer` page, global `commandLock`, `send_cmd` returns `B_ERROR` if the control queue is not empty, every command waits on a semaphore. `virtio_gpu_open` **sets up the display on first open** (`openCount`). The node is published as `graphics/virtio/<id>` in `register_child_devices` via one `publish_device`. Features negotiated: `VIRTIO_GPU_F_EDID` only. `viogpu.h` has the blob structs and `CTX_*`/`SUBMIT_3D` command numbers but no `context_init`, `ring_idx` or capset ids 3-6. | `virtio_gpu.cpp:135-176,748-800,830-884,962-985`, 3D-PRIOR-ART 6.1 |
+| H6 | RenkuOS ships a virtio bus manager; `virtio_pci.cpp` looks up only COMMON/ISR/DEVICE/NOTIFY capabilities, not the shared-memory capability host-visible blobs need. | 3D-PRIOR-ART 6.1 |
+
+### 2.3 Mesa seams [F]
+
+| # | Fact | Where (Mesa `fa5a7cc1`) |
+|---|---|---|
+| M1 | `ac_linux_drm.h` declares **59** `ac_drm_*` functions (`grep -c ^MESAPROC`). Of those, **39** are called from the RADV winsys and `radv_physical_device.c` (list in section 4.2), 9 more only through `ac_gpu_info.c` (RADV reaches them via `ac_query_gpu_info`), 1 from `ac_video.c`, 10 by neither. | `ac_linux_drm.h`, grep over `src/amd/vulkan`, `src/amd/common` |
+| M2 | `ac_drm_device_initialize(fd, is_virtio, ...)` has two backends, libdrm_amdgpu and virtio native context (`HAVE_AMDGPU_VIRTIO`); every other function is `if (dev->is_virtio) ...; #endif <libdrm or drm_ioctl_write_read>`. The header already has a **third platform branch**: `#if !defined(_WIN32) ... #else` defines the constants/struct subset by hand and `u_stub.h` turns every function into a `static inline` stub. A Haiku branch can follow that pattern. | `ac_linux_drm.h:11-90,236-244`, `ac_linux_drm.c:33-72`, `util/u_stub.h` |
+| M3 | All sync goes through `struct util_sync_provider` (create, destroy, handle_to_fd, fd_to_handle, import_sync_file, export_sync_file, wait, reset, signal, timeline_signal, timeline_wait, query, transfer, finalize, clone). `ac_drm_cs_*syncobj*` call `dev->p->...`; `vk_drm_syncobj.c` calls `device->sync->...` and has `vk_drm_syncobj_get_type_from_provider(provider)`; `vn_renderer_virtgpu.c` calls `gpu->sync->...` and falls back to `vn_renderer_sim_syncobj` when the provider has no `timeline_signal`. Only `util_sync_provider_drm(fd)` is DRM specific (`#if HAVE_LIBDRM`). | `u_sync_provider.h:11-48`, `ac_linux_drm.c:455-521`, `vk_drm_syncobj.c:48-76,659-706`, `vn_renderer_virtgpu.c:976-994` |
+| M4 | RADV does **not** stay inside the seam: `radv_amdgpu_bo.c:743` calls `drm_ioctl_write_read(fd, DRM_AMDGPU_GEM_MMAP)` then `mmap(fd, addr_ptr)` (the virtio branch uses `ac_drm_bo_cpu_map` instead); `radv_amdgpu_winsys.c:362` calls `vk_drm_syncobj_get_type(fd)` (needs `util_sync_provider_drm`); `radv_amdgpu_cs.c:1200-1260` merges sync files with libsync `sync_accumulate`; `radv_physical_device.c:2628-2680,2742-2757,3263-3286` opens `drm_device->nodes[DRM_NODE_RENDER]`, calls `drmGetVersion` and requires the name `amdgpu` or `virtio_gpu`, opens the primary node for KHR_display and issues `DRM_AMDGPU_INFO` on it, and re-enumerates with `drmGetDeviceFromDevId`. | as listed |
+| M5 | RADV's submit contract: `ac_drm_cs_submit_raw2(ctx, bo_list=0, chunks)` with chunks `IB` (va, bytes, ip_type, ip_instance, ring, flags), `FENCE` (user fence bo + offset; 4 qwords per `(ip,ring)` in a `fence_bo`), `SYNCOBJ_TIMELINE_WAIT/SIGNAL` (or `SYNCOBJ_IN/OUT`), `BO_HANDLES`; returns `seq_no` per `(ctx, ip, ring)`; completion is polled with `ac_drm_cs_query_fence_status(ctx, ip, instance, ring, seq, timeout)`; errors `-ENOMEM` (retried for 1 s), `-ECANCELED`, `-ENODATA`, `-ETIME` (context lost). VA ranges come from a **userland** allocator (`ac_drm_va_range_alloc` -> libdrm `amdgpu_vamgr`); `AMDGPU_VA_OP_MAP/UNMAP/REPLACE/CLEAR` flags are `READABLE\|WRITEABLE\|EXECUTABLE\|PRT\|MTYPE_*`; map/unmap may use a `vm_timeline_syncobj` (`raw2`) and wait for the point. | `radv_amdgpu_cs.c:1750-1900`, `radv_amdgpu_bo.c:33-81,472-560` |
+| M6 | RADV reads at start-up: `AMDGPU_INFO_DEV_INFO`, `MEMORY`, `VRAM_GTT`, `VRAM_USAGE`/`VIS_VRAM_USAGE`/`GTT_USAGE`, `HW_IP_INFO`/`HW_IP_COUNT` per IP, `FW_VERSION` for ME/PFP/MEC(/SDMA/VCN), `READ_MMR_REG` of `0x263e` (`GB_ADDR_CONFIG`, absolute dword offset = GC base `0x1260` + `0x13de`), `MAX_IBS` (optional, falls back to 50/192), `address32_hi` via `ac_drm_query_sw_info`, marketing name, PCI bus info. In operation: `TIMESTAMP`, `NUM_BYTES_MOVED`, `NUM_EVICTIONS`, `NUM_VRAM_CPU_PAGE_FAULTS`, `SENSOR`, `GPUVM_FAULT` (on device loss). | `ac_gpu_info.c:1514-1880`, `ac_linux_drm.c:681-800`, `radv_amdgpu_winsys.c:36-95`, `soc21.c:288-345` (Linux, allowed-register list; `GB_ADDR_CONFIG` entry at `:307,317`) |
+| M7 | Venus: `vn_renderer` = `ops{destroy,submit,wait}` + `shmem_ops{create,destroy}` + `bo_ops{create_from_device_memory,create_from_dma_buf,destroy,export_dma_buf,export_sync_file,map,flush,invalidate}` + `sync_ops{create,create_from_syncobj,destroy,export_syncobj,reset,read,write}` (22 functions). The virtgpu backend needs `GETPARAM` (`3D_FEATURES`, `CAPSET_QUERY_FIX`, `RESOURCE_BLOB`, `CONTEXT_INIT`, `HOST_VISIBLE`, `BLOB_ALIGNMENT`, `CROSS_DEVICE`; **`HOST_VISIBLE` or `GUEST_VRAM` is mandatory**), `GET_CAPS` (Venus capset 4), `CONTEXT_INIT` (capset id, 64 rings, poll mask 0), `RESOURCE_CREATE_BLOB`, `RESOURCE_INFO`, `MAP`, `EXECBUFFER` (flags `RING_IDX`, `ring_idx`, out syncobjs `(handle, point)`), `GEM_CLOSE`, prime. | `vn_renderer.h:80-186`, `vn_renderer_virtgpu.c:107-296,777-858,1040-1098`, `virtgpu_drm.h` |
+
+### 2.4 Linux facts used by the kernel model [F]
+
+| # | Fact | Where (Linux `65e4fd94`) |
+|---|---|---|
+| L1 | VM geometry on GC 11: `amdgpu_vm_adjust_size(adev, 256*1024, 9, 3, 48)`: 256 TB, 48-bit, block size 9 bits, 3 directory levels (+ the page-table level). PDE/PTE bit layouts in the comment at `gmc_v11_0.c:418-447` (PTE: 0 valid, 1 system, 2 snooped, 4 exec, 5 read, 6 write, 11:7 fragment, 47:12 address, 50:48 MTYPE; PDE: 0 valid, 1 system, 47:6 address, 63:59 block fragment size). | `gmc_v11_0.c:788-796,418-447` |
+| L2 | VRAM PTE address = VRAM offset + `vm_manager.vram_base_offset` = `GCMC_VM_FB_OFFSET << 24` (the physical alias); PDE addresses of VRAM tables are converted with `amdgpu_gmc_vram_mc2pa`; system pages get `SYSTEM`, and `SNOOPED` if the TTM caching is cached. | `amdgpu_vm.c:1362`, `amdgpu_device.c:4676`, `gfxhub_v3_0.c:114-117`, `gmc_v11_0.c:449-455`, `amdgpu_ttm.c:1447-1500` |
+| L3 | VMIDs: 16 per hub, VMID 0 is the system context; graphics 1-7, KFD 8-15 (`first_kfd_vmid = 8`, or 1 with `disable_kq`). Per-VMID registers: `GCVM_CONTEXTn_CNTL` (`ctx_distance` 1 dword), PT base/start/end (`ctx_addr_distance` 2 dwords), set up with depth = `num_level`, block size `block_size - 9`, all `*_PROTECTION_FAULT_ENABLE_DEFAULT` = 1, `RETRY_PERMISSION_OR_INVALID_PAGE_FAULT = !noretry`. | `gmc_v11_0.c:850-861`, `gfxhub_v3_0.c:295-342,489-492` |
+| L4 | A VMID's page-table base is written **by the ring** (`gmc_v11_0_emit_flush_gpu_tlb`: `emit_wreg` ptb lo/hi, then `emit_reg_write_reg_wait` on the invalidate engine's REQ/ACK, optional semaphore on MMHUB) at the start of a job; a CPU MMIO variant exists (`gfxhub_v3_0_setup_vm_pt_regs`). | `gmc_v11_0.c:355-400`, `gfxhub_v3_0.c:119-130` |
+| L5 | Linux does **not parse IBs** on gfx11 or SDMA 6: the only parsers are UVD/VCE (`amdgpu_cs.c:1056` "Only for UVD/VCE VM emulation"); `gfx_v11_0.c` and `sdma_v6_0.c` set no `parse_cs`/`patch_cs_in_place`. Isolation is the VM plus CP/SDMA privilege handling. | `amdgpu_cs.c:1050-1100`, grep of the two IP files |
+| L6 | The emit functions Linux's IP files provide per ring (`gfx_v11_0_ring_funcs_gfx`: `emit_ib`, `emit_fence`, `emit_pipeline_sync`, `emit_vm_flush`, `emit_hdp_flush`, `emit_cntxcntl`, `emit_wreg`, `emit_reg_wait`, `emit_reg_write_reg_wait`, `emit_mem_sync`, `insert_nop`, `begin_use/end_use`; frame size 247 dwords with 16 IBs, `emit_ib_size` 4); SDMA: `emit_ib` (5+7+6), `emit_fence` (x3 10 dwords), `emit_vm_flush`, `emit_pipeline_sync`. | `gfx_v11_0.c:7128-7181`, `sdma_v6_0.c:1726-1760` |
+| L7 | Default job timeout is **2000 ms** for all queue types. | `amdgpu_device.c:3596-3598`, `amdgpu_drv.c:361-370` |
+| L8 | `AMDGPU_INFO_READ_MMR_REG` takes an **absolute** dword register offset, count <= 128, and only whitelisted registers (`soc21_allowed_read_registers`). | `amdgpu_kms.c:889-913`, `soc21.c:288-345` |
+
+## 3. The common interface (proposal)
+
+### 3.1 Name, location, carriage, versioning, numbering
+
+* **Name [P, D1].** `gpu3d` (header `gpu3d.h`, prefix `GPU3D_`/`gpu3d_`). It is not `rdcn_*` because it must not belong to one driver, and not `amdgpu_*` because virtio uses it too.
+* **Files in this repository [P].** `include/gpu3d.h` (common), `include/gpu3d_amdgpu.h`, `include/gpu3d_virtgpu.h`. `include/` is where `rdcn_ioctl.h` lives and where both the kernel add-on (`-Iinclude`) and the userland tools already look. All three are header-only, MIT, no kernel-only types (they include only `<Drivers.h>`/`<OS.h>`/`<SupportDefs.h>`), so Mesa and the self-test can include them unchanged.
+* **How RenkuOS carries it [P].** A **verbatim copy** at `headers/private/drivers/gpu3d.h` (+ the two extension headers beside it), the place `powervr_jh7110.h` lives (`Source/headers/private/drivers/`), included by the virtio driver (`src/add-ons/kernel/drivers/graphics/virtio/`) and by the Mesa port with `-I headers/private`. No submodule. Keep the copies honest the way this repository already keeps vendored files honest: a first-line comment `GPU3D-HEADER sha256 <hash of the file body>`, and a check in each tree that recomputes it (this repository has `upstream/MANIFEST.txt` and `tools/license_gate.sh` as models). The header is the contract; the repository that changes it bumps `GPU3D_API_VERSION` and re-copies.
+* **Versioning [P].**
+  * `GPU3D_API_VERSION` is one integer (powervr's convention, `POWERVR_JH7110_API_VERSION 2`). It changes only for an incompatible change. `GET_INFO` reports the kernel's; `CLIENT_INIT` carries the client's; the kernel refuses a client newer than itself with `B_BAD_VALUE` and accepts older ones.
+  * Every struct is fixed size and **append-never**: a size is part of the opcode's contract (`length` must equal it). New fields use the `reserved` space and a feature bit negotiated at `CLIENT_INIT`; anything bigger is a new opcode.
+  * `reserved` fields and unused `flags` bits must be zero on input; the kernel returns `B_BAD_VALUE` if not (so a future bit cannot be silently ignored by an old kernel).
+  * Per-driver extension: `gpu3d_info.driver_version` (amdgpu and virtgpu number their own extension contract independently).
+* **Opcode numbering [P].** `B_DEVICE_OP_CODES_END` is 9999 (H1). `GPU3D_OP_BASE = B_DEVICE_OP_CODES_END + 0x6000` (= 34575). Common `0x6000-0x60ff`, amdgpu `0x6100-0x61ff`, virtgpu `0x6200-0x62ff`, `0x6300+` free. This clears every number in H1 (`0x5000` powervr is the nearest). The ranges are per device node, so the numbers only have to be unique within one node; they are kept distinct across drivers so that a stray ioctl on the wrong node is `B_DEV_INVALID_IOCTL` rather than a misparse.
+* **Device nodes [P, D1].** One node per GPU, **separate from the display node**: amdgpu `/dev/gpu/radeon_dcn_<bus><dev><fn>`, virtio `/dev/gpu/virtio/<id>` (a second `publish_device` with a second `device_module_info` in `register_child_devices`; the existing module must not be reused because its `open` starts the display, H5). `/dev/gpu/` is the directory powervr uses (`/dev/gpu/powervr_jh7110`). Separate from `/dev/graphics/` because app_server scans `/dev/graphics` and asks every entry for an accelerant signature [U12]. A client finds a device by listing `/dev/gpu/**`, opening each and calling `GPU3D_GET_INFO` (`driver_id`, PCI ids). The node exists only if the driver's `3d` condition holds (D13: for amdgpu, the `gfx_bringup` setting and a passed S0-S8; later a dedicated `3d` setting per 3D-PROJECT 3.6).
+* **ioctl convention [P].** `status_t control(cookie, op, buffer, length)`: `buffer` is a **user** pointer, `length == sizeof(struct)` exactly (else `B_BAD_VALUE`), the kernel does `user_memcpy` in, never re-reads user memory after validation (no TOCTOU), `user_memcpy` out, and returns the status; it never writes `buffer` on a failure that happened before the copy-in. All pointers inside structs are `uint64`. Blocking ioctls (`FENCE_WAIT`, `BO_WAIT_IDLE`, `SUBMIT` when the queue is full) drop every client and device lock before they block and are interruptible (`B_INTERRUPTED`; userland retries with the remaining timeout, as `powervr_wait` does).
+* **Time [P].** `abs_timeout_ns` is an absolute time on `system_time() * 1000`; `INT64_MAX` = infinite; a time in the past with an unsignaled object returns `B_TIMED_OUT` immediately (this is how `ac_drm_cs_query_fence_status(..., 0)` polls).
+
+### 3.2 The header
+
+```c
+/* gpu3d.h -- common 3D client interface of the radeon_dcn (780M) and virtio_gpu kernel drivers. MIT. */
+#ifndef GPU3D_H
+#define GPU3D_H
+#include <Drivers.h>
+#include <OS.h>
+
+#define GPU3D_API_VERSION	1
+
+#define GPU3D_OP_BASE		(B_DEVICE_OP_CODES_END + 0x6000)	/* 34575 */
+#define GPU3D_OP_AMDGPU		(GPU3D_OP_BASE + 0x100)
+#define GPU3D_OP_VIRTGPU	(GPU3D_OP_BASE + 0x200)
+
+enum {
+	GPU3D_GET_INFO = GPU3D_OP_BASE,		/* any open file, no CLIENT_INIT needed */
+	GPU3D_CLIENT_INIT,			/* once per open file; creates the VM / host context */
+	GPU3D_CONTEXT_CREATE,
+	GPU3D_CONTEXT_DESTROY,
+	GPU3D_CONTEXT_QUERY_STATE,
+	GPU3D_CONTEXT_GET_FENCE,		/* the queue timeline of (context, engine, ring) */
+	GPU3D_BO_CREATE,
+	GPU3D_BO_CLOSE,
+	GPU3D_BO_MAP,
+	GPU3D_BO_UNMAP,
+	GPU3D_BO_IMPORT_AREA,
+	GPU3D_BO_EXPORT,
+	GPU3D_BO_IMPORT,
+	GPU3D_BO_QUERY,
+	GPU3D_BO_CPU_ACCESS,
+	GPU3D_BO_WAIT_IDLE,
+	GPU3D_FENCE_CREATE,
+	GPU3D_FENCE_DESTROY,
+	GPU3D_FENCE_SIGNAL,
+	GPU3D_FENCE_WAIT,
+	GPU3D_FENCE_QUERY,
+	GPU3D_FENCE_RESET,
+	GPU3D_FENCE_TRANSFER,
+	GPU3D_FENCE_EXPORT,
+	GPU3D_FENCE_IMPORT,
+	GPU3D_SUBMIT,
+};
+
+enum { GPU3D_DRIVER_AMDGPU = 1, GPU3D_DRIVER_VIRTGPU = 2 };
+
+/* gpu3d_info.features / client_init features */
+#define GPU3D_FEAT_MULTI_CONTEXT	(1ull << 0)	/* CONTEXT_CREATE beyond the default context */
+#define GPU3D_FEAT_BO_SHARE		(1ull << 1)	/* BO_EXPORT / BO_IMPORT */
+#define GPU3D_FEAT_BO_IMPORT_AREA	(1ull << 2)
+#define GPU3D_FEAT_FENCE_SHARE		(1ull << 3)	/* FENCE_EXPORT / FENCE_IMPORT */
+#define GPU3D_FEAT_CLIENT_VM		(1ull << 4)	/* the client maps BOs at addresses it chooses (amdgpu) */
+#define GPU3D_FEAT_HOST_CONTEXT		(1ull << 5)	/* virtgpu: one host context per client */
+#define GPU3D_FEAT_CPU_COHERENT		(1ull << 6)	/* CPU mappings need no BO_CPU_ACCESS cache ops */
+#define GPU3D_FEAT_USER_FENCE		(1ull << 7)	/* amdgpu USER_FENCE chunk */
+
+#define GPU3D_ENGINE_GFX	0		/* = AMDGPU_HW_IP_GFX */
+#define GPU3D_ENGINE_COMPUTE	1		/* = AMDGPU_HW_IP_COMPUTE */
+#define GPU3D_ENGINE_DMA	2		/* = AMDGPU_HW_IP_DMA */
+#define GPU3D_ENGINE_VIRT	16		/* virtgpu 3D command rings; ring = ring_idx */
+
+#define GPU3D_DOMAIN_SYSTEM	0x1		/* wired system pages (amdgpu GTT) */
+#define GPU3D_DOMAIN_DEVICE	0x2		/* amdgpu VRAM carve-out; virtgpu host blob memory */
+#define GPU3D_DOMAIN_COUNT	2		/* index into gpu3d_info.domain_size[] = bit number */
+
+struct gpu3d_info {
+	uint32	api_version;		/* GPU3D_API_VERSION of the kernel */
+	uint32	driver_id;		/* GPU3D_DRIVER_* */
+	uint32	driver_version;		/* of the driver's extension header */
+	uint32	page_size;
+	uint64	features;		/* GPU3D_FEAT_* */
+	uint32	engine_mask;		/* 1 << GPU3D_ENGINE_* */
+	uint32	domain_mask;		/* GPU3D_DOMAIN_* */
+	uint64	domain_size[GPU3D_DOMAIN_COUNT];	/* bytes the 3D heap offers per domain */
+	uint64	va_start;		/* client VA range, inclusive; 0, 0 when the driver has none */
+	uint64	va_end;
+	uint32	pci_vendor, pci_device, pci_revision;
+	uint32	pci_location;		/* bus << 16 | device << 8 | function (domain 0) */
+	uint32	max_chunks, max_bos, max_sync_points, max_jobs_in_flight;	/* per SUBMIT / per client */
+	uint64	reserved[4];
+};
+_Static_assert(sizeof(struct gpu3d_info) == 128, "gpu3d_info");
+
+struct gpu3d_client_init {
+	uint32	api_version;		/* in: GPU3D_API_VERSION the client was built against */
+	uint32	flags;			/* in: must be 0 */
+	uint64	features_requested;	/* in */
+	uint64	features_granted;	/* out */
+	uint32	kernel_api_version;	/* out */
+	uint32	client_id;		/* out: nonzero, unique per boot (also the amdgpu PASID) */
+	uint64	reserved[2];
+};
+_Static_assert(sizeof(struct gpu3d_client_init) == 48, "gpu3d_client_init");
+
+/* ---- contexts. Handle 0 is the client's default context, created by CLIENT_INIT. ---- */
+#define GPU3D_CONTEXT_DEFAULT	0
+#define GPU3D_PRIORITY_LOW	0
+#define GPU3D_PRIORITY_NORMAL	1
+#define GPU3D_PRIORITY_HIGH	2	/* refused (B_NOT_ALLOWED) for non-privileged clients in v1 */
+#define GPU3D_PRIORITY_REALTIME	3	/* likewise */
+
+struct gpu3d_context_create {
+	uint32	flags;			/* 0 */
+	uint32	priority;		/* GPU3D_PRIORITY_* */
+	int32	handle;			/* out */
+	uint32	reserved;
+};
+struct gpu3d_context_destroy { int32 handle; uint32 reserved; };
+
+#define GPU3D_CTX_LOST		0x01	/* sticky: no further submits are accepted (B_CANCELED) */
+#define GPU3D_CTX_GUILTY	0x02	/* its job hung or faulted (since the last query) */
+#define GPU3D_CTX_INNOCENT	0x04	/* a job of it was in flight when another context hung */
+#define GPU3D_CTX_PAGE_FAULT	0x08
+#define GPU3D_CTX_RESET		0x10	/* the engine was reset since the last query */
+#define GPU3D_CTX_VRAM_LOST	0x20	/* device memory contents may be lost (never set in v1) */
+struct gpu3d_context_query_state {
+	int32	context;
+	uint32	flags;			/* out: GPU3D_CTX_*; all but LOST cleared by the read */
+	uint32	reset_count;		/* out: monotonic */
+	uint32	reserved;
+	uint64	fault_address;		/* out: of the last PAGE_FAULT */
+	uint64	reserved2;
+};
+struct gpu3d_context_get_fence {
+	int32	context;
+	uint32	engine;
+	uint32	ring;
+	int32	fence;			/* out: the (context, engine, ring) timeline object, created on first use */
+	uint64	last_point;		/* out: last point queued on it */
+	uint64	reserved;
+};
+_Static_assert(sizeof(struct gpu3d_context_create) == 16 && sizeof(struct gpu3d_context_query_state) == 32
+	&& sizeof(struct gpu3d_context_get_fence) == 32, "gpu3d_context");
+
+/* ---- buffer objects. Handles are per client, > 0. Memory is always zero-filled when handed out. ---- */
+#define GPU3D_BO_NO_CPU_ACCESS	0x0001	/* never mapped by the CPU (BO_MAP returns B_NOT_ALLOWED) */
+#define GPU3D_BO_CPU_WC		0x0002	/* CPU view write-combined (device domain; advisory for system) */
+#define GPU3D_BO_MAP		0x0004	/* create the CPU mapping now (area, address in the reply) */
+#define GPU3D_BO_SHAREABLE	0x0008	/* BO_EXPORT allowed; the CPU area is B_CLONEABLE_AREA */
+#define GPU3D_BO_DRIVER_MASK	0xffff0000	/* driver-specific bits; unknown ones are B_BAD_VALUE */
+
+struct gpu3d_bo_create {
+	uint64	size;			/* in: bytes; out: rounded up to the page size */
+	uint64	alignment;		/* in: power of two >= page size, or 0 */
+	uint32	domains;		/* in: acceptable GPU3D_DOMAIN_*, preferred first bit set lowest;
+					 * out: the single domain it was placed in */
+	uint32	flags;			/* in: GPU3D_BO_* | driver bits */
+	int32	handle;			/* out */
+	area_id	area;			/* out: CPU mapping in the caller's team, or -1 */
+	uint64	address;		/* out: CPU address of the mapping, or 0 */
+};
+struct gpu3d_bo_close { int32 handle; uint32 reserved; };
+#define GPU3D_MAP_READ_ONLY	0x1
+#define GPU3D_MAP_FIXED		0x2	/* address in = where; B_EXACT_ADDRESS, else B_BAD_VALUE if taken */
+struct gpu3d_bo_map {
+	int32	handle;
+	uint32	flags;			/* GPU3D_MAP_* */
+	uint64	offset;			/* page aligned */
+	uint64	size;			/* page granular, 0 = rest of the BO */
+	uint64	address;		/* in with FIXED, out */
+	area_id	area;			/* out */
+	uint32	reserved;
+};
+struct gpu3d_bo_unmap { int32 handle; uint32 reserved; };	/* the caller's team's mapping */
+struct gpu3d_bo_import_area {
+	area_id	area;			/* in: of the caller's team: B_FULL_LOCK, writable, not kernel */
+	uint32	domains;		/* in: GPU3D_DOMAIN_SYSTEM only */
+	uint64	offset;			/* page aligned */
+	uint64	size;			/* rounded up to pages */
+	uint32	flags;			/* GPU3D_BO_* | driver bits (MAP/NO_CPU_ACCESS ignored) */
+	int32	handle;			/* out */
+	uint64	reserved;
+};
+struct gpu3d_bo_export {
+	int32	handle;
+	uint32	flags;			/* 0 */
+	uint64	share_id;		/* out: 64-bit random token, nonzero; BO must be GPU3D_BO_SHAREABLE */
+	area_id	area;			/* out: the CPU area (cloneable) or -1 */
+	uint32	reserved;
+	uint64	size;			/* out */
+};
+struct gpu3d_bo_import {
+	uint64	share_id;		/* in */
+	uint32	flags;			/* in: 0 */
+	int32	handle;			/* out: a new handle on the same BO */
+	uint64	size;			/* out */
+	uint32	domain;			/* out */
+	uint32	bo_flags;		/* out */
+};
+struct gpu3d_bo_query {
+	int32	handle;
+	uint32	reserved;
+	uint64	size;			/* out */
+	uint32	domain;			/* out */
+	uint32	flags;			/* out: as created, incl. driver bits */
+	uint64	share_id;		/* out: 0 if never exported */
+	uint64	reserved2;
+};
+#define GPU3D_CPU_ACCESS_BEGIN	0x1
+#define GPU3D_CPU_ACCESS_END	0x2
+#define GPU3D_CPU_ACCESS_READ	0x4
+#define GPU3D_CPU_ACCESS_WRITE	0x8
+struct gpu3d_bo_cpu_access {
+	int32	handle;
+	uint32	flags;			/* BEGIN|END, READ|WRITE; nests per BO; no-op with FEAT_CPU_COHERENT */
+	uint64	offset, size;
+};
+struct gpu3d_bo_wait_idle {
+	int32	handle;
+	uint32	flags;			/* GPU3D_CPU_ACCESS_READ/WRITE: what the caller wants to do next */
+	int64	abs_timeout_ns;
+	uint32	busy;			/* out: 1 if still referenced by an unfinished job (B_TIMED_OUT too) */
+	uint32	reserved;
+};
+
+/* ---- fences: one 64-bit timeline object, also usable as a binary (point 0) object ---- */
+#define GPU3D_FENCE_TIMELINE	0x1	/* else binary: waits and signals use point 0 */
+#define GPU3D_FENCE_SIGNALED	0x2	/* binary only: created in the signaled state */
+struct gpu3d_fence_create { uint32 flags; int32 handle; uint64 initial_point; };	/* point: timeline only */
+struct gpu3d_fence_destroy { int32 handle; uint32 reserved; };
+struct gpu3d_fence_signal {		/* CPU signal; timeline points must exceed the current value */
+	uint64	handles;		/* int32[count] */
+	uint64	points;			/* uint64[count], ignored for binary */
+	uint32	count;
+	uint32	reserved;
+};
+#define GPU3D_WAIT_ALL		0x1	/* else any */
+#define GPU3D_WAIT_FOR_SUBMIT	0x2	/* a point/payload not yet queued is waited for instead of B_BAD_VALUE */
+struct gpu3d_fence_wait {
+	uint64	handles;		/* int32[count] */
+	uint64	points;			/* uint64[count] */
+	uint32	count;
+	uint32	flags;			/* GPU3D_WAIT_* */
+	int64	abs_timeout_ns;
+	uint32	first_signaled;		/* out: index (ANY) */
+	uint32	reserved;
+};
+#define GPU3D_QUERY_LAST_QUEUED	0x1	/* report the last queued point, not the signaled one */
+struct gpu3d_fence_query { uint64 handles; uint64 points; uint32 count; uint32 flags; };
+struct gpu3d_fence_reset { uint64 handles; uint32 count; uint32 reserved; };	/* binary: unsignal */
+struct gpu3d_fence_transfer {		/* dst@dst_point takes the payload src@src_point has now */
+	int32	dst, src;
+	uint64	dst_point, src_point;
+	uint32	flags;
+	uint32	reserved;
+};
+struct gpu3d_fence_export { int32 handle; uint32 flags; uint64 share_id; };	/* out: token */
+struct gpu3d_fence_import { uint64 share_id; uint32 flags; int32 handle; };	/* out: handle */
+
+/* ---- submit ---- */
+struct gpu3d_chunk {			/* payload chunks are driver defined; types 0..0xff are reserved */
+	uint32	type;
+	uint32	flags;
+	uint64	data;			/* user pointer; meaning per type */
+	uint64	size;			/* bytes */
+};
+#define GPU3D_BO_USE_READ	0x1
+#define GPU3D_BO_USE_WRITE	0x2
+struct gpu3d_bo_ref { int32 handle; uint32 flags; };
+#define GPU3D_SYNC_WAIT_FOR_SUBMIT	0x1	/* wait points only: allowed to be unqueued at submit time */
+struct gpu3d_sync_point { int32 fence; uint32 flags; uint64 point; };	/* point 0 for binary fences */
+
+#define GPU3D_SUBMIT_NONBLOCK	0x1	/* B_WOULD_BLOCK instead of waiting for queue space */
+struct gpu3d_submit {
+	int32	context;		/* GPU3D_CONTEXT_DEFAULT or a CONTEXT_CREATE handle */
+	uint32	engine;			/* GPU3D_ENGINE_* */
+	uint32	ring;			/* amdgpu: ring within the engine; virtgpu: ring_idx */
+	uint32	flags;			/* GPU3D_SUBMIT_* */
+	uint32	chunk_count;		/* may be 0: a pure dependency job (waits, then signals) */
+	uint32	bo_count;
+	uint32	wait_count;
+	uint32	signal_count;
+	uint64	chunks;			/* gpu3d_chunk[chunk_count] */
+	uint64	bos;			/* gpu3d_bo_ref[bo_count] */
+	uint64	waits;			/* gpu3d_sync_point[wait_count] */
+	uint64	signals;		/* gpu3d_sync_point[signal_count] */
+	uint64	point;			/* out: the point this job signals on the queue timeline */
+	int32	queue_fence;		/* out: handle of that timeline (== CONTEXT_GET_FENCE) */
+	uint32	reserved;
+};
+_Static_assert(sizeof(struct gpu3d_submit) == 80, "gpu3d_submit");
+
+#endif
+```
+
+Struct sizes (checked by hand, to be enforced by `_Static_assert` in the header): `gpu3d_bo_create` 40, `gpu3d_bo_map` 40, `gpu3d_bo_import_area` 40, `gpu3d_bo_export` 32, `gpu3d_bo_import` 32, `gpu3d_bo_query` 40, `gpu3d_bo_cpu_access` 24, `gpu3d_bo_wait_idle` 24, `gpu3d_fence_create` 16, `gpu3d_fence_signal` 24, `gpu3d_fence_wait` 40, `gpu3d_fence_query` 24, `gpu3d_fence_reset` 16, `gpu3d_fence_transfer` 32, `gpu3d_fence_export/import` 16, `gpu3d_chunk` 24, `gpu3d_bo_ref` 8, `gpu3d_sync_point` 16. No struct has implicit padding; every 8-byte member sits at an 8-byte offset. [U15: not compiled here; add the asserts and build for x86_64 and the RenkuOS riscv64/arm64 targets before freezing.]
+
+### 3.3 Semantics that the header cannot express [P]
+
+**Client.** `open()` creates a client object (not a shared sentinel as `rdcn_open` does today, R8). `GPU3D_GET_INFO` works on a fresh file. `CLIENT_INIT` must come first for every other op (`B_NO_INIT`), runs once (`B_NOT_ALLOWED` again), and builds the driver's per-client state: amdgpu allocates the VM page-table root and a PASID (`client_id`); virtgpu creates nothing yet (the host context needs `VIRTGPU_CONTEXT_INIT`, which carries the capset). The `free` hook (last reference) tears everything down in the order of section 6.4 ("Client exit with jobs in flight"). `close()` alone does nothing, because the file may still be referenced by another thread of the team.
+
+**Context.** A context is a submission identity: priority, reset/guilty state, and a lazily created timeline per `(engine, ring)`. The default context 0 always exists after `CLIENT_INIT`. `GPU3D_FEAT_MULTI_CONTEXT` is amdgpu only; virtgpu returns `B_UNSUPPORTED` for `CONTEXT_CREATE` (the host context is the client). `SUBMIT` fills `point` and `queue_fence`: that pair is exactly RADV's `(ctx, ip, ring, seq_no)`; `ac_drm_cs_query_fence_status` is a `FENCE_WAIT` on it.
+
+**Buffer objects.** (a) `BO_CREATE` returns a handle; the CPU mapping exists only with `GPU3D_BO_MAP` or a later `BO_MAP` (host-visible virtio memory is scarce, so mapping is not implicit; powervr always maps at create). One CPU mapping per BO per team; `BO_MAP` on an already mapped BO returns the same area and address; `BO_UNMAP` deletes the caller team's mapping. (b) `BO_CLOSE` drops the handle; the BO dies when the last handle, the last export reference, the last GPU mapping and the last in-flight use are gone (section 6.2: deferred release). (c) `BO_IMPORT_AREA` is the powervr operation with the same checks (H3) and gives a BO in the `SYSTEM` domain that stays alive after the team deletes its area (the driver holds a clone). (d) `BO_EXPORT`/`BO_IMPORT` share one BO object between clients by a 64-bit random token `share_id`, **not** by area id and not by an fd (Haiku has no dma-buf and no fd passing for kernel objects); the token is passed over any IPC. Tokens are device-global, die with the BO, and `BO_IMPORT` of an unknown token returns `B_NAME_NOT_FOUND`. A token is a capability: whoever knows it can import. Optional hardening: `gpu3d_bo_export.flags` could carry a target team id; not in v1. (e) The CPU area of a `SHAREABLE` BO is created with `B_CLONEABLE_AREA` so app_server or a BBitmap can `clone_area()` it (the area-backed presentation of 3D-PRIOR-ART 7.4 step 2); every other BO's area is not cloneable. (f) `BO_CPU_ACCESS` and `BO_WAIT_IDLE` as in powervr (`SET_BUFFER_CPU_ACCESS`) and `ac_drm_bo_wait_for_idle`. Freshly handed-out memory is zero (security, section 7).
+
+**Fences.** One kernel object type, two uses:
+
+* *Timeline*: 64-bit value, strictly monotone signals. The **signaled value** is the highest point P such that every point at or below P that has been queued for signalling has completed (so out-of-order completion of points from two queues never exposes a point early; this is the chain semantics of `drm_syncobj` timelines [U7: `drm_syncobj.c` not read]). `last_queued` is the highest point queued. `FENCE_WAIT` on a point blocks until `signaled >= point`; a point above `last_queued` is `B_BAD_VALUE` unless `GPU3D_WAIT_FOR_SUBMIT`.
+* *Binary* (point always 0): a payload slot. A queued signal **replaces** the payload and makes it pending; a wait captures the payload present *when the wait is submitted* (the `drm_syncobj` rule); with no payload and not signaled, a wait is `B_BAD_VALUE` (or blocks with `WAIT_FOR_SUBMIT`). `FENCE_RESET` empties it. Needed because `vk_drm_syncobj` implements binary semaphores and RADV's queue syncobjs on binary objects (`DRM_SYNCOBJ_CREATE_SIGNALED`, M5).
+* Signals come from three places only: a SUBMIT's `signals` and its queue timeline (when the job completes, from the interrupt bottom half), `FENCE_SIGNAL` (CPU), and `FENCE_TRANSFER`. Waiting for the same object from two threads is allowed. Backed by a Haiku semaphore per waiter list; a wait with count > 1 sleeps once and re-evaluates (the object registers a waiter node on each fence).
+* `FENCE_EXPORT`/`FENCE_IMPORT`: token as for BOs; both handles refer to one object.
+* No sync_file/fd form exists. `util_sync_provider.import_sync_file/export_sync_file/handle_to_fd/fd_to_handle` are left `NULL` or `-ENOSYS` in the Haiku provider; the Vulkan runtime treats a NULL op as "not supported" (section 3.5).
+
+**Submit.** Processing order, all before any hardware is touched: copy the 80-byte header and the four arrays into one kernel buffer (sizes capped by `gpu3d_info.max_*`), validate (section 7.4), take references on every BO in `bos` and every fence in `waits`/`signals`, allocate the point(s), enqueue the job on `(engine, ring)` of the context, return. The ioctl does **not** wait for execution; it blocks only when the per-client job limit or the ring's queue is full (or returns `B_WOULD_BLOCK` with `NONBLOCK`). A job runs when every wait point is signaled (resolved by the scheduler without a thread blocking, section 6.4); a failed or cancelled job still signals its points, **with the context marked lost**, so waiters wake; they discover the loss with `CONTEXT_QUERY_STATE`.
+
+**Error codes [P]** (all `status_t`):
+
+| Code | Meaning |
+|---|---|
+| `B_OK` | done |
+| `B_BAD_VALUE` | bad length, reserved/flag bit, handle, range, alignment, unknown chunk/query id, too many items, point not monotone |
+| `B_BAD_ADDRESS` | `user_memcpy` failed |
+| `B_NO_INIT` | `CLIENT_INIT` not done, or the 3D engine did not come up |
+| `B_NOT_ALLOWED` | `CLIENT_INIT` twice, privileged priority, area not importable, VA range reserved, `NO_CPU_ACCESS` BO mapped, 3D disabled after a failed recovery |
+| `B_UNSUPPORTED` | not offered by this driver/feature set (e.g. `CONTEXT_CREATE` on virtgpu, GDS domain, userq, sensors) |
+| `B_NO_MEMORY` | allocation or per-client/global cap hit |
+| `B_BUSY` | BO still mapped in a VM for an op that needs it free, BO has a pending export being torn down |
+| `B_WOULD_BLOCK` | `NONBLOCK` submit with a full queue |
+| `B_TIMED_OUT` | `abs_timeout_ns` reached |
+| `B_INTERRUPTED` | a signal arrived in a wait; retry |
+| `B_CANCELED` | the context is lost (job hung or faulted or was cancelled by a reset of the engine); details by `CONTEXT_QUERY_STATE` (maps to RADV's `-ECANCELED/-ENODATA/-ETIME`) |
+| `B_NAME_NOT_FOUND` | unknown `share_id` |
+| `B_DEV_INVALID_IOCTL` | unknown opcode |
+
+The Mesa backend maps these onto the errno values the Linux code tests (`-ENOMEM`, `-ECANCELED`, `-ETIME`, `-EINVAL`).
+
+### 3.4 What the common header deliberately does not contain
+
+* No GPU address-space control (amdgpu `VA_OP`) and no queries: those differ per driver (3D-PRIOR-ART 7.5 "genuinely driver-specific").
+* No resource ids, capsets or blob flags (virtgpu).
+* No doorbells, user queues, preemption, GDS/GWS/OA, TMZ/secure, power/stable-pstate, video. All `B_UNSUPPORTED` in v1.
+* No scanout or presentation. Presentation steps 1 and 2 of 3D-PRIOR-ART 7.4 need only `BO_MAP`/`SHAREABLE`; step 3 (flip) is a 2D-driver matter.
+
+### 3.5 Shared userland: one `util_sync_provider` and a small client library [P; F for the Mesa side, M3]
+
+* **The Haiku sync provider** (about 300 lines, MIT, `gpu3d_client` library) implements the 14 ops of `struct util_sync_provider` over the fence ioctls: `create` (`FENCE_CREATE`; flag `DRM_SYNCOBJ_CREATE_SIGNALED` -> `GPU3D_FENCE_SIGNALED`; the provider keeps a table `uint32 syncobj_handle` = the kernel handle), `destroy`, `wait` (binary, `FENCE_WAIT`, nanosecond timeout -> `abs_timeout_ns`, `DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL/FOR_SUBMIT` -> `GPU3D_WAIT_*`, `-ETIME` -> `B_TIMED_OUT`), `timeline_wait`, `timeline_signal`, `signal`, `reset`, `query`, `transfer`, `finalize`, `clone`. `handle_to_fd`, `fd_to_handle`, `import_sync_file` and `export_sync_file` are left NULL/`-ENOSYS` (no fds, D5). The Vulkan runtime tolerates this: `vk_drm_syncobj_get_type_from_provider` only requires `create`, `wait` and, for timelines, `timeline_wait` (`vk_drm_syncobj.c:659-706`); the DRM-FD-only features degrade to "not exported".
+* **The same provider** is what `ac_drm_device_get_sync_provider` returns (RADV, `ac_gpu_info.c:1547,1672`), what `vn_renderer_virtgpu`'s `gpu->sync` becomes (so `vn_renderer_sim_syncobj` is not used), and what `vk_device.sync` points to (`vk_device.h:243-244`, set by `vk_device_set_drm_fd` today; Haiku sets it directly).
+* **The client library** also holds: the BO CPU-mapping cache (`handle -> address/area`), the VA manager for amdgpu (`ac_drm_va_range_*`), the `(context, engine, ring) -> queue fence` cache for `cs_query_fence_status`, and errno translation (section 3.3). It is the only userland code shared by the two Mesa backends and the only place that includes `gpu3d.h` apart from the drivers.
+
+## 4. amdgpu extension (`gpu3d_amdgpu.h`)
+
+### 4.1 Opcodes and structures [P]
+
+```c
+/* gpu3d_amdgpu.h -- extension of gpu3d.h for the radeon_dcn kernel driver. MIT. */
+#include "gpu3d.h"
+
+#define GPU3D_AMDGPU_API_VERSION	1	/* gpu3d_info.driver_version */
+
+enum {
+	GPU3D_AMDGPU_INFO = GPU3D_OP_AMDGPU,	/* AMDGPU_INFO_* queries (the ids of amdgpu_drm.h) */
+	GPU3D_AMDGPU_VA_OP,			/* map / unmap / replace / clear in the client's VM */
+	GPU3D_AMDGPU_BO_METADATA,		/* tiling flags + umd metadata, set and get */
+};
+
+/* BO flags (gpu3d_bo_create.flags, driver half). Common bits: NO_CPU_ACCESS = AMDGPU NO_CPU_ACCESS,
+ * CPU_WC = AMDGPU CPU_GTT_USWC. Domain mapping: AMDGPU_GEM_DOMAIN_VRAM -> GPU3D_DOMAIN_DEVICE,
+ * GTT and CPU -> GPU3D_DOMAIN_SYSTEM; GDS, GWS, OA, DOORBELL -> B_UNSUPPORTED. */
+#define GPU3D_AMDGPU_BO_VM_ALWAYS_VALID	(1u << 16)	/* accepted; every mapping is always valid here */
+#define GPU3D_AMDGPU_BO_EXPLICIT_SYNC	(1u << 17)	/* accepted; sync is always explicit */
+#define GPU3D_AMDGPU_BO_COHERENT	(1u << 18)	/* MTYPE UC for its PTEs (Linux: COHERENT|UNCACHED) */
+#define GPU3D_AMDGPU_BO_DISCARDABLE	(1u << 19)	/* hint, ignored */
+/* not accepted in v1 (B_BAD_VALUE): ENCRYPTED, PREEMPTIBLE, CP_MQD, GFX12_DCC, VRAM_WIPE_ON_RELEASE
+ * (always true), VRAM_CONTIGUOUS (accepted as a request, not guaranteed) */
+
+struct gpu3d_amdgpu_info {		/* the output is the AMDGPU_INFO_<query> structure of amdgpu_drm.h */
+	uint64	return_pointer;		/* user buffer */
+	uint32	return_size;
+	uint32	query;			/* AMDGPU_INFO_* */
+	uint32	param[4];		/* HW_IP_*: type, instance;  FW_VERSION: fw_type, instance, index;
+				 * READ_MMR_REG: dword_offset, count, instance, flags;  SENSOR: sensor_type */
+	uint32	reserved[4];
+};						/* 48 bytes */
+
+#define GPU3D_AMDGPU_VA_MAP	1	/* = AMDGPU_VA_OP_MAP .. REPLACE 4 */
+#define GPU3D_AMDGPU_VA_UNMAP	2
+#define GPU3D_AMDGPU_VA_CLEAR	3
+#define GPU3D_AMDGPU_VA_REPLACE	4
+struct gpu3d_amdgpu_va_op {
+	uint32	op;
+	int32	bo;			/* 0 for CLEAR and PRT mappings */
+	uint64	va;			/* canonical (sign-extended) 48-bit address, page aligned */
+	uint64	bo_offset;		/* page aligned */
+	uint64	size;			/* page aligned */
+	uint32	flags;			/* AMDGPU_VM_PAGE_READABLE|WRITEABLE|EXECUTABLE|PRT|MTYPE_*|NOALLOC */
+	uint32	reserved;
+	uint64	reserved2[2];
+};						/* 56 bytes. Synchronous: complete on return. */
+
+struct gpu3d_amdgpu_bo_metadata {
+	int32	bo;
+	uint32	op;			/* 1 set, 2 get */
+	uint64	flags;
+	uint64	tiling_info;
+	uint32	size_bytes;		/* of data[], <= 256 */
+	uint32	reserved;
+	uint8	data[256];
+};						/* 288 bytes */
+
+/* payload chunk types of GPU3D_SUBMIT with engine GFX/COMPUTE/DMA */
+#define GPU3D_AMDGPU_CHUNK_IB		0x100	/* data -> gpu3d_amdgpu_ib[], size = n * 16 */
+#define GPU3D_AMDGPU_CHUNK_USER_FENCE	0x101	/* data -> one gpu3d_amdgpu_user_fence, size 16 */
+struct gpu3d_amdgpu_ib {
+	uint64	va;			/* in the client's VM; ib_start_alignment from HW_IP_INFO */
+	uint32	size_bytes;		/* multiple of 4, <= the limit in section 7.4 */
+	uint32	flags;			/* AMDGPU_IB_FLAG_TC_WB_NOT_INVALIDATE | EMIT_MEM_SYNC only */
+};
+struct gpu3d_amdgpu_user_fence {
+	int32	bo;			/* must be CPU-mappable by the kernel, writable */
+	uint32	reserved;
+	uint64	offset;			/* bytes, 8-byte aligned, inside the BO */
+};
+```
+
+**Meaning [P].**
+
+* *Engine/ring.* `engine = GPU3D_ENGINE_GFX`, `ring = 0` in v1 (gfx ring 1 exists in hardware, R3; compute needs MES, step 13). `GPU3D_ENGINE_DMA`, `ring 0` follows with SDMA (step 10). `HW_IP_INFO.available_rings` advertises exactly what exists, so RADV discovers a missing compute queue by itself (`num_queues`, `ac_gpu_info.c:1578-1590`).
+* *IB chunk.* The kernel emits `INDIRECT_BUFFER` per IB (gfx: `PACKET3(INDIRECT_BUFFER, 2)`, control `size_dw | VMID << 24`, spec 12) in the job frame (section 6.4). All IBs of one SUBMIT go to one ring in order, one job.
+* *User fence chunk.* RADV's `ctx->fence_bo` (4 qwords per `(ip, ring)`, M5). When the job completes the kernel **writes the 64-bit queue-timeline point into `bo+offset` from the CPU** in the completion bottom half, before signaling the job's points (D6; Linux has the GPU write it with an extra `emit_fence`). Rejected if the BO has no kernel-usable CPU mapping.
+* *VA_OP.* The client chooses addresses (its userland VA allocator, section 4.2 row `va_range_alloc`); the kernel validates, updates the page tables with the CPU, bumps the VM's TLB sequence; the next job of that VM starts with a TLB flush (section 6.3). `REPLACE` is unmap+map under one lock. `CLEAR` = unmap the range. PRT mappings (`AMDGPU_VM_PAGE_PRT`) are accepted with `bo = 0` and map invalid+snooped+system PTEs as `gmc_v11_0_get_vm_pte` does (`gmc_v11_0.c:490-497`).
+* *BO_METADATA.* Stored on the BO (tiling and opaque umd data for shared images); `get` fills `data[]`. Needed by `ac_drm_bo_set_metadata/query_info` (RADV, `radv_amdgpu_bo.c:1157,1168`).
+
+### 4.2 The 59 `ac_drm_*` functions and what serves each [F for "called by", P for "served by"]
+
+"RADV" = called from `src/amd/vulkan` (39). "gpu_info" = reached from RADV only through `ac_gpu_info.c` (9). "video" = `ac_video.c` only. "none" = referenced by neither (10; radeonsi, virtio-only or unused).
+
+| `ac_drm_*` | Called by | Haiku backend serves it with |
+|---|---|---|
+| `device_initialize(fd, is_virtio, &maj, &min, &dev)` | RADV | `open("/dev/gpu/radeon_dcn_...")`, `GET_INFO`, `CLIENT_INIT`; major/minor = `GPU3D_API_VERSION`; builds the Haiku `util_sync_provider` |
+| `device_get_sync_provider` | RADV, gpu_info | the Haiku provider (section 3.5) |
+| `device_get_cookie` | RADV | the backend device pointer (RADV uses it to key an allocation tracker) |
+| `device_deinitialize` | RADV | `provider->finalize`, `close(fd)` |
+| `device_get_fd` | RADV | the node fd (kept; patched uses in 3.5) |
+| `bo_alloc(req{alloc_size, phys_alignment, preferred_heap, flags})` | RADV | `BO_CREATE` (heap -> domains, flags -> common + driver bits); no `MAP` flag |
+| `bo_free` | RADV | `BO_CLOSE` |
+| `bo_export(type)` | RADV | `kms` type: the handle itself (no ioctl). `dma_buf_fd`/`flink`: `-ENOSYS` in v1; external memory later via `BO_EXPORT` + a Haiku Vulkan external-handle type (D5) |
+| `bo_import(type, handle)` | RADV | `BO_IMPORT` (token carried in the `uint32 shared_handle`/an extended helper); v1 `-ENOSYS` |
+| `create_bo_from_user_mem` | RADV | `BO_IMPORT_AREA` only if the pointer is inside a `B_FULL_LOCK` area of the team (`find_area`+`get_area_info`); otherwise `-ENOSYS` (`VK_EXT_external_memory_host` off in v1) [U11] |
+| `bo_cpu_map` / `bo_cpu_unmap` | RADV (virtio path today) | `BO_MAP` / `BO_UNMAP`; also **the replacement for the raw `DRM_AMDGPU_GEM_MMAP` at `radv_amdgpu_bo.c:743`** |
+| `bo_set_metadata` / `bo_query_info` | RADV | `GPU3D_AMDGPU_BO_METADATA` + `BO_QUERY` (`preferred_heap`, `alloc_flags` reconstructed from domain/flags) |
+| `bo_wait_for_idle(bo, timeout)` | RADV | `BO_WAIT_IDLE` |
+| `bo_va_op_raw(bo, off, size, va, flags, op)` | RADV | `GPU3D_AMDGPU_VA_OP` |
+| `bo_va_op_raw2(..., vm_timeline_syncobj, point, in_syncobjs, n)` | RADV | `VA_OP` (synchronous), then `FENCE_SIGNAL(vm_timeline_syncobj, point)` in userland; `in_syncobjs` must be 0 (RADV passes 0, `radv_amdgpu_bo.c:64-65`) |
+| `bo_va_op` | none | wrapper over `_raw` with RWX flags (userland) |
+| `va_range_alloc / va_range_free` | RADV | **userland VA manager** in the Haiku backend (a port of libdrm's `amdgpu_vamgr` logic: first-fit with alignment/required base over `[va_start, va_end]` of `GET_INFO`; high range only; `address32_hi` handling) |
+| `va_range_query` | none | same manager |
+| `cs_ctx_create2(priority)` / `cs_ctx_free` | RADV | `CONTEXT_CREATE` / `CONTEXT_DESTROY` (`AMDGPU_CTX_PRIORITY_` -1023/-512 -> `LOW`, 0 -> `NORMAL`, 512 -> `HIGH`, 1023 -> `REALTIME`; `HIGH`/`REALTIME` give `B_NOT_ALLOWED`, translated to `-EACCES`, which RADV maps to `VK_ERROR_NOT_PERMITTED` and probes at `radv_amdgpu_winsys.c:306-320`) |
+| `cs_ctx_stable_pstate` | RADV | `B_UNSUPPORTED` (profiling only) |
+| `cs_query_reset_state2` | none | `CONTEXT_QUERY_STATE` (`AMDGPU_CTX_QUERY2_FLAGS_RESET` <- `LOST` or `RESET`, `_GUILTY` <- `GUILTY`, `_VRAMLOST` <- `VRAM_LOST`, never set in v1) |
+| `cs_query_fence_status(ctx, ip, inst, ring, seq, timeout, flags)` | RADV | `FENCE_WAIT` on the `(ctx, ip, ring)` queue timeline for point `seq` (timeline handle from a userland map filled by `CONTEXT_GET_FENCE` on first use); `seq == 0` -> expired |
+| `cs_submit_raw2(ctx, bo_list=0, chunks)` | RADV | translate: `IB` chunks -> one `GPU3D_AMDGPU_CHUNK_IB`; `FENCE` chunk -> `USER_FENCE`; `BO_HANDLES` -> `bos[]`; `SYNCOBJ_TIMELINE_WAIT/SIGNAL` (and `SYNCOBJ_IN/OUT`) -> `waits[]`/`signals[]`; `*seq_no` = reply `point`; errors per section 3.3 |
+| `cs_chunk_fence_info_to_data` | RADV | pure userland (fills `bo`, `offset*8`) |
+| `cs_create_syncobj2(flags)` / `cs_destroy_syncobj` | RADV | `FENCE_CREATE` (binary, `SIGNALED` flag) / `FENCE_DESTROY`, through the provider |
+| `cs_syncobj_timeline_wait` | RADV | `FENCE_WAIT` through the provider |
+| `cs_syncobj_query2` | RADV | `FENCE_QUERY` |
+| `cs_syncobj_transfer` | RADV | `FENCE_TRANSFER` |
+| `cs_syncobj_export_sync_file`, `_export_sync_file2`, `_import_sync_file` | RADV (`radv_amdgpu_cs_submit_zero`, `radv_amdgpu_cs.c:1200-1260`) | **no sync_file on Haiku**: the zero-IB submit path is patched to a kernel dependency job (`SUBMIT` with `chunk_count = 0`, waits and signals), section 4.4. The provider returns `-ENOSYS` |
+| `cs_syncobj_wait`, `cs_import_syncobj` | none (provider ops) | `FENCE_WAIT` / `FENCE_IMPORT` |
+| `query_info(id, size, value)` | RADV, gpu_info | `GPU3D_AMDGPU_INFO`, table in 4.3 |
+| `read_mm_registers(dword, count, instance, flags)` | RADV, gpu_info | `AMDGPU_INFO_READ_MMR_REG`, whitelist = `GB_ADDR_CONFIG` (byte `0x98f8` = dword `0x263e`) in v1; the debug register dump of RADV gets `-EINVAL` |
+| `query_hw_ip_count / query_hw_ip_info` | gpu_info | `HW_IP_COUNT`, `HW_IP_INFO` |
+| `query_firmware_version(fw_type, inst, index)` | gpu_info | `FW_VERSION` from the firmware headers `gfx_fw.c`/`psp.c` already parse (`ucode_version`, `ucode_feature_version`): ME, PFP, MEC, SDMA; VCN/VCE/UVD -> `-EINVAL` (RADV only asks if the IP has queues) |
+| `query_gpu_info` | gpu_info | userland, composed from `DEV_INFO` and the `GB_ADDR_CONFIG` read (`ac_linux_drm.c:681-760`) |
+| `query_heap_info(heap, flags)` | RADV | userland, from `VRAM_GTT` + `VRAM_USAGE`/`VIS_VRAM_USAGE`/`GTT_USAGE` |
+| `query_sensor_info` | RADV | `B_UNSUPPORTED` v1 |
+| `query_video_caps_info` | video | `B_UNSUPPORTED` |
+| `query_gpuvm_fault_info` | none (RADV uses `query_info(GPUVM_FAULT)`, `radv_amdgpu_winsys.c:88-91`) | `AMDGPU_INFO_GPUVM_FAULT` from the latched fault (R6), step 9 |
+| `query_sw_info(address32_hi / prt_wa_bit)` | gpu_info | userland constants derived from `DEV_INFO.high_va_*` (libdrm's behaviour [U9]) |
+| `query_pci_bus_info` | gpu_info | `GET_INFO.pci_location` instead of `drmGetDevice2` |
+| `query_has_vm_always_valid` | gpu_info | `true` |
+| `get_marketing_name` | gpu_info | static table by PCI ids (`1002:1900` -> "AMD Radeon 780M Graphics"; libdrm reads `amdgpu.ids`) |
+| `vm_reserve_vmid / vm_unreserve_vmid` | RADV | `-ENOSYS` v1 (SQTT/SPM only) |
+| `query_uq_fw_area_info`, `create_userqueue`, `free_userqueue`, `userq_signal`, `userq_wait` | gpu_info (gated) / none | `B_UNSUPPORTED`; `info.has_userq` stays false |
+
+### 4.3 `AMDGPU_INFO_*` ids the kernel must answer [P; ids F from `amdgpu_drm.h`]
+
+| Query (id) | Needed for | v1 |
+|---|---|---|
+| `DEV_INFO` (0x16) -> `drm_amdgpu_info_device` | RADV start-up | yes. Family `AMDGPU_FAMILY_GC_11_0_1` = 148, `ids_flags` FUSION, SE 1 / SA 2 / CU 12 from the GC config, `virtual_address_offset` 64 KiB, `high_va_offset`/`high_va_max` per section 6.3 reserved ranges, `virtual_address_alignment` 4 KiB, `pte_fragment_size`, `gart_page_size` 4 KiB, `wave_front_size` 32, `shadow_size`/`csa_size` 0 (no shadow chunk), `userq_ip_mask` 0, cache sizes `tcp/sqc/gl1c/gl2c`, `mall_size` from GC config. The derivation of each field is amdgpu_kms.c's job and is not read here [U8]. |
+| `MEMORY` (0x19), `VRAM_GTT` (0x14), `VRAM_USAGE` (0x10), `VIS_VRAM_USAGE` (0x17), `GTT_USAGE` (0x11) | heap sizes, budgets | yes. `cpu_accessible_vram` = vram (the whole carve-out is CPU-reachable, R9) |
+| `HW_IP_INFO` (0x02), `HW_IP_COUNT` (0x03) | queues | yes (gfx: `available_rings = 0x1`, IB alignment 32 B/size alignment 32 B as Linux gfx11 reports [U8]; compute/dma `0` until their steps) |
+| `FW_VERSION` (0x0e): `GFX_ME` 4, `GFX_PFP` 5, `GFX_MEC` 8, `SDMA` 0xb | `radeon_info` | yes |
+| `READ_MMR_REG` (0x15) | `GB_ADDR_CONFIG` | yes, 1 register |
+| `MAX_IBS` (0x22) | IB count per submit | optional; answer from the ring frame budget (5.4) so RADV does not use its guess |
+| `TIMESTAMP` (0x05), `NUM_BYTES_MOVED` (0x0f), `NUM_EVICTIONS` (0x18), `NUM_VRAM_CPU_PAGE_FAULTS` (0x1e), `VRAM_LOST_COUNTER` (0x1f) | statistics | `TIMESTAMP` from `GRBM`/`RLC_GPU_CLOCK_COUNT` or `system_time`; the rest 0 |
+| `GPUVM_FAULT` (0x23) | device-lost diagnostics | step 9 |
+| `SENSOR` (0x1d), `VIDEO_CAPS` (0x21), `UQ_FW_AREAS` (0x24), `ACCEL_WORKING` (0x00) | optional | `B_UNSUPPORTED`; `ACCEL_WORKING` answers 1 if a KHR_display path is ever wanted (RADV asks on the *primary* node, M4) |
+
+The output structures are Linux's `struct drm_amdgpu_info_*` from `include/uapi/drm/amdgpu_drm.h` (MIT, 1706 lines in Mesa's copy). **D2:** vendor that one header unmodified into `upstream/linux/include/uapi/drm/` (hash in `upstream/MANIFEST.txt`; the repository's licence gate already accepts MIT files) and use its structs and ids instead of re-declaring them. The alternative, restating `drm_amdgpu_info_device` (about 120 lines) in `gpu3d_amdgpu.h`, drifts from Mesa's copy every time Mesa adds a field.
+
+### 4.4 Mesa-side patch list outside the `ac_drm_*` function seam [F from M4, P for the remedy; D10]
+
+| Where | Problem | Remedy |
+|---|---|---|
+| `radv_physical_device.c:2628-2680` (`radv_physical_device_try_create`), `2992-` (`create_drm_physical_device`), vk_instance `drmGetDevices2` enumeration | opens a DRM render node, `drmGetVersion().name` must be `amdgpu`/`virtio_gpu`, takes `drmDevicePtr` | a Haiku enumeration: scan `/dev/gpu/**`, `GET_INFO.driver_id == GPU3D_DRIVER_AMDGPU`, build the same `radv_physical_device`; no `drmDevice` |
+| `radv_physical_device.c:2742-2757` (`wsi_master_fd`, `DRM_AMDGPU_INFO ACCEL_WORKING`) and `radv_wsi.c:102` | KHR_display and DRM WSI | not enabled on Haiku; the WSI is `VK_RENKU_surface` (3D-PRIOR-ART 4.1) |
+| `radv_physical_device.c:2500-2520` (`VkPhysicalDeviceDrmPropertiesEXT`), `2906-2920` (`stat` of nodes), `3263-3286` | DRM node ids | omit `VK_EXT_physical_device_drm` |
+| `radv_amdgpu_bo.c:743-748` | raw `GEM_MMAP` + `mmap` | `ac_drm_bo_cpu_map` branch for Haiku (the virtio branch already shows the shape, `:726-739`) |
+| `radv_amdgpu_winsys.c:362` | `vk_drm_syncobj_get_type(fd)` | `vk_drm_syncobj_get_type_from_provider(dev->p)` (it exists, `vk_drm_syncobj.c:659`) |
+| `radv_amdgpu_cs.c:1200-1260` | libsync `sync_accumulate` and sync-file import/export in the zero-IB submit | route through a kernel dependency job (section 3.3 "chunk_count may be 0") |
+| `ac_linux_drm.h` includes libdrm's `amdgpu.h` (types `amdgpu_bo_handle`, `amdgpu_va_handle`, ...) | no libdrm on Haiku | a Haiku shim header declaring the same opaque types, in the style of the `_WIN32` branch (M2); `drmGetDevice2` in `ac_drm_query_pci_bus_info` replaced |
+
+How many more Mesa files assume a DRM fd (the pipe-loader, EGL platform, `radv_instance`, `vk_instance`) was not measured [U6]. The estimate in 3D-PRIOR-ART 7.2 ("a few hundred lines of glue") is therefore a lower bound; the Haiku `ac_drm_*` branch itself is about the size of the existing virtio branch (`src/amd/common/virtio/` is about 50 kB).
+
+## 5. virtgpu extension (`gpu3d_virtgpu.h`)
+
+### 5.1 Opcodes and structures [P]
+
+```c
+/* gpu3d_virtgpu.h -- extension of gpu3d.h for the virtio_gpu 3D device node. MIT. */
+#include "gpu3d.h"
+#define GPU3D_VIRTGPU_API_VERSION	1
+
+enum {
+	GPU3D_VIRTGPU_GETPARAM = GPU3D_OP_VIRTGPU,
+	GPU3D_VIRTGPU_GET_CAPS,		/* capset data */
+	GPU3D_VIRTGPU_CONTEXT_INIT,	/* once; capset id + rings; creates the host context */
+	GPU3D_VIRTGPU_BLOB_CREATE,	/* RESOURCE_CREATE_BLOB; result is a common BO handle + res_id */
+	GPU3D_VIRTGPU_RESOURCE_INFO,
+	/* deferred (virgl / GL): RESOURCE_CREATE, TRANSFER_TO_HOST, TRANSFER_FROM_HOST */
+};
+
+/* GETPARAM ids = VIRTGPU_PARAM_* of virtgpu_drm.h (3D_FEATURES 1, CAPSET_QUERY_FIX 2,
+ * RESOURCE_BLOB 3, HOST_VISIBLE 4, CROSS_DEVICE 5, CONTEXT_INIT 6, SUPPORTED_CAPSET_IDs 7,
+ * EXPLICIT_DEBUG_NAME 8, BLOB_ALIGNMENT 9) */
+struct gpu3d_virtgpu_getparam { uint64 param; uint64 value; };			/* 16, value out */
+
+#define GPU3D_VIRTGPU_CAPSET_VIRGL		1
+#define GPU3D_VIRTGPU_CAPSET_VIRGL2		2
+#define GPU3D_VIRTGPU_CAPSET_GFXSTREAM_VULKAN	3
+#define GPU3D_VIRTGPU_CAPSET_VENUS		4
+#define GPU3D_VIRTGPU_CAPSET_CROSS_DOMAIN	5
+#define GPU3D_VIRTGPU_CAPSET_DRM		6
+struct gpu3d_virtgpu_get_caps {
+	uint32	capset_id;
+	uint32	capset_version;
+	uint64	addr;			/* user buffer for the capset */
+	uint32	size;			/* in: buffer size; out: bytes written */
+	uint32	reserved;
+};							/* 24 */
+
+struct gpu3d_virtgpu_context_init {
+	uint32	capset_id;		/* in */
+	uint32	num_rings;		/* in: <= 64; ring_idx 0 is the context's CPU timeline */
+	uint64	poll_rings_mask;	/* in: must be 0 in v1 (no event delivery) */
+	uint32	flags;			/* 0 */
+	uint32	reserved;
+};							/* 24 */
+
+#define GPU3D_VIRTGPU_BLOB_MEM_GUEST		0x1
+#define GPU3D_VIRTGPU_BLOB_MEM_HOST3D		0x2
+#define GPU3D_VIRTGPU_BLOB_MEM_HOST3D_GUEST	0x3
+#define GPU3D_VIRTGPU_BLOB_FLAG_MAPPABLE	0x1
+#define GPU3D_VIRTGPU_BLOB_FLAG_SHAREABLE	0x2
+#define GPU3D_VIRTGPU_BLOB_FLAG_CROSS_DEVICE	0x4
+struct gpu3d_virtgpu_blob_create {
+	uint32	blob_mem;
+	uint32	blob_flags;
+	uint64	size;			/* multiple of the BLOB_ALIGNMENT param */
+	uint64	blob_id;		/* Venus: the vn_object_id of the device memory */
+	uint64	cmd;			/* optional command stream sent with the create (SUBMIT_3D) */
+	uint32	cmd_size;
+	uint32	bo_flags;		/* common GPU3D_BO_* (MAP, SHAREABLE) */
+	int32	handle;			/* out: common BO handle */
+	uint32	res_id;			/* out: the host resource id (what Venus encodes into streams) */
+	area_id	area;			/* out: with GPU3D_BO_MAP */
+	uint32	reserved;
+	uint64	address;		/* out */
+};							/* 64 */
+struct gpu3d_virtgpu_resource_info {
+	int32	handle;
+	uint32	res_id;			/* out */
+	uint64	size;			/* out: the real blob size (>= requested) */
+	uint32	blob_mem;		/* out */
+	uint32	reserved;
+};							/* 24 */
+
+#define GPU3D_VIRTGPU_CHUNK_CMD	0x200	/* SUBMIT_3D: data -> opaque command stream (Venus, virgl), size bytes */
+```
+
+**Meaning [P].** `GET_INFO`: `engine_mask = 1 << GPU3D_ENGINE_VIRT`, `domain_mask = DEVICE` (host blob) `| SYSTEM` (guest blob), `va_* = 0`, `GPU3D_FEAT_HOST_CONTEXT`, `GPU3D_FEAT_CPU_COHERENT` (the host mapping is coherent, Venus's `flush`/`invalidate` are nops, `vn_renderer_virtgpu.c:438-456`). SUBMIT with `engine = VIRT`: `ring = ring_idx` (< `num_rings`), exactly one `CHUNK_CMD`, `bos[]` = resources to attach to the host context for this submit (empty for Venus), `waits[]` resolved by the kernel *before* the command is queued (virtio has no in-fences), `signals[]` = the timeline points to bump when that ring's virtio fence completes (maps `drm_virtgpu_execbuffer.out_syncobjs`, `vn_renderer_virtgpu.c:815-858`). Fences of one `ring_idx` complete in order; across rings they may not, so the "highest contiguous point" rule of 3.3 matters here.
+
+### 5.2 `vn_renderer` -> ioctl [F for the Linux behaviour, P for the mapping]
+
+| `vn_renderer` function | Linux backend does | Haiku backend |
+|---|---|---|
+| `renderer.init` (open, params, caps, context) | `drmGetDevices2`, `GETPARAM x8`, `GET_CAPS(venus)`, `CONTEXT_INIT(capset 4, 64 rings, mask 0)` (`vn_renderer_virtgpu.c:996-1100,1101-1223`) | scan `/dev/gpu/virtio/*`, `GET_INFO`, `CLIENT_INIT`, `VIRTGPU_GETPARAM` per param, `GET_CAPS`, `CONTEXT_INIT` |
+| `ops.destroy` | close fd, unmap | `close(fd)`; the `free` hook releases everything |
+| `ops.submit(batch)` | `EXECBUFFER` with `RING_IDX`, out syncobjs | `GPU3D_SUBMIT` `engine=VIRT, ring=ring_idx`, `CHUNK_CMD`, `signals[]=(sync->fence, value)` |
+| `ops.wait(wait)` | `timeline_wait` through the provider, `WAIT_FOR_SUBMIT`, `WAIT_ALL` unless any | `GPU3D_FENCE_WAIT` with `GPU3D_WAIT_FOR_SUBMIT`, `GPU3D_WAIT_ALL` unless any |
+| `shmem_ops.create(size)` | `RESOURCE_CREATE_BLOB(HOST3D, MAPPABLE)` + `MAP` + `mmap` | `VIRTGPU_BLOB_CREATE` (+ `BO_MAP`) |
+| `shmem_ops.destroy` | `GEM_CLOSE` | `BO_CLOSE` |
+| `bo_ops.create_from_device_memory(batch, size, mem_id, flags, ext)` | `RESOURCE_CREATE_BLOB(blob_mem, flags from VkMemoryPropertyFlags, blob_id = mem_id, cmd = batch)`, `RESOURCE_INFO` for the real size | `VIRTGPU_BLOB_CREATE` (`cmd` = batch), `VIRTGPU_RESOURCE_INFO` |
+| `bo_ops.create_from_dma_buf(size, fd, flags)` | `PRIME_FD_TO_HANDLE`, `RESOURCE_INFO` | `BO_IMPORT(share_id)` + `RESOURCE_INFO`; v1: `has_dma_buf_import = false` |
+| `bo_ops.destroy` | `GEM_CLOSE` (+ unmap) | `BO_CLOSE` |
+| `bo_ops.export_dma_buf` | `PRIME_HANDLE_TO_FD` | `BO_EXPORT` (returns a token, not an fd); v1 returns -1 |
+| `bo_ops.export_sync_file` | implicit fencing, `has_implicit_fencing = false` | -1 |
+| `bo_ops.map(bo, placed_addr)` | `MAP` + `mmap(MAP_FIXED if placed)` | `BO_MAP` (`GPU3D_MAP_FIXED` when `placed_addr`) |
+| `bo_ops.flush / invalidate` | nops (kernel keeps mappings coherent) | nops, `GPU3D_FEAT_CPU_COHERENT` |
+| `sync_ops.create(initial)` | provider `create`; `timeline_signal(initial)` if > 0 | `FENCE_CREATE(TIMELINE)`, `FENCE_SIGNAL` |
+| `sync_ops.create_from_syncobj(fd, sync_file)` | `fd_to_handle` / `import_sync_file` | not supported v1 (`-1`); with tokens later: `FENCE_IMPORT` |
+| `sync_ops.destroy` | `destroy` | `FENCE_DESTROY` |
+| `sync_ops.export_syncobj` | `handle_to_fd` / `export_sync_file` | `FENCE_EXPORT` (token); sync_file -1 |
+| `sync_ops.reset / read / write` | `reset` / `query` / `timeline_signal` | `FENCE_RESET` / `FENCE_QUERY` / `FENCE_SIGNAL` |
+
+`vn_renderer_sim_syncobj` (a userland simulation) is the existing fallback if a provider has no timeline; the Haiku provider has one, so it is unused.
+
+### 5.3 What this asks of the RenkuOS virtio driver [F for the baseline (H5, H6), P for the work]
+
+Venus-first, so the VM-only path is the validation vehicle for the whole interface (3D-PRIOR-ART 7.6 step 3). The work, in dependency order, all inside `src/add-ons/kernel/drivers/graphics/virtio/` and `.../busses/virtio/virtio_pci/` (this repository does not touch it; the list is the spec for that port):
+
+1. `viogpu.h`: add `VIRTIO_GPU_F_CONTEXT_INIT`, `context_init` in `ctx_create`, `VIRTIO_GPU_FLAG_INFO_RING_IDX` + `ring_idx`, capset ids 3-6. Negotiate `VIRGL`(optional), `RESOURCE_UUID`, `RESOURCE_BLOB`, `CONTEXT_INIT` (`negotiate_features` today passes only `EDID`, `virtio_gpu.cpp:525`).
+2. `virtio_pci.cpp`: look up `VIRTIO_PCI_CAP_SHARED_MEMORY_CFG`, map the host-visible region (`VIRTIO_GPU_SHM_ID_HOST_VISIBLE`) as a physical window the 3D node can `vm_map_physical_memory` into clients. Without it `HOST_VISIBLE` is 0 and Venus refuses to start (M7).
+3. A **second device module** `virtio_gpu_3d` published as `gpu/virtio/<id>` in `register_child_devices` (H5 shows the single `publish_device`); its `open` must not call `virtio_gpu_setup_display`.
+4. Replace the single-command path (`commandBuffer`, `commandLock`, "queue must be empty") for the 3D node with an asynchronous submit: per-command heap buffers, descriptor chains with the header split (the driver already splits for `ATTACH_BACKING`, `:128-176`), a queue lock held only around `queue_request_v`, completion by the control-queue interrupt walking fence ids. The 2D path may keep its simple one.
+5. Per-client state: host context (`CTX_CREATE` with `context_init` = capset id), resource id table, `CTX_ATTACH_RESOURCE`, teardown on `free` (`RESOURCE_UNREF`, `CTX_DESTROY`).
+6. Blob create (`RESOURCE_CREATE_BLOB`, `blob_mem HOST3D`) and, if mappable, `RESOURCE_MAP_BLOB` at an offset in the shared region, then a clone of that physical window into the client (the allocation of offsets in the region is a range allocator in the driver). `BLOB_MEM_GUEST` blobs are system pages attached with `ATTACH_BACKING`.
+7. Fences: `VIRTIO_GPU_FLAG_FENCE | INFO_RING_IDX`, a fence id per submit on `(ctx, ring_idx)`, completion signals the common timeline objects (the same `gpu3d_fence` code as amdgpu: it should live in a small shared kernel source file, `gpu3d_fence.c`, MIT, that both drivers compile; the only code shared at the binary-source level).
+8. Host: QEMU with `virtio-gpu-gl,blob=true,venus=true,hostmem=...` and virglrenderer built with Venus (3D-PRIOR-ART 6.3.6; [U13]).
+
+## 6. Kernel model for amdgpu under option 3 [P unless marked]
+
+### 6.1 Memory: two domains, one allocator
+
+* **Heap [P, D7].** The 3D heap is the carve-out `[256 MiB, vramSize - 128 MiB)` (about 3.6 GiB of the 4 GiB), i.e. everything above the regions of R9 (scanout slots, cursor, DC/GFX windows, TMR at 128-192 MiB) and below the reserved top. It is a **page-granular** (4 KiB) bitmap or buddy allocator over physical page numbers (about 930k pages: 116 KiB of bitmap), with a "prefer contiguous" first-fit so large BOs stay contiguous when they can (this is also what lets PTE fragment bits be used), but contiguity is never required. Nothing outside this heap is ever reachable from a client (section 7.2). `carve.c` stays the 2D/DC sub-allocator; it is not extended.
+* **VRAM mapping in the kernel [P].** The heap is mapped once into the kernel, `map_physical_memory(.. B_ANY_KERNEL_ADDRESS | B_WRITE_COMBINING_MEMORY ..)` (today's windows are `B_UNCACHED_MEMORY`, R3, `host.c:339,356` at HEAD), used for zero-fill and page-table writes (an `sfence` before the TLB invalidate). If WC proves unsafe on this APU fall back to UC for the page-table pool only [U5].
+* **GTT [P].** `create_area(.., B_FULL_LOCK, ..)` (pages are zeroed by the VM, as powervr's comment states, `driver.cpp:297`), `get_memory_map_etc` for the physical runs (H2), a PTE per page with `SYSTEM | SNOOPED` (L2). CPU caches are coherent with the GPU's snooped access on x86, so no cache maintenance and no WC is needed for correctness: `GPU3D_BO_CPU_WC` on a system BO is accepted and treated as cached (documented as advisory). No IOMMU: bus = physical (3D-PROJECT 3.1 open question, [U14: AMD-Vi state on target machines not checked]).
+* **No eviction, no overcommit [P].** `domains = DEVICE|SYSTEM` tries DEVICE first then SYSTEM; if both are full: `B_NO_MEMORY`. Per-client caps (default: 50% of the heap and 25% of RAM) and a global GTT cap (50% of RAM) bound wired memory; a hostile client cannot exhaust the machine, only itself.
+* **Contents [P].** Every page is zeroed before it is handed to a client (VRAM: the CPU WC fill; later an SDMA/CP fill packet; system pages: zero by the VM). Page-table pages likewise.
+
+### 6.2 BO manager [P]
+
+```
+struct gpu3d_bo {            /* refcounted; one per allocation, shared by exports */
+  refcount;  size;  domain;  flags;
+  pages: bitmap-run list (device) | physical_entry[] (system)
+  kernel_area;               /* system: the B_FULL_LOCK area; device: the heap sub-range, mapped via the heap */
+  share_id;                  /* 0 until exported; entry in the device share table */
+  vm_mappings;               /* count of GPU VA mappings (any VM) */
+  last_use;                  /* highest job sequence (per ring) that referenced it, for BO_WAIT_IDLE */
+}
+struct gpu3d_bo_handle { client, handle, bo, per-team cpu mapping (team, area, address) }
+```
+
+* **Create.** Allocate pages, zero, create the `gpu3d_bo`, insert `handle = ++client->next`, optionally map. Not visible to other clients.
+* **Area cloning into the client [P, from H2].** The CPU view is created in the **calling team only**: system BO `vm_clone_area(team, ..., B_READ_AREA|B_WRITE_AREA, REGION_NO_PRIVATE_MAP, kernel_area, true)`; device BO `vm_map_physical_memory_vecs(team, ..., vecs of its runs, WC or UC)`. Protection never includes `B_CLONEABLE_AREA` unless `GPU3D_BO_SHAREABLE`. The `(team, area)` pair is recorded; `BO_UNMAP` deletes it with `vm_delete_area`.
+* **Release is deferred [P].** The memory is returned only when all of: no handle, no export token, `vm_mappings == 0`, and every job submitted since the BO was last mapped or listed has completed (per-ring sequence snapshot, checked from the retire path). Then, in this order: `vm_change_clones_to_null_areas(kernel_area)` (every clone in every team becomes a null area, so a stale clone cannot read a page that is about to belong to someone else; powervr does exactly this, `driver.cpp:432-447`), `vm_delete_area` of each recorded user area, free pages. For device BOs there is no kernel area to nullify, so the physical-memory mappings made with `vm_map_physical_memory_vecs` are deleted explicitly from the recorded list; this is **the** step the 2D driver's pattern cannot teach us, because every 2D area it hands out is a fixed window.
+* **Why deferral instead of the BO list [P].** A BO mapped in the VM can be touched by any job of that client, listed or not. Tying liveness to "no GPU mapping and no job since" makes the BO list advisory for lifetime (it is still validated and used for `BO_WAIT_IDLE` and, later, eviction), so a client that forgets to list a BO cannot make the kernel free memory under a running job.
+* **Share table.** Device-global hash `share_id -> bo` with a 64-bit value from the kernel's random source, removed when the BO dies. The same table type holds fence tokens.
+* **Metadata.** `GPU3D_AMDGPU_BO_METADATA` fields live on the BO.
+
+### 6.3 Per-client VM [P]
+
+What exists (R4): GFXHUB enabled, context 0 over a 2 MiB GART range with an all-invalid single-level table, engine 17 flush, fault decode. What this adds:
+
+* **Geometry (D3).** Linux's: 48-bit VA, `num_level = 3` directory levels plus the page-table level, block size 9 bits (4 KiB tables of 512 entries) (L1). `GCVM_CONTEXTn_CNTL.PAGE_TABLE_DEPTH = 3`, `PAGE_TABLE_BLOCK_SIZE = block_size - 9 = 0`, START `0`, END `max_pfn - 1`, all fault-enable bits, `RETRY_PERMISSION_OR_INVALID_PAGE_FAULT = 0` (no-retry XNACK: faults drop writes, return zero reads, never stall) (L3). Smaller geometries would work (RADV only needs `high_va_*` from `DEV_INFO`) but would change RADV's `address32_hi` assumptions; Linux's geometry is the tested one.
+* **Reserved VAs [P].** Bottom 64 KiB (`AMDGPU_VA_RESERVED_BOTTOM`) and a top region (`AMDGPU_VA_RESERVED_TOP`: trap 64 KiB + seq64 2 MiB + CSA 2 MiB, `amdgpu_vm.h:171-184`) are never mappable by a client (`B_NOT_ALLOWED`); `DEV_INFO.high_va_offset/max` report the usable high range.
+* **VMIDs.** 1-15 (D12: Linux gives 1-7 to graphics and 8-15 to KFD, `gmc_v11_0.c:850-861`; we have no KFD, so all 15). A VMID is bound to a client at its first SUBMIT; an idle VMID (no job in flight) can be stolen by LRU when all 15 are bound: the new owner's `PT_BASE`, `CNTL`, `START/END` are written and the VMID flushed before its first job. `IH_VMID_LUT` (OSSSYS) maps the VMID to the client's PASID (`client_id`) so the fault interrupt names the client (L6 `emit_pasid_mapping`).
+* **Page tables.** One 4 KiB table per level, from a dedicated page-table pool at the start of the heap, zeroed, written by the CPU through the kernel mapping. PDEs (levels 2-0) hold the **physical** alias address of the next table | `VALID` (VRAM tables are not `SYSTEM`; `gmc_v11_0_get_vm_pde` converts MC to PA, L2). PTE for a device page at heap offset X: `phys_alias(X)` (= `FB_OFFSET << 24` + VRAM offset, `amdgpu_vm.c:1362`) with `VALID | READ | WRITE | EXEC` as asked and MTYPE; for a system page: its physical address with `SYSTEM | SNOOPED`; fragment bits (11:7) when 64 KiB/2 MiB aligned contiguous runs allow it (optimisation, later). MTYPE: `NC` default, `UC` for `COHERENT`, `WC` as requested (L2, `gmc_v11_0_get_vm_pte`).
+* **Updates and TLB.** `VA_OP` edits the tables under the VM lock and bumps `vm.tlb_seq`. The scheduler, when it starts a job whose VM has `tlb_seq > flushed_seq` (or whose VMID is not currently programmed), emits the **Linux-proven ring sequence** (L4) at the head of the job: `WRITE_DATA` to `GCVM_CONTEXTn_PAGE_TABLE_BASE_ADDR_LO/HI32` (when binding), then a `WRITE_DATA`/`WAIT_REG_MEM` handshake on the ring's own invalidate engine (`GCVM_INVALIDATE_ENGk_REQ` value `1<<vmid | flush bits` = `0x00f80001`-style, then wait `ACK` bit `1<<vmid`). Ring offsets of the per-VMID and per-engine registers: context n at `GCVM_CONTEXT0_* + n * (4 or 8 bytes)` (`ctx_distance` 1 dword, `ctx_addr_distance` 2 dwords, L3) and engine k at `GCVM_INVALIDATE_ENG0_REQ + 4k`, `ACK + 4k` [U16: computed from the engine 17 offsets `0xa470/0xa4b8` in R4 and distance 1 dword; the real headers must confirm]. The engine range `ADDR_RANGE_LO/HI` of every used engine is programmed like engine 17 (`gfx.c:273-274`). The CPU variant (`gfxhub_v3_0_setup_vm_pt_regs`, L4) is a possible optimisation, not the default [U3].
+* **Per-VMID shader state.** `gfx_v11_0_constants_init` also programs, per VMID 1-15, `SH_MEM_CONFIG` (`0xc00c`: 64-bit addressing, unaligned, prefetch 3) and `SH_MEM_BASES` through `GRBM_GFX_CNTL` VMID select (bring-up 9.3, `gfx.c` S6 programs VMID 0 only). A client's shaders need these before the first real draw (step 12), not for the `WRITE_DATA` milestone.
+* **What a client's mapping cannot contain.** Heap pages of its own BOs and nothing else (6.4). VMID 0 and the FB aperture are never used by a client job.
+* **VM faults.** Detected from the IH VM-fault interrupt (client `SOC21_IH_CLIENTID_VMC`, `VMC_1_0__SRCID__VM_FAULT`, and the GFX client `UTCL2_1_0__SRCID__FAULT`; the handler decode `gmc_v11_0.c:803-812`) with the polled `GCVM_L2_PROTECTION_FAULT_STATUS` as a fallback (R6). The VMID maps to a client: the client's contexts are marked `PAGE_FAULT | GUILTY`, `fault_address` recorded, `CONTEXT_LOST` set. The engine is **not** stopped: with no-retry the faulting access completes harmlessly (`CP_DEBUG.CPG_UTCL1_ERROR_HALT_DISABLE` is already set, `gfx.c:277`) [U1].
+
+### 6.4 Submission: frame, scheduler, fences, interrupts [P]
+
+**Job frame on the gfx ring** (Linux's sequence, L6, with the packets `gfx_ring.c` already builds plus four new ones: `WRITE_DATA` to register, `WAIT_REG_MEM`, `INDIRECT_BUFFER` with VMID, `RELEASE_MEM` 64-bit):
+
+```
+[ pipeline sync: wait for the previous job's fence if the VMID/VM changes ]       (WAIT_REG_MEM on the ring fence)
+[ VM bind + flush, section 6.3 ]                                                   (only if needed)
+[ CONTEXT_CONTROL ]                                                                (gfx_v11_0_ring_emit_cntxcntl)
+for each IB:  INDIRECT_BUFFER(va, size_dw | VMID << 24)                            (4 dwords each)
+[ RELEASE_MEM: cache flush+inv TS event, DATA_SEL 2 (64-bit), INT_SEL 2, addr = ring fence slot (write-back), data = job seq ]
+```
+
+Frame budget: Linux's 247-dword frame at 16 IBs (L6) against an 8 KiB ring (2048 dwords) means at most about 7 jobs of that size in flight; `MAX_IBS` is `(ring_dwords_usable - frame_overhead) / 4` for one job. Raising `GFX_RING_BYTES` to 64 KiB is a one-constant change in `gfx_ring.c` plus `CP_RB0_CNTL` (`gfx_rb_cntl`) and a bigger slot; do it when step 8 shows the ring full (D14 candidate). Fence data is 64-bit at `WB_GFX_FENCE` (`0x18`, already an 8-byte slot, R3); `pm4_release_mem` today writes 32 bits (uncommitted: `intr` flag added) and is extended to `DATA_SEL 2`.
+
+**Scheduler [P].** One scheduler thread per ring (gfx now, SDMA later), FIFO inside a client, round-robin across clients that have a ready job:
+
+1. SUBMIT enqueues a `gpu3d_job` on the client's queue for the ring and registers one waiter node per unsignaled wait point; each node's callback (run from fence signal context, no sleeping) decrements `job.pending` and wakes the scheduler when it reaches zero. No thread blocks on a dependency, so a job waiting on a later job of the same ring cannot deadlock the ring (Vulkan forbids it; the design must still not wedge on a buggy client).
+2. The scheduler picks the next ready job, waits for ring space (`rptr` from the write-back slot), assigns `seq = ++ring.last_seq`, writes the frame, `sfence`, writes `CP_RB0_WPTR` (dwords, 32-bit; spec 9.6), starts the job's 2 s timer when it becomes the oldest unfinished job, and records it on the `emitted` list.
+3. Runtime register writes (`CP_RB0_WPTR`, `GCVM_CONTEXT*`, invalidate engines, nothing else) use a **dedicated allow-list path like the uncommitted `host_ih_wr32`**, not `gHost.gate` (R7: the global gate is wrong for a thread that runs concurrently with display commits). New: `GATE_GFX_RUN`'s list lives in `gfx_ring.c` next to the others and is checked by `host_gfx_wr32`. [Decision D11: confirm that run-time GC writes must not touch `gHost.gate`.]
+
+**Completion [P].** `fence = ring seq + IH EOP`: the CP writes `seq` to the write-back slot and raises EOP (client `GRBM_CP 0x14`, src `0xb5`, bring-up 6 item 8; `CP_INT_CNTL_RING0` EOP bits are in the uncommitted `gfx_ring.h`). The IH bottom half (phase 3.2) calls `ring_retire(ring)`: read the slot, pop `emitted` jobs with `job.seq <= value`, for each: write the user fence (CPU), signal the job's `signals[]` and its queue timeline, release BO and fence references, queue deferred BO releases, wake the scheduler. If the IH is not running the scheduler thread polls the slot every 1 ms while `emitted` is non-empty (the S7/S8 tests already poll, `poll_mem`). SDMA uses `SDMA_OP_FENCE` + `SDMA_OP_TRAP` (client `GFX 0x0a`, src `0x31`).
+
+**Hang and recovery [P; every rung needs hardware validation, D8].**
+
+* *Timeout:* 2000 ms from "oldest unfinished" (Linux's default, L7), re-armed when the oldest job changes. A job that is `emitted` but whose seq does not advance, with `CP_STAT`/`GRBM_STATUS` busy, is hung.
+* *L1 (v1 policy)*: mark the hung job's context `GUILTY | LOST`; mark every other context that has an emitted job `INNOCENT | LOST` (v1 does not re-emit; Linux does, `ring_backup`); halt PFP/ME (`CP_ME_CNTL`), `GRBM_SOFT_RESET` the CP/GFX bits (`0x8020`), reprogram ring 0 exactly as S7 does (`gfx.c` ring bring-up is reusable), signal every emitted job's points (waiters wake and see `LOST`), resume the queued-but-unemitted jobs of other contexts. Contexts with nothing in flight are unaffected. [U10: whether a CP-only soft reset recovers this hardware is untested.]
+* *L2*: SMU `GfxDeviceDriverReset` mode 2 (bring-up 8, message id `0x11`): untested; **never** a PSP mode-1 reset, which resets the whole ASIC including the display engine.
+* *L3*: if L1/L2 fail, `3d_state = DEAD`: every new SUBMIT is `B_NOT_ALLOWED`, `GET_INFO` still works, the display driver is untouched (3D-PROJECT 3.3 "keep display and render separate").
+* *Client exit with jobs in flight:* the `free` hook marks the client dying, drops its not-yet-emitted jobs, waits (bounded by the same timer and ladder) for its emitted jobs, only then disables its VMID, flushes, frees the page tables and BOs.
+
+### 6.5 What the vendored Linux IP files would expect [F, partial; relevant only if they are adopted (R1)]
+
+Measured in 3D-SHIM-MEASUREMENT section 3.1: the 14 IP files call **159** core symbols (26 files) and 40 cut-file symbols, and read **56** first-level / 210 two-level members of `struct amdgpu_device` (357 lines of `amdgpu.h`). Direct sample of the four files that matter most here (this document's `grep` of `adev->` and `ring->` in `gfx_v11_0.c`, `sdma_v6_0.c`, `gmc_v11_0.c`, `ih_v6_0.c`, `mes_v11_0.c`):
+
+| Object | Members the IP files use (count of uses) | What our native object must provide |
+|---|---|---|
+| `struct amdgpu_device` | `gfx` (604 in `gfx_v11_0.c`), `dev`, `srbm_mutex`, `cg_flags`, `usec_timeout`, `firmware`, `psp`, `mes`, `doorbell_index`, `userq_funcs`, `gds`, `wb`, `sdma`, `enable_mes(_kiq)`, `nbio`, `mqds`, `in_suspend`, `gmc`, `gfxhub`, `vm_manager`, `pg_flags`, `grbm_idx_mutex`, `flags`, `reg_offset`, `vmhub`, `vmhubs_mask`, `irq`, `umc`, `gart`, `mmhub`, `mman`, `pdev`, `in_s0ix`, `need_swiotlb` ... | a single native device struct with those sub-structs reduced to the fields in use (`gfx.config`, `gfx.me/pfp/mec` firmware, `gfx.gfx_ring[]`, `sdma.instance[]`, `gmc.{vram_start, fb_start, gart_start, ...}`, `vm_manager.{max_pfn, num_level, block_size, vram_base_offset}`), `reg_offset[][][]` filled from IP discovery (`tools/ipdisc` output), `usec_timeout = 100000` |
+| `struct amdgpu_ring` | `adev`, `funcs`, `wptr`, `wptr_cpu_addr`, `wptr_gpu_addr`, `rptr_gpu_addr`, `rptr_cpu_addr`, `gpu_addr`, `ring_size`, `buf_mask`, `me/pipe/queue`, `doorbell_index`, `use_doorbell`, `ring_obj`, `mqd_obj/ptr`, `vm_hub`, `vm_inv_eng`, `fence_drv`, `name`, `idx`, `trail_seq`, `trail_fence_*`, `set_q_mode_*`, `no_scheduler`, `no_user_submission`, `ready`; the embedded `struct drm_gpu_scheduler sched` | the ring object of 6.4 with those names, `amdgpu_ring_write/alloc/commit/init/fini/test_helper` (about 5 functions) and a **sched-lite** with the same field name for the three files that call `drm_sched_init` (3D-SHIM 9: 4/6/3 symbols) |
+| `struct amdgpu_bo` + helpers | `amdgpu_bo_create_reserved/_kernel`, `bo_free_kernel`, `bo_kmap/kunmap`, `bo_unreserve`, `bo_gpu_offset`, `bo_init/fini` | a **kernel-client BO API** over the same allocator of 6.1 returning `{gpu_addr (VMID 0 FB MC address), cpu_ptr, handle}`; so MQDs, rings, write-back and the IH ring are allocated like a client's BO but from the kernel |
+| fences/IB/jobs | `amdgpu_fence_process`, `amdgpu_fence_emit_polling` family, `amdgpu_job_alloc_with_ib`, `job_submit_direct`, `job_free`, `amdgpu_ib_*` (IB self-tests) | the ring sequence of 6.4 behind `amdgpu_fence_process`; direct-submit job = one IB on the ring without the scheduler |
+| `amdgpu_irq`/`amdgpu_ih` | `amdgpu_irq_add_id/get/put`, `amdgpu_ih_ring_init`, `amdgpu_ih_process` | the (uncommitted) native IH of phase 3.2 with a `(client_id, src_id) -> handler` table |
+| `amdgpu_gmc`/vm | `amdgpu_gmc_*` helpers (vram/gart/agp location, `vram_mc2pa`, `allocate_vm_inv_eng`), `amdgpu_vm_adjust_size`, `amdgpu_vmid_mgr_set_vmid_mask`, `amdgpu_vm_update_fault_cache`, `amdgpu_gart_table_vram_alloc` | `gmc_v11_0.c` replaced by native 6.3 code first; adopt it only if hardware shows our native code diverging |
+
+Conclusion carried over from 3D-SHIM 10: this table is a cost *if* the IP files are vendored. Today they are not, and the interface above does not depend on them; a kernel-client BO API and a ring struct with these names are the two decisions that keep the door open.
+
+## 7. Security model
+
+### 7.1 What a client can reach [P]
+
+* Its **own BOs** (CPU view in its own team; GPU view at VAs it chose in its own VM).
+* BOs and fences **imported by token** (`share_id` is a 64-bit random capability, section 3.3). Anyone who learns a token can import; document it, do not treat tokens as secrets in logs.
+* Its own fences, contexts and queue timelines; waiting on a fence imported by token.
+* The engines through **IBs in its own VM**, with its VMID, under the privilege rules the CP firmware enforces for non-kernel IBs [U1].
+* Informational queries (`GET_INFO`, `AMDGPU_INFO_*`, one whitelisted register).
+
+### 7.2 What it cannot reach [P, the rules the implementation must enforce]
+
+1. **Kernel memory.** Rings, write-back, IH ring, page tables, firmware staging, TMR, scanout slots, cursor, the DC window, the MMIO BAR, the doorbell BAR are never in a client's VM and never mappable by `BO_MAP`/`IMPORT_AREA`. A client's page tables are written only by the kernel and only with pages of BOs that client holds a handle (or import) for.
+2. **Physical addresses.** No ioctl takes a physical address, a PTE value or a raw MC address. `VA_OP` takes a BO handle and an offset; `BO_IMPORT_AREA` takes an area id **of the caller's team** (H3) and resolves it to physical pages itself.
+3. **Other clients' VMs/BOs.** VMID separation by hardware; handles are per client; tokens are the only crossing.
+4. **Registers.** A client never writes a register. The kernel's own run-time writes are an exact allow-list (6.4 item 3). Display, PSP, SMU, MMHUB registers are not on it.
+5. **FB-aperture bypass.** Client jobs never run on VMID 0 and the GFXHUB system aperture (`LOW/HIGH` = the FB range, R5) must not translate for VMID > 0 [U2: the system aperture applying to VMID 0 only is Linux's assumption, `gmc_v11_0`/`gfxhub_v3_0` comments, not tested here].
+6. **Stale data.** Freed memory is zero-filled before reuse; clones are nulled before reuse (6.2).
+
+### 7.3 Area cloning rules [P, from H2/H3 and the 3D-PROJECT 3.4 requirement]
+
+* A BO's CPU view is created **in the calling team**, never in another team by id. Two teams that share a BO each call `BO_MAP` on their own handle (from `BO_IMPORT`).
+* The user area is **not** `B_CLONEABLE_AREA` by default. `clone_area(area_id)` works for any team that knows the (guessable, global) area id when that flag is set, so it is set only for `GPU3D_BO_SHAREABLE`, which the client asks for knowingly (the BBitmap/app_server step).
+* Area import accepts only the caller's own `B_FULL_LOCK`, writable, non-kernel area, re-checked **after** `clone_area` (the team may have resized it, H2), with `lock_memory` held for the BO's life; read-only areas (the commpage clone) are `B_NOT_ALLOWED` (H3).
+* Every BO death nulls all clones first (6.2), every `free` hook deletes the client's recorded areas.
+* Caps per client: handles, bytes per domain, areas, fences, contexts, in-flight jobs, mapped VA bytes; caps global for wired system memory. All limits are in `gpu3d_info.max_*` or the kernel and return `B_NO_MEMORY`.
+
+### 7.4 Validation required in SUBMIT [P]
+
+All before enqueue; any failure -> no job, no side effect, `B_BAD_VALUE` unless stated.
+
+1. `length == 80`, `reserved == 0`, `flags` known, `context` owned by the client and not lost (`B_CANCELED` if lost), `engine/ring` exist and are enabled (`B_UNSUPPORTED` if the engine is not up), `3d_state != DEAD` (`B_NOT_ALLOWED`).
+2. Counts <= `gpu3d_info.max_chunks/max_bos/max_sync_points`; arrays copied in once; total payload bytes capped (also bounds the ring dwords the frame needs; reject if one job cannot fit an empty ring).
+3. Chunk types: only types the engine accepts; **unknown type -> reject, never skip**; duplicates of a singleton type rejected; `flags == 0`.
+4. `GPU3D_AMDGPU_CHUNK_IB`: `size` multiple of 16 and `n >= 1`, `n <= MAX_IBS`; each IB: `va` aligned to the IP's `ib_start_alignment`, `size_bytes` multiple of 4 and `0 < size <= 4 MiB`-class cap, `[va, va + size)` canonical, inside the client's usable VA range, **covered by existing mappings with the executable bit** (interval lookup in the VM's mapping tree; early, clean error instead of a GPU fault), flags only `TC_WB_NOT_INVALIDATE | EMIT_MEM_SYNC`. Rejected: `PREEMPT`, `SECURE`, `CE`, `PREAMBLE`, `RESET_GDS_MAX_WAVE_ID`.
+5. `USER_FENCE`: BO is the client's (or imported), has a kernel CPU mapping, writable, `offset` 8-aligned and `offset + 8 <= size`.
+6. `bos[]`: every handle exists in this client; flags `READ|WRITE` only; duplicates collapsed; each BO has at least one VA mapping in this VM if the engine uses VAs (else `B_BAD_VALUE`).
+7. `waits[]`: handle exists; binary with point 0; timeline with point > 0; a point above `last_queued` needs `GPU3D_SYNC_WAIT_FOR_SUBMIT`; binary with no payload and not signaled needs the flag too or is rejected.
+8. `signals[]`: handle exists; timeline points strictly above everything already queued on that object; binary point 0. A fence used as both wait and signal in one job is allowed (Vulkan semaphore chain) only if the wait point is below the signal point.
+9. `context` priority honoured but never above what `CONTEXT_CREATE` granted.
+10. Per-client job-in-flight and per-ring queue depth limits (`NONBLOCK` -> `B_WOULD_BLOCK`).
+
+IB **content** is not validated (L5): a client's IB runs with the client's VMID. The consequences of a malicious IB (a hang, a VM fault, wasted GPU time) are bounded by the timeout and the fault rule of 6.3/6.4; a privileged-register write from an IB is blocked only if the CP firmware blocks it, which must be demonstrated, not assumed (U1, and step 7's hostile-IB test).
+
+## 8. Implementation order (small, hardware-testable steps)
+
+Starting point (HEAD `c767c9f` plus the uncommitted IH work): S0-S8 pass; rings and SDMA tests run once at load and the engines are then halted (R2); IH ring 0 + MSI + EOP/SDMA-trap interrupts are being implemented (phase 3.2). Each step names new files, the exit test and what it must not break. "Self-test" = `tests/host_selftest.c` on the build host (portable C, as `gfx_ring.c` already is); "box" = the Haiku test machine. Keep every portable piece (allocator, fence timeline, VA interval tree, page-table encoder, SUBMIT validator) in `src/kernel/gpu3d_*.c` compiled by `tools/check_build.sh` into the host self-test, as `gfx_ring.c` is today.
+
+| Step | Work | Exit test |
+|---|---|---|
+| **0** (in progress) | IH ring 0, MSI, EOP and SDMA-trap sources; `host_ih_wr32` pattern. | `ih` dev command: EOP counted by an S7 `RELEASE_MEM(INT_SEL 2)` job, no storm, clean unload. (Prerequisite for step 6; not this document's work.) |
+| **1** | Headers `include/gpu3d.h`, `gpu3d_amdgpu.h`; `_Static_assert` sizes; opcode-range check; host self-test includes them for x86_64. No kernel behaviour. | Self-test: sizes, no overlap with `rdcn_ioctl.h` ops, all opcodes distinct. `check_build.sh` builds the add-on with the headers. |
+| **2** | 3D device node `gpu/radeon_dcn_<bdf>`, per-open client object (not a sentinel), `GET_INFO`, `CLIENT_INIT`, `free`-hook teardown, caps. Published only if `gfx_bringup` passed. No GPU access. A tiny userland tool `gpu3d_test info`. | On the box: `gpu3d_test info` prints the 128-byte info; 10 000 open/init/close cycles leave `listarea` and `ps` unchanged; a second concurrent client works; unknown ioctl returns `B_DEV_INVALID_IOCTL`; the 2D display and `selftest` are unaffected. |
+| **3** | Engine persistence: after S8 leave CP unhalted, ring 0 live, SDMA queue 0 live (today `cp_halt` and `sdma_enable(false)` run, `gfx.c:356-368`); new `gpu3d_ring.c` with `ring_emit/commit`, 64-bit `RELEASE_MEM`, write-back sequence, bounded poll; a **runtime write-gate path** `host_gfx_wr32` with an exact list (CP_RB0_WPTR/HI only at this step). Halt in `uninit_driver`. | Kernel self-test thread: 100 000 `WRITE_DATA`-IB + fence jobs back to back, seq strictly increasing, last value matches, `CP_STAT` idle, GCVM fault status 0, display never glitches (run `modeset 0 ...` concurrently); unload/reload clean. |
+| **4** | Fence objects (`gpu3d_fence.c`, portable): timeline + binary, waiter nodes, `FENCE_*` ioctls, completion from the IH EOP handler with the 1 ms polling fallback. | Self-test: semantics table (out-of-order completion exposes the contiguous prefix, binary replace/capture, transfer, wait-before-submit, monotonic signal rejection). Box: `gpu3d_test fence`: CPU signal/wait any/all with measured timeouts (`B_TIMED_OUT` within 5% of request), 1000 waiter threads, export/import by token across two teams, destroy-with-waiters returns, no leak. |
+| **5** | BO manager: 3D heap allocator (page-granular), GTT BOs, `BO_CREATE/CLOSE/MAP/UNMAP/QUERY/CPU_ACCESS/IMPORT_AREA`, zero fill, per-team areas, **deferred release with null-area clones**, share table, `BO_EXPORT/IMPORT`. Jobs use VMID 0 / FB addresses for now. | Self-test: allocator fuzz (alloc/free random sizes, no overlap, no leak, contiguous preference). Box: client allocates a device BO, maps it, a kernel-built `WRITE_DATA` job (VMID 0, the BO's MC address) writes `0xDEADBEEF`, client reads it; close the BO then touch the stale mapping from a second thread: must fault (null area), not read; a second client allocating the same pages reads only zeros; export in client A, import in client B (different team), both see the data. |
+| **6** | Per-client VM: `GCVM_CONTEXT1..15` programming (extend gate list), VMID manager, 4-level page-table encoder (portable) + pool, `VA_OP`, ring-emitted PT bind + invalidate handshake, per-VMID `SH_MEM_CONFIG/BASES`, `IH_VMID_LUT`, VM-fault IH handler + status decode, `FAULT` marks the client. | Self-test: page-table encoder vs hand-computed PDE/PTE vectors (bit layouts L1) and a software walker. Box, kernel-built jobs in a synthetic VM: map a VRAM BO at VA X and a GTT BO at VA Y, an IB at X writes a pattern through Y; verify; **isolation**: two clients map different BOs at the same VA and each reads only its own data; **fault**: write to an unmapped VA, the status names the right client/VMID/address, the engine still runs the next job. |
+| **7** | `GPU3D_SUBMIT` for engine GFX ring 0: validator (portable), job queue, scheduler thread, wait/signal points, user fence, BO-liveness, 2 s timer (no recovery yet: a timeout only marks `LOST`). **Hostile-IB suite** (below). | The milestone test, part 1: a userland `gpu3d_test submit` allocates a BO, maps it at a VA, builds an IB with one `WRITE_DATA` to another BO, `SUBMIT`s with a signal point, `FENCE_WAIT`s on it, reads the pattern. Negative: every row of 7.4 has a test; the 100 000-job loop through the ioctl. Hostile IB (priority: run first on a scratch boot): user IB with `SET_UCONFIG_REG` to a privileged register, `WRITE_DATA` with `DST_SEL` register, `COPY_DATA`/`DMA_DATA` from an unmapped/kernel VA, an IB that jumps outside its mapping, an infinite `WAIT_REG_MEM`: must not change any register outside the context, not reach VMID-0 memory, only fault/hang. **If a privileged write succeeds, stop: the model needs IB parsing and this plan is wrong (U1).** |
+| **8** | Milestone complete: step 7 plus signal/wait chains between two contexts and two clients, `chunk_count = 0` dependency jobs, user fence chunk, `BO_WAIT_IDLE`, per-client limits, bigger gfx ring if needed. | **"A userland test client allocates a BO, submits a `WRITE_DATA` IB through the ioctl and waits on the fence"**, repeated from 8 concurrent clients for an hour with the display running (`modeset` cycles), no GCVM fault, no leak, `listarea` stable. |
+| **9** | Hang and fault policy: L1 recovery, innocent/guilty, `CONTEXT_QUERY_STATE`, `AMDGPU_INFO_GPUVM_FAULT`, client-exit-with-jobs-in-flight. | Injected hang (infinite `WAIT_REG_MEM` IB) -> within 2 s the context is `LOST|GUILTY`, a second client's later jobs still complete, a client with an unrelated emitted job gets `INNOCENT`, display stays up; repeat 50 times; kill -9 a client mid-job: no leak, engine alive. L2/L3 tested separately on a scratch boot. |
+| **10** | SDMA engine in the same model (`SDMA_OP_FENCE/TRAP`, IB through the ring, VM flush via SDMA packets), `GPU3D_ENGINE_DMA`. | Copy-BO-to-BO test through `SUBMIT` on engine DMA with a fence wait; GFX and SDMA jobs interleaved from one client. |
+| **11** | Mesa `ac_drm_*` Haiku backend stage A: `ac_haiku_*.c` implementing the 59 functions of 4.2 (stubs where listed), the VA manager, the `util_sync_provider`, the `amdgpu.h` shim header; test harness links Mesa's `ac_gpu_info.c` and prints `radeon_info`. | `ac_query_gpu_info` succeeds: family GC 11.0.1, 12 CUs, VRAM/GTT sizes, `gb_addr_cfg` equals `GB_ADDR_CONFIG`, FW versions equal the loaded firmware's headers; `vulkaninfo`-style enumeration via a minimal RADV Haiku enumerator (D10). |
+| **12** | Stage B: RADV winsys on the backend; the patches of 4.4; `vkcube`-class triangle with `VK_RENKU_surface` copy presentation; `SH_MEM_*` per VMID, clear-state, golden registers verified under real draws. | Exit of 3D-PROJECT 3.5 (a Vulkan triangle through RADV); then compute (MES, step 13) and presentation steps 2-3 as separate work. |
+| **13** (later) | Compute queue and MES (bring-up 9.7: KIQ, `MAP_QUEUES`, doorbells, MQDs from the kernel-client BO API of 6.5), `GPU3D_ENGINE_COMPUTE` rings; presentation steps 2-3. | Not planned in detail here. |
+
+**Parallel virtio track [P]** (independent of the amdgpu steps 3-10; shares steps 1, 4 and the Mesa provider): V1 header `gpu3d_virtgpu.h`; V2 3D device module + client + feature negotiation + capset fetch; V3 `CONTEXT_INIT` + blob create + shared-memory region mapping (host `blob=true,hostmem`); V4 async `SUBMIT` with `ring_idx` fences feeding `gpu3d_fence.c`; V5 Mesa `vn_renderer_haiku` (22 functions of 5.2) on the same provider; exit: `vulkaninfo` on Venus in a QEMU guest, then a triangle.
+
+## 9. Decisions that need the user
+
+| # | Decision | Recommendation |
+|---|---|---|
+| D1 | Header and node naming: `gpu3d.h` / `GPU3D_`, nodes `/dev/gpu/radeon_dcn_<bdf>` and `/dev/gpu/virtio/<id>` (separate from `/dev/graphics`). | accept |
+| D2 | Vendor Linux's `amdgpu_drm.h` (MIT) unmodified into `upstream/linux/include/uapi/drm/` and use its `AMDGPU_INFO_*` ids and `drm_amdgpu_info_*` structs for `GPU3D_AMDGPU_INFO`. | accept |
+| D3 | VM geometry: Linux's 48-bit / 3 directory levels (4-level walk) vs a smaller space. | Linux's |
+| D4 | Cross-client BO identity: random 64-bit `share_id` tokens (not `area_id`, not fds), plus a separate `B_CLONEABLE_AREA` only for `SHAREABLE` BOs. | accept |
+| D5 | Sync model: kernel timeline + binary object, **no sync_file/fd**; consequently patch RADV's zero-IB path and the DRM-node enumeration (4.4), and defer external-memory/semaphore handles (dma-buf, opaque fd) on Vulkan. | accept; confirm external memory/semaphore export is not needed for the first milestone |
+| D6 | User fence written by the kernel from the CPU at job retirement (vs Linux's GPU write). | CPU write first; revisit if RADV's polling shows latency |
+| D7 | 3D heap = `[256 MiB, vramSize - 128 MiB)`, page-granular, no eviction, no overcommit; per-client caps 50%/25%. | accept; check the 2D roadmap does not need more of low VRAM |
+| D8 | Recovery policy v1: per-ring CP soft reset, contexts with emitted jobs become `LOST`, no re-emit; **never** a PSP mode-1 reset; SMU mode-2 only as a tested L2; permanent `DEAD` state is acceptable. | accept; requires hardware sessions with injected hangs |
+| D9 | First milestone is gfx ring 0 only (register path, no MES, no compute, no doorbells); compute queue and MES are step 13. | accept |
+| D10 | Mesa patch scope: RADV gets a Haiku physical-device enumerator and several winsys patches beyond the `ac_drm_*` seam (4.4); the "native winsys at the seam" decision does not by itself remove the DRM-node assumptions in RADV proper. | accept, with the corrected size estimate; or fund an "emulated DRM node" shim instead |
+| D11 | Run-time register writes use per-class allow-lists (`host_gfx_wr32` like `host_ih_wr32`), not the global `gHost.gate`. | accept |
+| D12 | All 15 VMIDs to graphics (no KFD). | accept |
+| D13 | When the 3D node is published: `gfx_bringup` true and S0-S8 passed, later a `3d` setting (3D-PROJECT 3.6). Also: who may open it (Haiku devfs has no per-user policy here; the model protects clients from each other, not from root). | accept |
+| D14 | gfx ring size: 8 KiB now, 64 KiB when step 8 shows it full. | accept |
+
+## 10. Unverified, open, and corrections
+
+* **U1 (blocking for shipping):** that the gfx11 F32 CP firmware (header v1.0 images, 3D-BRINGUP finding 4) rejects privileged register writes and `DST_SEL`-register `WRITE_DATA` from a non-kernel IB in VMID > 0; that SDMA user IBs cannot write registers. Linux relies on it (L5) but this repository has never run a user IB. Step 7's hostile-IB suite decides.
+* **U2:** system-aperture accesses apply to VMID 0 only. Linux's assumption; not tested.
+* **U3:** CPU-side `GCVM_CONTEXTn` programming while other VMIDs run (the optimisation of 6.3).
+* **U4:** `RELEASE_MEM INT_SEL 2` actually raises the CP EOP interrupt through IH 6.0.1 on this APU (phase 3.2 is proving it).
+* **U5:** `vm_map_physical_memory(_vecs)` into a **user** team with `B_WRITE_COMBINING_MEMORY` (powervr maps cached/uncached aliases; the repository maps kernel areas UC); WC for the kernel heap mapping. API details not read at the Haiku headers.
+* **U6:** how many more Mesa files assume a DRM fd (`vk_instance` enumeration, pipe-loader, WSI) beyond those grepped in `src/amd`; the real patch size.
+* **U7:** exact `drm_syncobj` timeline semantics (`drm_syncobj.c` not read); the 3.3 rules are the intended behaviour, not a transcription.
+* **U8:** derivation of every `drm_amdgpu_info_device` field for GC 11.0.1 (`amdgpu_kms.c` dev-info block not read in full); `HW_IP_INFO` alignments.
+* **U9:** libdrm_amdgpu behaviours reimplemented in userland (`amdgpu_vamgr`, `query_sw_info`, `get_marketing_name`); libdrm not read.
+* **U10:** CP-only soft reset recovery; SMU `GfxDeviceDriverReset` mode 2.
+* **U11:** whether Haiku `malloc`ed memory can ever be imported as a `B_FULL_LOCK` area for `create_bo_from_user_mem` (probably not; `VK_EXT_external_memory_host` is off in v1).
+* **U12:** app_server's behaviour for unknown nodes under `/dev/graphics` (the reason for `/dev/gpu`).
+* **U13:** QEMU/virglrenderer host requirements for Venus; the shared-memory capability layout.
+* **U14:** AMD-Vi state on target machines (3D-PROJECT 3.1).
+* **U15:** header struct sizes were computed by hand, not compiled; 32-bit userland (`x86_gcc2` hybrid) is not supported by this ABI (64-bit pointers are used, but alignment of `int64` members on 32-bit x86 differs) and is out of scope.
+* **U16:** the register offsets of `GCVM_CONTEXT1..15` and `GCVM_INVALIDATE_ENG0..16` are derived from the context 0 / engine 17 offsets in the fixture and Linux's distances (L3); they must be taken from the generated headers (`gc_11_0_0_offset.h`, fetched by `tools/fetch_regs.py`) before coding step 6.
+* **Corrections to earlier notes in this repository:** (a) 3D-PRIOR-ART section 5 says `ac_linux_drm.h` declares "about 70" functions and that the RADV winsys makes "zero direct `amdgpu_*` libdrm or `drmIoctl` calls": it declares 59, and `radv_amdgpu_bo.c:743` is a direct `drm_ioctl_write_read` (M1, M4); RADV proper is DRM-node based. (b) 3D-PRIOR-ART 6.1 describes RenkuOS `5ff8207d` and Mesa `3cab3758`; this document read RenkuOS `2c4d2555` and Mesa `fa5a7cc1`. The virtio findings were re-checked against the newer RenkuOS commit and hold (H5, H6). (c) 3D-PRIOR-ART 7.5 lists `BO_EXPORT` as returning "a cloneable area id"; this document uses tokens (D4) because an area id is global and guessable and identifies a *mapping*, not the BO object that the GPU side needs.
+* **Not checked at all:** compute/MES/doorbell paths (step 13), power gating and GFXOFF interactions with a long-running client (3D-BRINGUP 8), multi-GPU, 32-bit clients, presentation steps 2-3 beyond the `SHAREABLE` hook.

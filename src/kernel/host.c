@@ -63,7 +63,7 @@
  * set_mode ADOPT with the plane on the GOP surface, no CRC, under
  * GATE_COMMIT; the gate is closed after it); exclusive with the commands
  * above. Settings ~/config/settings/kernel/drivers/radeon_dcn: disabled,
- * fail_at <step>, stop_after <step|none>, framebuffer_accelerant, gfx_bringup (3D S0-S4, psp.c).
+ * fail_at <step>, stop_after <step|none>, framebuffer_accelerant, gfx_bringup (3D S0-S8, psp.c, gfx.c).
  * P2a.5: the signature is radeon_dcn.accelerant (framebuffer_accelerant true:
  * framebuffer.accelerant as in P2a.4); RDCN_GET_RETRACE_SEM gives the caller's
  * team a semaphore that a read-only poller thread releases once per frame.
@@ -727,14 +727,14 @@ init_driver(void)
 	}
 	gHost.mmio = virt;
 	gHost.mmio_size = bar5Size;
-	/* 3D S0-S4 (docs/3D-BRINGUP-SEQUENCE.md 3): off by default; off, nothing of it runs */
+	/* 3D S0-S8 (docs/3D-BRINGUP-SEQUENCE.md 3): off by default; off, nothing of it runs */
 	void* set = load_driver_settings(DRIVER_NAME);
 	gHost.gfx = get_driver_boolean_parameter(set, "gfx_bringup", false, true);
 	if (set != NULL)
 		unload_driver_settings(set);
 	if (gHost.gfx)
 		report("settings: gfx_bringup true: GFX firmware, EnableGfxImu and the RLC bootload poll"
-			" at the bring-up's PSP step (3D S0-S4)\n");
+			" after the PSP's DMCUB load, then the GFXHUB, CP and SDMA ring tests (3D S0-S8)\n");
 	map_carve_out();
 
 	uint32 strap = rd(NBIO_STRAP0);

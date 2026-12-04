@@ -203,6 +203,8 @@ static const struct reg kRegs[] = {
 	{ "GCVM_CONTEXT0_PAGE_TABLE_END_ADDR_HI32",    0x0a650 },	/* :3194  0x1734 0 */
 	{ "GCVM_L2_PROTECTION_FAULT_CNTL",             0x0a090 },	/* :2746  0x15c4 0 */
 	{ "GCVM_L2_PROTECTION_FAULT_STATUS",           0x0a0a0 },	/* :2754  0x15c8 0 */
+	{ "GCVM_L2_PROTECTION_FAULT_ADDR_LO32",        0x0a0a4 },	/* 0x15c9 0: page >> 12 */
+	{ "GCVM_L2_PROTECTION_FAULT_ADDR_HI32",        0x0a0a8 },	/* 0x15ca 0 */
 /* MMHUB: mmhub/mmhub_3_0_1_offset.h */
 	{ "MMMC_VM_FB_LOCATION_BASE",                  0x6a3b0 },	/* :1668  0x08ec 1 */
 	{ "MMMC_VM_FB_LOCATION_TOP",                   0x6a3b4 },	/* :1670  0x08ed 1 */

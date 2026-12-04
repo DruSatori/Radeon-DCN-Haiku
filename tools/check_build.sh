@@ -15,7 +15,9 @@
 #   6 licence gate (with the allowlist)
 #   7 with REF_P1B: the cross-built radeon_dcn_p1b has the box build's shape
 #   8 every undefined symbol of radeon_dcn.accelerant is a libroot.so export;
-#     the host selftest (tests/host_selftest.c, native cc or $HOSTCC) passes
+#     the host selftest (tests/host_selftest.c, native cc or $HOSTCC) passes, its GFX firmware
+#     parser cases on the fetched blobs ($FW, default firmware/, fetched by
+#     tools/fetch_firmware.sh when missing); a SKIPPED case fails the check
 set -u
 B=$1
 S=$2
@@ -83,12 +85,15 @@ missing=$(comm -23 "$T/acc.undef" "$T/rexp")
 [ -z "$missing" ] && ok "undefined radeon_dcn.accelerant: $(wc -l < "$T/acc.undef") symbols, all libroot.so exports" \
 	|| bad "undefined radeon_dcn.accelerant not exported by libroot.so: $missing"
 
+FW=${FW:-firmware}
+[ -f "$FW/amdgpu/sdma_6_0_1.bin" ] || tools/fetch_firmware.sh "$FW" > "$T/fw" 2>&1 || { cat "$T/fw"; }
 echo "== host selftest (P2b.0: EDID lists, test pattern, modeset machine, slots; P2b.3b: GATE_MODESET replay; P2c.0a: cursor, GATE_CURSOR)"
 ${HOSTCC:-cc} -std=gnu11 -O2 -Wall -Wextra -Wno-unused-parameter -Wno-missing-field-initializers \
 	-Wno-sign-compare -Werror -Iinclude -Isrc/kernel tests/host_selftest.c src/kernel/modeset.c \
-	src/kernel/gate_modeset.c src/kernel/gate_cursor.c src/kernel/gfx_fw.c -o "$T/host_selftest" > "$T/hst" 2>&1 && "$T/host_selftest" tests/fixtures >> "$T/hst" 2>&1
+	src/kernel/gate_modeset.c src/kernel/gate_cursor.c src/kernel/gfx_fw.c src/kernel/gfx_ring.c -o "$T/host_selftest" > "$T/hst" 2>&1 && "$T/host_selftest" tests/fixtures "$FW/amdgpu" >> "$T/hst" 2>&1
 r=$?
-grep -E '^(FAIL|     want)|error' "$T/hst"
+grep -E '^(FAIL|SKIPPED|     want)|error' "$T/hst"
+grep -q '^SKIPPED' "$T/hst" && r=1
 [ $r -eq 0 ] && ok "$(tail -n 1 "$T/hst")" || bad "host selftest: $(tail -n 1 "$T/hst")"
 
 echo "== DC alone (before dm-lite)"

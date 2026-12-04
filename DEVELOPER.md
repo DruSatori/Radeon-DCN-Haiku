@@ -27,6 +27,7 @@ The host mediates every register write DC makes (`wr32` in `dcn_host_ops`, `src/
 
 * `GATE_MODESET` (`src/kernel/gate_modeset.[ch]`): the register writes, DMUB commands and SMU messages a full modeset of one head may produce, frozen from recorded dry-run plans. Portable C, so the same tables run in the kernel and in the host self-test.
 * `GATE_CURSOR` (`src/kernel/gate_cursor.[ch]`): the writes one cursor call may make (a register list with a per-call write budget). Every DMUB command and every SMU or DMCUB register is refused.
+* The 3D gates (`gfx_bringup` only): `GATE_PSP_FW` and `GATE_SMU_GFX` (exact values, `trace.c`), and `GATE_GC_HUB`, `GATE_GC`, `GATE_GC_RING`, `GATE_SDMA` (S5-S8: each an exact list of GC registers in `src/kernel/gfx_ring.c`, `gfx_gate_allows`; no display, PSP, SMU or MMHUB register).
 * Older gates live in `trace.c` (`GATE_DMUB`, `GATE_SMU`, `GATE_OPEN`, `GATE_DDC`, `GATE_COMMIT`, `GATE_CLOSED`, plus dry-run classes). After the bring-up commit the gate is closed: any later DC write is refused.
 
 The gate tables hold register offsets and values that are specific to a chip and a board. A new chip needs its own tables (section 8).
@@ -35,7 +36,7 @@ The gate tables hold register offsets and values that are specific to a chip and
 
 At load the driver is read-only: it finds the GPU (PCI `1002:1900` or `1002:15bf`, `src/kernel/host.c`), maps BAR5 and the VRAM carve-out, reads the NBIO revision strap, copies the VBIOS out of the ACPI VFCT table, loads the DMUB firmware file and the PSP TOC, and runs a scanout sanity check. It publishes the graphics node only if those checks pass. The bring-up is lazy: the first accelerant ioctl (`VESA_GET_PRIVATE_DATA`) triggers it (PSP loads the DMCUB firmware, `dc_create`, hardware init, link detect, then an "adopt" commit of the mode the firmware left lit, with the plane on the firmware's framebuffer). Later mode changes go through the modeset machine (`modeset.c`) and `set_mode`. Details are in the retired P2a and P2b plans.
 
-Driver settings are read from `/boot/home/config/settings/kernel/drivers/radeon_dcn` with `get_driver_parameter`. Keys found in `host.c`: `disabled`, `hw_cursor` (`true` or `dev`), `cursor_tint`, `modes` (`native`, `edid` (default) or `standard`: the accelerant's mode list policy), `fail_at` and `stop_after` (fault injection and staging for tests), `framebuffer_accelerant`, `gfx_bringup` (default `false`; `true` runs the 3D stages S0-S4 of [docs/3D-BRINGUP-SEQUENCE.md](docs/3D-BRINGUP-SEQUENCE.md) at the PSP step: GFX firmware load, `EnableGfxImu`, RLC bootload poll; any failure only stops the 3D path).
+Driver settings are read from `/boot/home/config/settings/kernel/drivers/radeon_dcn` with `get_driver_parameter`. Keys found in `host.c`: `disabled`, `hw_cursor` (`true` or `dev`), `cursor_tint`, `modes` (`native`, `edid` (default) or `standard`: the accelerant's mode list policy), `fail_at` and `stop_after` (fault injection and staging for tests), `framebuffer_accelerant`, `gfx_bringup` (default `false`; `true` runs the 3D stages S0-S8 of [docs/3D-BRINGUP-SEQUENCE.md](docs/3D-BRINGUP-SEQUENCE.md) right after the PSP loaded the DMCUB: GFX firmware load, `EnableGfxImu`, RLC bootload poll, GFXHUB, golden registers, the CP gfx ring and SDMA0 queue 0 with their ring and IB tests (`src/kernel/gfx.c`), CP and SDMA0 left halted; any failure only stops the 3D path).
 
 Dev commands: the driver publishes `/dev/misc/radeon_dcn` (reading returns the report; writing sends one text command such as `selftest`, `detect`, `plan`, `validate <head>`, `modeset <head> ...`, `cursor stats`) and `/dev/misc/radeon_dcn_trace` (every kept register write). The full command list is in the header comment of `src/kernel/host.c`. Several early commands write to the GPU and may be run at most once per boot; reboot to start over.
 
@@ -84,8 +85,8 @@ Kernel add-ons are linked by `tools/link_addon.py`, which makes the Linux-target
 `tests/host_selftest.c` runs the portable logic on the developer PC with no hardware: the EDID mode lists of recorded monitors, the test-pattern generator against a reference decoder, the modeset state machine and slot allocator, the accelerant's list and mode conversion, the cursor layout and converters, and the recorded dry plans replayed through `GATE_MODESET` and `GATE_CURSOR` with mutated writes (a mutated sequence must be refused). It is built and run by `check_build.sh`; by hand:
 
 ```
-cc -Iinclude -Isrc/kernel tests/host_selftest.c src/kernel/modeset.c src/kernel/gate_modeset.c src/kernel/gate_cursor.c src/kernel/gfx_fw.c
-./a.out tests/fixtures
+cc -Iinclude -Isrc/kernel tests/host_selftest.c src/kernel/modeset.c src/kernel/gate_modeset.c src/kernel/gate_cursor.c src/kernel/gfx_fw.c src/kernel/gfx_ring.c
+./a.out tests/fixtures firmware/amdgpu     # the fetched blobs (tools/fetch_firmware.sh firmware); without them the GFX firmware cases are SKIPPED
 ```
 
 The default fixture directory is `tests/fixtures`. It holds the EDID dumps and the dry-plan files the test replays. To test a new chip's gate tables you record dry plans on the box (section 8) and add them here.

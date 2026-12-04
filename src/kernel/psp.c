@@ -49,6 +49,7 @@
 
 #include "../../include/p1a_gate.h"
 #include "gfx_fw.h"
+#include "gfx_ring.h"
 
 /* loose install first (shadows the package, as find_paths orders them) */
 static const char* const kFwDirs[] = {
@@ -338,11 +339,18 @@ gfx_prepare(void)
 		(unsigned long long)GFX_CARVE_OFFSET);
 }
 
-/* 3D S1 checks: the staging window clear of the first mapping, the TMR, the reserved top
- * and every enabled DMCUB window; parts fit, every slot page aligned */
+/* 3D S1 checks: the GFX window clear of the first mapping, the TMR, the reserved top and every
+ * enabled DMCUB window; parts fit, every slot page aligned; the S5-S8 slots (gfx_layout) aligned,
+ * in order, after the parts and inside the window */
 static void
 gfx_checks(struct p1a_gate* g)
 {
+	const char* why;
+	if (!gfx_layout_ok(sGfxTotal, GFX_CARVE_MAP, &why)) {
+		report("gfx: window layout: %s\n", why);
+		gfx_stop("the GFX window layout does not hold the firmware, rings and write-back");
+		return;
+	}
 	bool ok = gHost.gfx_carve != NULL && sGfxN > 0 && sGfxTotal <= GFX_CARVE_MAP
 		&& GFX_CARVE_OFFSET >= CARVE_OFFSET + CARVE_MAP
 		&& GFX_CARVE_OFFSET + GFX_CARVE_MAP <= TMR_OFFSET
@@ -523,7 +531,7 @@ submit(const char* s, const uint32 cmd[256], uint32 resp[8])
  * 3D S1 + S2 (docs/3D-BRINGUP-SEQUENCE.md 7.3-7.5), in the DMCUB's PSP session after SETUP_TMR
  * (no second LOAD_TOC/SETUP_TMR): the staging window zeroed, each part copied to its slot and
  * read back, LOAD_IP_FW per part in AMDGPU_UCODE_ID order, then AUTOLOAD_RLC
- * (psp_load_non_psp_fw, PSP:3978-4057; the DMCUB follows, as its id is later). A non-zero
+ * (psp_load_non_psp_fw, PSP:3978-4057), after the DMCUB (psp_load_dmcub). A non-zero
  * resp.status is logged and counted and the load goes on, as Linux on bare metal (PSP:933-960).
  * false: a fence timeout or write fault, the ring state unknown (fatal, as for the DMCUB)
  */
@@ -662,8 +670,11 @@ gfx_start(void)
 		" IMU CRESET clear %s, CP_ME_CNTL 0x15000000 %s: %s\n", s, (boot >> 31) == 1 ? "yes" : "NO",
 		cp == 0 ? "yes" : "NO", gb ? "yes" : "NO", imu ? "yes" : "NO", me ? "yes" : "NO",
 		done && gb && imu && me ? "S4 PASS" : "S4 FAIL");
+	const char* why;
 	if (!(done && gb && imu && me))
 		gfx_stop("S4 checkpoints not met");
+	else if (!gfx_rings(&why))
+		gfx_stop(why);
 out:
 	gHost.gate = GATE_DMUB;
 }
@@ -714,11 +725,6 @@ psp_load_dmcub(void)
 	if (!submit(s, cmd, resp))
 		goto fail;
 
-	if (gHost.gfx && !gfx_load_parts()) {
-		s = "S2.gfx";
-		goto fail;
-	}
-
 	s = "S1.load_ip_fw";
 	uint64 fwMc = carve_mc(PSP_FWBUF_OFF);
 	memset(cmd, 0, sizeof(cmd));
@@ -733,10 +739,19 @@ psp_load_dmcub(void)
 	gHost.fw.tmr_mc_addr = tmrMc;
 	report("%s: DMCUB loaded by the PSP at TMR 0x%08x_%08x; %d PSP register writes\n", s,
 		resp[3], resp[2], sWrites);
-	if (gHost.gfx)
+	/*
+	 * 3D after the DMCUB, so no GFX failure can cost the display its firmware. Linux's only order
+	 * rule here is AUTOLOAD_RLC after the last GFX part ("Start rlc autoload after psp received
+	 * all the gfx firmware", amdgpu_psp.c:4046-4054); the DMCUB is not a GFX part (it follows
+	 * RLC_G in AMDGPU_UCODE_ID only by enum order, amdgpu_ucode.h:534,547), and under SR-IOV the
+	 * autoload trigger moves to another ucode id, so the DMCUB's place is not a constraint. A GFX
+	 * fence timeout leaves the PSP ring in an unknown state; the display no longer needs it.
+	 */
+	if (gHost.gfx && gfx_load_parts() && gHost.gfx)	/* false/stopped: staging or a fence */
 		gfx_start();
 	if (gHost.gfx)
-		report("gfx: 3D S0-S4 PASS: GC 11.0.1 firmware autoloaded, RLC bootload complete\n");
+		report("gfx: 3D S0-S8 PASS: firmware autoloaded, GFXHUB, CP gfx ring and SDMA0 ring and IB"
+			" tests passed; CP and SDMA0 left halted\n");
 	return B_OK;
 
 fail:

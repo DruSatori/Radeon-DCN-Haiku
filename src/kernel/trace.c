@@ -10,6 +10,7 @@
 #include "host.h"
 #include "gate_modeset.h"
 #include "gate_cursor.h"
+#include "gfx_ring.h"
 #include "rdcn_cursor.h"
 
 #include <stdio.h>
@@ -550,6 +551,11 @@ allowed(struct host* h, uint32 dword, uint32 v)
 			return (dword == PCIE_INDEX2 && v == SMN_MP1_FW_FLAGS)
 				|| (dword == C2PMSG_66 && v == PPSMC_ENABLE_GFX_IMU)
 				|| (dword == C2PMSG_82 && v == 1) || (dword == C2PMSG_90 && v == 0);
+		case GATE_GC_HUB:
+		case GATE_GC:
+		case GATE_GC_RING:
+		case GATE_SDMA:	/* 3D S5-S8: the stage's exact register list, any value */
+			return gfx_gate_allows(h->gate - GATE_GC_HUB + GFX_GATE_HUB, dword * 4);
 		case GATE_SMU:
 			if (dword == C2PMSG_67)
 				return smu_allowed(v);

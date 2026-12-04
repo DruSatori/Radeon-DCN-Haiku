@@ -11,12 +11,14 @@
  * limits on the Samsung fixture; (P2c.0a) the cursor layout, shape checks,
  * converter, A/B choice, GATE_CURSOR and the machine's quiesce/rearm; (P2c.1) the
  * box's dry cursor plans replayed through GATE_CURSOR, with mutated copies; (3D S2) the GFX
- * firmware part parser (gfx_fw.c), with an optional firmware directory as argv[2]. Built and
- * run by tools/check_build.sh:
+ * firmware part parser (gfx_fw.c) on the fetched firmware (argv[2] or $RDCN_FW_DIR, the
+ * amdgpu/ directory of tools/fetch_firmware.sh; SKIPPED without it); (3D S5-S8) the GFX window
+ * layout, ring and SDMA packets and gate lists (gfx_ring.c). Built and run by tools/check_build.sh:
  *   cc -Iinclude -Isrc/kernel tests/host_selftest.c src/kernel/modeset.c
- *     src/kernel/gate_modeset.c src/kernel/gate_cursor.c src/kernel/gfx_fw.c
- *   ./a.out tests/fixtures
+ *     src/kernel/gate_modeset.c src/kernel/gate_cursor.c src/kernel/gfx_fw.c src/kernel/gfx_ring.c
+ *   ./a.out tests/fixtures firmware/amdgpu
  */
+#include <errno.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -29,6 +31,7 @@
 #include "modeset.h"
 #include "rdcn_cursor.h"
 #include "gfx_fw.h"
+#include "gfx_ring.h"
 #define P1A_HOST_TYPES
 #include "../include/p1a_gate.h"
 
@@ -49,7 +52,7 @@ enum { B_TIMING_INTERLACED = 1 << 28, B_POSITIVE_HSYNC = 1 << 29, B_POSITIVE_VSY
 enum { B_RGB32 = 0x0008 };
 #include "rdcn_dmode.h"
 
-static int sBad;
+static int sBad, sSkipped;
 
 static void
 check(int ok, const char* what)
@@ -1632,12 +1635,12 @@ cursor_plan_cases(const char* dir)
 }
 
 /*
- * 3D S2: the GFX firmware part parser (gfx_fw.c). Zero-payload images of the 20261019 files are
- * rebuilt from their recorded headers (tests/fixtures/gfx-fw-headers-20261019.txt) and must give
- * docs/3D-BRINGUP-SEQUENCE.md 7.3's parts, order, types, sizes and 4 KiB slots (0x197000 in all);
- * mutated headers must be refused (RS64, unknown RLC version, wrong size, a part outside its file,
- * 32-bit wrap) or change the list as Linux would (an RLC sub-image of size 0 skipped, one of
- * non-zero size added). With a firmware directory (argv[2]), the real files must give the same.
+ * 3D S2: the GFX firmware part parser (gfx_fw.c). The fetched 20261019 files (tools/fetch_firmware.sh
+ * DESTDIR: DESTDIR/amdgpu, given as argv[2] or $RDCN_FW_DIR; no AMD bytes are kept in the repo) must
+ * give docs/3D-BRINGUP-SEQUENCE.md 7.3's parts, order, types, sizes and 4 KiB slots (0x197000 in
+ * all); headers mutated in memory must be refused (RS64, unknown RLC version, wrong size, a part
+ * outside its file, 32-bit wrap) or change the list as Linux would (an RLC sub-image of size 0
+ * skipped, one of non-zero size added). Without the files the cases are reported SKIPPED.
  */
 static const struct { const char* name; uint32 type, off, size; } kGfxParts[] = {
 	{ "SDMA_UCODE_TH0", 71, 256, 17408 }, { "SDMA_UCODE_TH1", 72, 17664, 16896 },
@@ -1660,36 +1663,29 @@ put32(uint8* p, uint32 v)
 	p[3] = v >> 24;
 }
 
+/* the real files into sGfxImg (writable: the mutations patch them in memory and restore) */
 static bool
-gfx_images(const char* dir, struct gfx_fw_file f[GFX_FW_FILES])
+gfx_images(const char* fwdir, struct gfx_fw_file f[GFX_FW_FILES])
 {
-	char path[512], line[4096];
-	snprintf(path, sizeof(path), "%s/gfx-fw-headers-20261019.txt", dir);
-	FILE* fp = fopen(path, "r");
-	uint32 got = 0;
-	if (fp == NULL)
-		return false;
-	while (fgets(line, sizeof(line), fp) != NULL) {
-		char* tok = strtok(line, " \r\n");
-		int i = 0;
-		while (tok != NULL && tok[0] != '#' && i < GFX_FW_FILES && strcmp(tok, gfx_fw_names[i]) != 0)
-			i++;
-		if (tok == NULL || tok[0] == '#' || i == GFX_FW_FILES)
-			continue;
-		uint32 w[64], n = 0;
-		while (n < 64 && (tok = strtok(NULL, " \r\n")) != NULL)
-			w[n++] = strtoul(tok, NULL, 16);
-		if (n < 8 || w[0] < n * 4)
-			continue;
-		free(sGfxImg[i]);
-		sGfxImg[i] = calloc(1, w[0]);
-		for (uint32 k = 0; k < n; k++)
-			put32(sGfxImg[i] + k * 4, w[k]);
-		f[i] = (struct gfx_fw_file){ sGfxImg[i], w[0] };
-		got |= 1u << i;
+	bool read = fwdir != NULL;
+	for (int i = 0; read && i < GFX_FW_FILES; i++) {
+		char path[512];
+		snprintf(path, sizeof(path), "%s/%s", fwdir, gfx_fw_names[i]);
+		FILE* fp = fopen(path, "rb");
+		long len = 0;
+		if (fp != NULL && fseek(fp, 0, SEEK_END) == 0 && (len = ftell(fp)) > 0) {
+			rewind(fp);
+			sGfxImg[i] = malloc(len);
+			read = fread(sGfxImg[i], 1, len, fp) == (size_t)len;
+		} else {
+			printf("     %s: %s\n", path, fp == NULL ? strerror(errno) : "empty");
+			read = false;
+		}
+		if (fp != NULL)
+			fclose(fp);
+		f[i] = (struct gfx_fw_file){ sGfxImg[i], (uint32)len };
 	}
-	fclose(fp);
-	return got == (1u << GFX_FW_FILES) - 1;
+	return read;
 }
 
 /* the parts match 7.3 exactly: order, type, offset, size, contiguous aligned slots */
@@ -1727,17 +1723,21 @@ gfx_mutated(struct gfx_fw_file f[GFX_FW_FILES], int i, uint32 off, uint32 v, str
 }
 
 static void
-gfx_cases(const char* dir, const char* fwdir)
+gfx_cases(const char* fwdir)
 {
 	struct gfx_fw_file f[GFX_FW_FILES];
 	struct gfx_fw_part p[GFX_FW_MAX_PARTS];
 	const char* why = "";
 	memset(f, 0, sizeof(f));
-	bool have = gfx_images(dir, f);
-	check(have && gfx_parts_ok(f), "gfx firmware: the 20261019 headers give the 17 parts of 7.3"
-		" in order, slots 4 KiB aligned, 0x197000 bytes");
-	if (!have)
+	if (!gfx_images(fwdir, f)) {
+		sSkipped++;
+		printf("SKIPPED gfx firmware parser cases: no firmware files (%s); run tools/fetch_firmware.sh"
+			" DESTDIR and pass DESTDIR/amdgpu as argv[2] or RDCN_FW_DIR\n",
+			fwdir != NULL ? fwdir : "no directory given");
 		return;
+	}
+	check(gfx_parts_ok(f), "gfx firmware: the 20261019 files give the 17 parts of 7.3 in order,"
+		" slots 4 KiB aligned, 0x197000 bytes");
 	static const struct { int file; uint32 off, v; const char* what; } kBad[] = {
 		{ GFX_FW_PFP, 8, 2, "PFP header v2.0 (RS64)" },
 		{ GFX_FW_MEC, 8, 0x00010002, "MEC header v2.1" },
@@ -1778,30 +1778,113 @@ gfx_cases(const char* dir, const char* fwdir)
 	n = gfx_mutated(f, GFX_FW_RLC, 156, 0, p, &why);
 	check(n == 16 && p[13].fw_type == 48 && p[15].fw_type == 8, "gfx firmware: an RLC IRAM of"
 		" size 0 skipped");
-	check(gfx_parts_ok(f), "gfx firmware: the images unchanged after the mutations");
-	if (fwdir == NULL)
-		return;
-	/* the real files (tools/fetch_firmware.sh output, its amdgpu/ directory) */
-	uint8* real[GFX_FW_FILES] = { 0 };
-	bool read = true;
-	for (int i = 0; i < GFX_FW_FILES; i++) {
-		char path[512];
-		snprintf(path, sizeof(path), "%s/%s", fwdir, gfx_fw_names[i]);
-		FILE* fp = fopen(path, "rb");
-		long len = 0;
-		if (fp != NULL && fseek(fp, 0, SEEK_END) == 0 && (len = ftell(fp)) > 0) {
-			rewind(fp);
-			real[i] = malloc(len);
-			read = read && fread(real[i], 1, len, fp) == (size_t)len;
-		} else
-			read = false;
-		if (fp != NULL)
-			fclose(fp);
-		f[i] = (struct gfx_fw_file){ real[i], (uint32)len };
-	}
-	check(read && gfx_parts_ok(f), "gfx firmware: the real 20261019 files give the same parts");
+	check(gfx_parts_ok(f), "gfx firmware: the files unchanged after the mutations");
 	for (int i = 0; i < GFX_FW_FILES; i++)
-		free(real[i]);
+		free(sGfxImg[i]);
+}
+
+/*
+ * 3D S5-S8 (gfx_ring.c): the GFX window layout and its placement check, the ring register values
+ * (spec 9.6, 10 examples), the PM4 and SDMA packets of the ring and IB tests (spec 12), the
+ * commit pads, and the gate allow-lists (GC only: no display, MMHUB, PSP or SMU register).
+ */
+static void
+gfx_ring_cases(void)
+{
+	const char* why;
+	uint32 p[300], n;
+	check(gfx_layout_ok(0x197000, 4u << 20, &why), "gfx window: the 20261019 parts, page table,"
+		" pages, write-back, rings and IBs fit 4 MiB in order and aligned");
+	check(!gfx_layout_ok(0x200001, 4u << 20, &why) && !gfx_layout_ok(0x197000, 2u << 20, &why),
+		"gfx window: firmware larger than its slot, or a 2 MiB window, refused");
+	bool al = gfx_layout[GFX_SLOT_GFX_RING].off % 256 == 0 && gfx_layout[GFX_SLOT_SDMA_RING].off % 256 == 0
+		&& gfx_layout[GFX_SLOT_SDMA_IB].off % 32 == 0 && gfx_layout[GFX_SLOT_PT].off % 4096 == 0;
+	al &= gfx_layout[GFX_SLOT_GFX_RING1].off % 256 == 0;
+	check(al, "gfx window: ring bases 256-byte, SDMA IB 32-byte, page table 4 KiB aligned");
+	check(strcmp(gfx_fault_client(0xd33), "CPG") == 0 && strcmp(gfx_fault_client(13u << 9), "SDMA0") == 0
+		&& strcmp(gfx_fault_client(0xffu << 9), "unknown") == 0,
+		"GCVM fault decode: 0xd33 is client 6 CPG, 13 SDMA0, out of table unknown");
+	check(gfx_rb_cntl(0x2000) == 0x2000080a && gfx_rb_cntl(0x1000) == 0x20000709,
+		"CP_RB0_CNTL 8 KiB 0x2000080a, 4 KiB 0x20000709 (spec 9.6)");
+	check(sdma_rb_cntl(0x00040800, 0x2000, false, false) == 0x00840816
+		&& sdma_rb_cntl(0x00040800, 0x2000, true, true) == 0x00841817
+		&& sdma_rb_cntl(0x00040900, 0x2000, true, false) == 0x00841816,
+		"SDMA0_QUEUE0_RB_CNTL 8 KiB 0x00841817 enabled (spec 10), WPTR_POLL_ENABLE cleared");
+	n = pm4_set_uconfig(p, SCRATCH_REG0, 0xdeadbeef);
+	check(n == 3 && p[0] == 0xc0017900 && p[1] == 0x40 && p[2] == 0xdeadbeef,
+		"PM4 SET_UCONFIG_REG SCRATCH_REG0: 0xc0017900 0x40 0xdeadbeef (spec 12)");
+	n = pm4_write_data(p, 0x8004a03010ull, 0xdeadbeef);
+	check(n == 5 && p[0] == 0xc0033700 && p[1] == 0x00100500 && p[2] == 0x04a03010 && p[3] == 0x80,
+		"PM4 WRITE_DATA: 0xc0033700, DST_SEL 5 | WR_CONFIRM 0x00100500, address lo/hi");
+	n = pm4_ib(p, 0x8004a08000ull, 5);
+	check(n == 4 && p[0] == 0xc0023f00 && p[1] == 0x04a08000 && p[2] == 0x80 && p[3] == 5,
+		"PM4 INDIRECT_BUFFER: 0xc0023f00, address, length 5 on VMID 0");
+	n = pm4_release_mem(p, 0x8004a03018ull, 1);
+	check(n == 8 && p[0] == 0xc0064900 && p[1] == 0x06603514 && p[2] == 0x20000000 && p[3] == 0x04a03018
+		&& p[5] == 1, "PM4 RELEASE_MEM: 0xc0064900, CACHE_FLUSH_AND_INV_TS_EVENT + GCR 0x06603514,"
+		" DATA_SEL 1 INT_SEL 0, seq");
+	bool pad = true;
+	for (uint32 w = 0; w < 512; w++) {
+		n = pm4_pad(p, w);
+		pad &= (w + n) % 256 == 0 && n < 256;
+		if (n == 1)
+			pad &= p[0] == PM4_NOP_1DW;
+		else if (n > 1)
+			pad &= p[0] == (0xc0001000u | (n - 2) << 16) && p[n - 1] == PM4_NOP_1DW;
+	}
+	check(pad && pm4_pad(p, 3) == 253 && p[0] == 0xc0fb1000, "PM4 commit pad: to 256 dwords, one"
+		" NOP header (count n - 2) or the 1-dword NOP 0xffff1000");
+	static uint32 cs[GFX_CSB_DWORDS + 8];
+	n = pm4_clear_state(cs);
+	uint32 nz = 0;
+	for (uint32 i = 0; i < n; i++)
+		nz += cs[i] != 0 && (cs[i] >> 30) != 3;	/* 78 values (4 are 0xffffffff), 2 + 2 control words, 7 offsets */
+	check(n == GFX_CSB_DWORDS && cs[0] == 0xc0004a00 && cs[1] == 0x20000000 && cs[2] == 0xc0012800
+		&& cs[5] == 0xc0d76900 && cs[6] == 0 && cs[7 + 0xd] == 0x40004000 && cs[n - 4] == 0xc0004a00
+		&& cs[n - 3] == 0x30000000 && cs[n - 2] == 0xc0001200 && cs[n - 7] == 0xc0016900
+		&& cs[n - 6] == 0xd7 && nz == 78 - 4 + 2 + 2 + 7,
+		"PM4 clear state: 960 dwords (gfx_v11_0_get_csb_size), PREAMBLE/CONTEXT_CONTROL, 7 extents,"
+		" 78 non-zero registers, TILE_STEERING_OVERRIDE, PREAMBLE end, CLEAR_STATE");
+	n = sdma_write_linear(p, 0x8004a03030ull, 0xdeadbeef);
+	check(n == 5 && p[0] == 2 && p[1] == 0x04a03030 && p[2] == 0x80 && p[3] == 0 && p[4] == 0xdeadbeef,
+		"SDMA WRITE_LINEAR: header 2, address, COUNT(0), data (spec 12)");
+	n = sdma_fence(p, 0x8004a03040ull, 1);
+	check(n == 4 && p[0] == 0x00030005 && p[3] == 1, "SDMA FENCE: 0x00030005 (MTYPE UC), seq");
+	bool ib = true;
+	for (uint32 w = 0; w < 64; w++) {
+		n = sdma_ib(p, w, 0x8004a09000ull, 8);
+		ib &= (w + n) % 8 == 0 && n >= 6 && n <= 13 && p[n - 6] == 4 && p[n - 5] == 0x04a09000
+			&& p[n - 3] == 8 && p[n - 2] == 0 && p[n - 1] == 0;
+	}
+	check(ib, "SDMA INDIRECT: NOPs so the 6-dword packet ends on 8 dwords, base 32-byte, length");
+	pad = true;
+	for (uint32 w = 0; w < 64; w++) {
+		n = sdma_pad(p, w);
+		pad &= (w + n) % 16 == 0 && n < 16;
+	}
+	check(pad, "SDMA commit pad: NOP 0 to 16 dwords");
+	/* gates: lists non-empty, GC only (DCN 0x300-0x5ff and 0xd300-0x1b7ff, MP0/MP1 0x58000-0x5bfff,
+	 * MMHUB 0x68000-0x6ffff, NBIO below 0x4000 except none used), stage-exact */
+	bool gc = true;
+	uint32 total = 0;
+	for (int st = 0; st < GFX_GATES; st++) {
+		const uint32* l = gfx_gate_list(st, &n);
+		gc &= l != NULL && n > 0;
+		total += n;
+		for (uint32 i = 0; gc && i < n; i++) {
+			uint32 b = l[i];
+			gc &= b % 4 == 0 && b < 0x80000 && b >= 0x4000 && !(b >= 0xd300 && b < 0x1b800)
+				&& !(b >= 0x58000 && b < 0x5c000) && !(b >= 0x68000 && b < 0x70000)
+				&& gfx_gate_allows(st, b);
+		}
+	}
+	gc &= !gfx_gate_allows(GFX_GATE_HUB, 0x0d628) && !gfx_gate_allows(GFX_GATE_RING, 0x5820c)
+		&& !gfx_gate_allows(GFX_GATE_SDMA, 0x69c00) && !gfx_gate_allows(GFX_GATE_GC, 0x58a08)
+		&& !gfx_gate_allows(GFX_GATE_HUB, CP_ME_CNTL) && gfx_gate_allows(GFX_GATE_RING, CP_ME_CNTL)
+		&& !gfx_gate_allows(GFX_GATE_RING, SDMA0_F32_CNTL) && gfx_gate_allows(GFX_GATE_SDMA, SDMA0_F32_CNTL)
+		&& !gfx_gate_allows(GFX_GATES, CP_ME_CNTL) && !gfx_gate_allows(-1, CP_ME_CNTL);
+	check(gc && total == 34 + 17 + 33 + 21, "gfx gates: 105 GC registers in four stage lists; display,"
+		" PSP, SMU and MMHUB registers and the other stages' registers refused");
 }
 
 int
@@ -1847,7 +1930,9 @@ main(int argc, char** argv)
 	gop_cases();
 	cursor_cases(dir);
 	cursor_plan_cases(dir);
-	gfx_cases(dir, argc > 2 ? argv[2] : NULL);
-	printf("host selftest: %s (%d failed)\n", sBad == 0 ? "PASS" : "FAIL", sBad);
+	gfx_cases(argc > 2 ? argv[2] : getenv("RDCN_FW_DIR"));
+	gfx_ring_cases();
+	printf("host selftest: %s (%d failed, %d skipped)\n", sBad == 0 ? "PASS" : "FAIL", sBad,
+		sSkipped);
 	return sBad != 0;
 }

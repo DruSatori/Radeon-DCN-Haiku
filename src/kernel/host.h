@@ -23,11 +23,11 @@
 /* DC/DMUB slice [0, 2 MiB): the first allocation (the DMUB bo) lands at 0, where P1b had it */
 #define DC_CARVE_OFF	0
 #define DC_CARVE_SIZE	0x200000	/* PSP buffers start at 0x200000 (psp.c) */
-/* 3D S1 (docs/3D-BRINGUP-SEQUENCE.md 5.5, 7.5.2): a second window for the GFX firmware staging
- * area, mapped only with the setting gfx_bringup; above the first, below the TMR (128 MiB).
- * shortcut: 2 MiB holds the firmware parts (0x197000) only; grow it for rings and GART (S5+) */
+/* 3D S1/S5-S8 (docs/3D-BRINGUP-SEQUENCE.md 5.5, 7.5.2): a second window, mapped only with the
+ * setting gfx_bringup, above the first and below the TMR (128 MiB): the firmware staging area,
+ * then the context-0 table, default pages, write-back, rings and IBs (gfx_ring.c gfx_layout) */
 #define GFX_CARVE_OFFSET	(72ull << 20)
-#define GFX_CARVE_MAP		(2ull << 20)
+#define GFX_CARVE_MAP		(4ull << 20)
 
 /* write gate stages (plan 8.4) */
 enum {
@@ -43,6 +43,11 @@ enum {
 	GATE_CURSOR,	/* P2c one cursor call on head 0 (gate_cursor.c), only over GATE_CLOSED */
 	GATE_PSP_FW,	/* 3D S2: the GFX LOAD_IP_FW / AUTOLOAD_RLC submissions: MP0_C2PMSG_67 only */
 	GATE_SMU_GFX,	/* 3D S3: PCIE_INDEX2 (MP1 firmware flags), EnableGfxImu(1) on C2PMSG_66/82/90 */
+	/* 3D S5-S8: exact GC register lists (gfx_ring.c gfx_gate_allows), no display register */
+	GATE_GC_HUB,	/* S5 GFXHUB and its TLB flush */
+	GATE_GC,	/* S6 golden registers, GRBM_CNTL, SH_MEM_CONFIG */
+	GATE_GC_RING,	/* S7 CP gfx ring 0, CP_ME_CNTL, SCRATCH_REG0 */
+	GATE_SDMA,	/* S8 SDMA0 queue 0 and F32 */
 };
 /* P2c.0b: 0 = no cursor call reaches the backend and GATE_CURSOR refuses every write; P2c.2
  * (the first real cursor, a U stage) sets 1; the setting hw_cursor still gates every call */
@@ -136,6 +141,8 @@ bool psp_checks(struct p1a_gate* g);
 /* with gHost.gfx also 3D S2-S4 in the same PSP session (GFX parts, AUTOLOAD_RLC, then the
  * DMCUB; EnableGfxImu; the bootload poll); a 3D failure only clears gHost.gfx */
 status_t psp_load_dmcub(void);
+/* gfx.c: 3D S5-S8 after S4 passed; false with *why: psp.c stops the 3D path */
+bool gfx_rings(const char** why);
 void psp_ring_stop(const char* s);
 void psp_free(void);
 

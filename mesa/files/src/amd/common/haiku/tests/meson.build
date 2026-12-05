@@ -32,3 +32,14 @@ if dep_vulkan_loader.found()
     install : false,
   )
 endif
+
+# radv_draw_test: stage B3, vkCmdClearColorImage and one triangle offscreen, checked on the CPU
+if dep_vulkan_loader.found()
+  executable(
+    'radv_draw_test',
+    'radv_draw_test.c',
+    include_directories : [inc_include],
+    dependencies : [dep_vulkan_loader, dep_m],
+    install : false,
+  )
+endif

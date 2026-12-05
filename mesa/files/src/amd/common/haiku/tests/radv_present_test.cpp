@@ -7,7 +7,8 @@
  *
  *   radv_present_test [seconds [fifo|immediate|mailbox [path to libvulkan_radeon.so]]]
  *
- * Defaults: 60 seconds, FIFO, libvulkan_radeon.so. Prints fps every 10 s and at the end, the CPU time of
+ * Defaults: 60 seconds, FIFO, libvulkan_radeon.so. Prints fps, CPU per frame and the team's area count
+ * every 10 s (the area count catches a user-space leak in a soak), and at the end the CPU time of
  * the team per frame, the mean wall time of vkQueuePresentKHR (the renku back end waits for the blit,
  * copies the frame into a BBitmap and hands it to app_server there), and the CPU read speed of the
  * memory type the WSI picks for its host buffer (the presentation copy reads from it). Exit 0 when
@@ -195,6 +196,20 @@ team_cpu(void)
    team_usage_info u;
    get_team_usage_info(B_CURRENT_TEAM, RUSAGE_SELF, &u);
    return (u.user_time + u.kernel_time) / 1e6;
+}
+
+/* the team's areas, to catch a user-space leak (RADV, the backend, the WSI) over a long run */
+static void
+team_areas(int *count, size_t *bytes)
+{
+   area_info ai;
+   ssize_t cookie = 0;
+   *count = 0;
+   *bytes = 0;
+   while (get_next_area_info(B_CURRENT_TEAM, &cookie, &ai) == B_OK) {
+      (*count)++;
+      *bytes += ai.size;
+   }
 }
 
 /* CPU read speed of a memory type: the renku back end memcpy()s each frame out of the WSI's host buffer */
@@ -420,7 +435,11 @@ render(void *)
    const double start = now(), cpu_start = team_cpu();
    double report = start + 10, present_time = 0;
    unsigned frames = 0, last_frames = 0, suboptimal = 0;
-   double last = start;
+   double last = start, last_cpu = cpu_start;
+   int areas;
+   size_t area_bytes;
+   team_areas(&areas, &area_bytes);
+   printf("  0.0 s: team areas %d (%zu KiB)\n", areas, area_bytes / 1024);
    for (double t = start; t - start < seconds; t = now()) {
       CHECK(vkWaitForFences(dev, 1, &fence, VK_TRUE, TIMEOUT));
       CHECK(vkResetFences(dev, 1, &fence));
@@ -483,10 +502,15 @@ render(void *)
       frames++;
 
       if (t >= report) {
-         printf("%5.1f s: %u frames, %.1f fps\n", t - start, frames, (frames - last_frames) / (t - last));
+         const double c = team_cpu();
+         team_areas(&areas, &area_bytes);
+         printf("%5.1f s: %u frames, %.1f fps, team CPU %.2f ms per frame, team areas %d (%zu KiB)\n", t - start,
+                frames, (frames - last_frames) / (t - last), (c - last_cpu) / (frames - last_frames) * 1e3, areas,
+                area_bytes / 1024);
          fflush(stdout);
          last_frames = frames;
          last = t;
+         last_cpu = c;
          report += 10;
       }
    }

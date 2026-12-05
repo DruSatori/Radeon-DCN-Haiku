@@ -1,0 +1,13 @@
+# Copyright 2026 Druware. Distributed under the terms of the MIT License.
+#
+# The Mesa base of the Haiku RADV work (docs/3D-MESA-BACKEND-PLAN.md section 4). Sourced by apply.sh.
+#
+# MESA_SHA256 is the value published in the release notes (docs.mesa3d.org/relnotes/26.3.1.html) and
+# matched the tarball fetched from archive.mesa3d.org on 2026-12-05; RenkuOSPorts' mesa-26.3.1 recipe
+# carries the same hash.
+MESA_VERSION=26.3.1
+MESA_URL=https://archive.mesa3d.org/mesa-26.3.1.tar.xz
+MESA_SHA256=4e4e438eac7b840a9383988cbb7c08dad8041da544b9319fc26d319fa7348961
+# RenkuOS/RenkuOSPorts sys-libs/mesa/patches/mesa-26.3.1.patchset, patches 6 and 7 (VK_RENKU_surface and
+# its WSI back end): needed for presentation (stage B4), not for stage A, so not carried in patches/ yet.
+RENKUOS_PORTS_COMMIT=f9764475

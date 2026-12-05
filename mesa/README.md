@@ -1,0 +1,44 @@
+# mesa/: RADV on Haiku over the gpu3d interface
+
+The Mesa side of build-order steps 11 and 12 ([docs/3D-MESA-BACKEND-PLAN.md](../docs/3D-MESA-BACKEND-PLAN.md)).
+This directory is the source of truth; a Mesa tree is always rebuilt from it with `apply.sh`.
+
+## Layout
+
+| Path | What |
+|---|---|
+| `PINS` | Mesa version, tarball URL and sha256; the RenkuOSPorts commit whose patches 6 and 7 stage B will carry |
+| `files/` | new files, at their paths in the Mesa tree |
+| `files/src/amd/common/haiku/` | the `ac_drm_*` backend over `/dev/gpu/radeon_dcn_*` (`ac_haiku_*.c`, `gpu3d_client.[ch]`), the `amdgpu.h`, `xf86drm.h` and `sys/ioccom.h` stand-ins, `meson.build` |
+| `files/src/amd/common/haiku/tests/` | `ac_info_probe`, the stage A exit test (plan section 5) |
+| `patches/` | `git format-patch` series of changes to existing Mesa files, applied in order |
+| `apply.sh` | tarball + `patches/` + `files/` + `../include/gpu3d*.h` -> a git tree |
+| `make_patchset.sh` | the same tree as one `mesa-<version>.patchset` (HaikuPorts / RenkuOSPorts form) |
+
+`gpu3d.h` and `gpu3d_amdgpu.h` are not copied into `files/`: `apply.sh` takes them from this repository's
+`include/`, so the kernel interface and its Mesa consumer cannot drift apart.
+
+## Build (natively on Haiku)
+
+Needs gcc/g++ 13, meson, ninja, python3 with mako, pyyaml and packaging, glslang (for RADV's BVH shaders) and
+zlib/zstd headers. On hrev59866 (R1/beta6): `pkgman install mako_python3.14 pyyaml_python3.14
+packaging_python3.14 glslang`.
+
+```
+sh mesa/apply.sh mesa-26.3.1.tar.xz ~/mesa-haiku     # checks the sha256 in PINS
+cd ~/mesa-haiku
+meson setup build -Dplatforms=haiku -Dvulkan-drivers=amd -Dgallium-drivers= \
+  -Damd-use-llvm=false -Dllvm=disabled -Dglx=disabled -Degl=disabled -Dgbm=disabled \
+  -Dopengl=false -Dgles1=disabled -Dgles2=disabled -Dbuild-tests=false --buildtype=debugoptimized
+ninja -C build src/amd/common/haiku/tests/ac_info_probe
+build/src/amd/common/haiku/tests/ac_info_probe            # [node] [cycles]
+```
+
+`ac_info_probe` needs the radeon_dcn driver with `gfx_bringup true`; it exits 0 when every check passed.
+
+## Changing the series
+
+Work in the `apply.sh` tree: commit changes to existing files there, then
+`git format-patch mesa-26.3.1..HEAD~1 -o <repo>/mesa/patches` (the last commit is `files/`), and copy
+changed new files back into `files/`. Run `sh tools/license_gate.sh mesa` (also part of
+`tools/check_build.sh`): every new file carries an MIT notice.

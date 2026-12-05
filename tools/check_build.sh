@@ -124,7 +124,7 @@ python3 -I tools/single_asic.py --src upstream/linux --diff "$T/single.diff"
 cmp -s "$T/single.diff" patches/single_asic.diff && ok "patches/single_asic.diff regenerates identically" \
 	|| bad "patches/single_asic.diff is stale (rerun tools/single_asic.py --diff)"
 echo "== licence"
-sh tools/license_gate.sh --allow tools/license-allow.txt upstream overlay shim src backend include \
+sh tools/license_gate.sh --allow tools/license-allow.txt upstream overlay shim src backend include mesa \
 	tools ${REGS:+"$REGS"} > "$T/lic" 2>&1 || fail=1
 grep -v '^ALLOW' "$T/lic"
 [ -n "${REGS:-}" ] || echo "note: REGS unset; fetched register headers not licence-checked"

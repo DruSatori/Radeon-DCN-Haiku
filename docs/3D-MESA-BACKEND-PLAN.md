@@ -153,6 +153,8 @@ That is **37 real**. **22 stubs** (never called by RADV or the harness on this p
 
 FACT: RADV's transfer queue is opt-in. `radv_transfer_queue_enabled` (`radv_physical_device.c:110-119`) requires `RADV_EXPERIMENTAL_TRANSFER_QUEUE` or the drirc `enable_transfer_queue`, and `info.ip[AMD_IP_SDMA].num_queues != 0`. Reporting `HW_IP_INFO(DMA).available_rings = 0` (kernel note 4.3, user DMA gated off by U1) makes `num_queues = 0`, so RADV runs gfx only. WSI's private SDMA prime-blit queue (`radv_wsi.c:34-60`) is only for cross-device presentation. `ac_gpu_info.c` only asks `HW_IP_COUNT` when `HW_IP_INFO` has rings (about `:1543-1553`), so one zero in `HW_IP_INFO(DMA)` is enough.
 
+**Built (kernel, `adbaa18`, `af2ab75`):** SDMA is in the `SUBMIT` model but off unless the driver setting `gpu3d_user_dma` is true (U1: a user SDMA IB can run `VM_INVALIDATION` on any engine and VMID); `AMDGPU_INFO` is answered by `gpu3d_info.c` and, with the setting off, reports `HW_IP_INFO(DMA).available_rings = 0` as assumed here (docs/3D-KERNEL-INTERFACE.md 4.3, 6.4, U1).
+
 ## 3. Meson and the build
 
 ### 3.1 Toolchain facts (FACT, commands run)

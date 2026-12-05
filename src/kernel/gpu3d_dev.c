@@ -2186,7 +2186,7 @@ context_get_fence(struct client* c, void* arg, size_t len)
 	if (a.reserved != 0 || a.ring != 0 || (a.engine != GPU3D_ENGINE_GFX && a.engine != GPU3D_ENGINE_COMPUTE
 			&& a.engine != GPU3D_ENGINE_DMA))
 		return B_BAD_VALUE;
-	/* step 10: DMA only with gpu3d_user_dma (a user SDMA IB can run VM_INVALIDATION: gpu3d_submit.c) */
+	/* step 10: DMA unless gpu3d_user_dma false (a user SDMA IB can run VM_INVALIDATION, accepted: D15) */
 	if (a.engine == GPU3D_ENGINE_COMPUTE || (a.engine == GPU3D_ENGINE_DMA && !gHost.user_dma))
 		return B_UNSUPPORTED;	/* as SUBMIT: not up (step 13) */
 	int e = eng_of(a.engine);	/* step 10: each (context, engine) its own timeline, made on first use */

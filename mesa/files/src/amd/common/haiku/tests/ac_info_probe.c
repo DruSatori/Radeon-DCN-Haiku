@@ -277,10 +277,13 @@ main(int argc, char **argv)
             "%s fw: radeon_info %u, FW_VERSION %u (feature %u), %s header %u (feature %u)", kFw[i].what,
             *kFw[i].ver, kv, kf, kFw[i].file, fv, ff);
    }
-   check(info.ip[AMD_IP_GFX].num_queues == 1 && info.ip[AMD_IP_SDMA].num_queues == 0 &&
+   /* SDMA follows GET_INFO engine_mask: 1 by default (D15), 0 with gpu3d_user_dma false */
+   unsigned want_sdma = (gi.engine_mask >> GPU3D_ENGINE_DMA) & 1;
+   check(info.ip[AMD_IP_GFX].num_queues == 1 && info.ip[AMD_IP_SDMA].num_queues == want_sdma &&
          info.ip[AMD_IP_COMPUTE].num_queues == 0,
-         "queues: GFX %u (want 1), SDMA %u (want 0, user DMA off), COMPUTE %u (want 0)",
-         info.ip[AMD_IP_GFX].num_queues, info.ip[AMD_IP_SDMA].num_queues, info.ip[AMD_IP_COMPUTE].num_queues);
+         "queues: GFX %u (want 1), SDMA %u (want %u, GET_INFO engine_mask 0x%x), COMPUTE %u (want 0)",
+         info.ip[AMD_IP_GFX].num_queues, info.ip[AMD_IP_SDMA].num_queues, want_sdma, gi.engine_mask,
+         info.ip[AMD_IP_COMPUTE].num_queues);
    check(info.has_syncobj && info.has_timeline_syncobj && info.userq_ip_mask == 0,
          "has_syncobj %d, has_timeline_syncobj %d, userq_ip_mask 0x%x", info.has_syncobj,
          info.has_timeline_syncobj, info.userq_ip_mask);

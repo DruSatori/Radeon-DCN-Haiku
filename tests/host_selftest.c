@@ -3149,7 +3149,7 @@ gpu3d_submit_cases(void)
 	e.dead = true;
 	SU_CASE(1, "3D dead / ring hung", (void)0, B_NOT_ALLOWED);
 	e.dead = false;
-	e.dma_off = true;	/* step 10: gpu3d_user_dma false (the default) */
+	e.dma_off = true;	/* step 10: gpu3d_user_dma false (default true, D15) */
 	SU_CASE(1, "engine DMA with user DMA off", (u->s.engine = GPU3D_ENGINE_DMA, u->ch[0].size = 16), B_UNSUPPORTED);
 	SU_CASE(1, "engine GFX with user DMA off", (void)0, B_OK);
 	e.dma_off = false;

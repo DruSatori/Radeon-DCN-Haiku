@@ -64,7 +64,7 @@
  * GATE_COMMIT; the gate is closed after it); exclusive with the commands
  * above. Settings ~/config/settings/kernel/drivers/radeon_dcn: disabled,
  * fail_at <step>, stop_after <step|none>, framebuffer_accelerant, gpu3d_user_dma (step 10: SUBMIT on engine DMA,
- * default off), gfx_bringup (3D S0-S9, psp.c, gfx.c;
+ * default on, false turns it off; D15), gfx_bringup (3D S0-S9, psp.c, gfx.c;
  * the dev command ih prints the IH counters, read only; after S0-S9 passed the CP gfx ring 0 and
  * SDMA0 queue 0 stay live, gpu3d-ring <n> runs n WRITE_DATA-IB + fence jobs on each, and the 3D node
  * /dev/gpu/radeon_dcn_<bus><dev><fn> is published, gpu3d_dev.c).
@@ -746,7 +746,7 @@ init_driver(void)
 	/* 3D S0-S8 (docs/3D-BRINGUP-SEQUENCE.md 3): off by default; off, nothing of it runs */
 	void* set = load_driver_settings(DRIVER_NAME);
 	gHost.gfx = get_driver_boolean_parameter(set, "gfx_bringup", false, true);
-	gHost.user_dma = get_driver_boolean_parameter(set, "gpu3d_user_dma", false, true);
+	gHost.user_dma = get_driver_boolean_parameter(set, "gpu3d_user_dma", true, true);
 	if (set != NULL)
 		unload_driver_settings(set);
 	if (gHost.gfx)

@@ -113,7 +113,7 @@ g3s_resolve(const struct g3s_ops* o, const struct g3s_env* e, struct g3s_req* r)
 {
 	const struct gpu3d_submit* s = &r->s;
 	/* row 1: the engine offered (step 10: a user SDMA IB's POLL_REGMEM VM_INVALIDATION writes
-	 * GCVM_INVALIDATE_ENGn_REQ (U1, haiku780), so DMA is off unless gpu3d_user_dma), the 3D state, the context */
+	 * GCVM_INVALIDATE_ENGn_REQ (U1, haiku780): exposure accepted as on Linux, D15; gpu3d_user_dma false turns DMA off), the 3D state, the context */
 	if (e->dma_off && s->engine == GPU3D_ENGINE_DMA)
 		return B_UNSUPPORTED;
 	if (e->dead)

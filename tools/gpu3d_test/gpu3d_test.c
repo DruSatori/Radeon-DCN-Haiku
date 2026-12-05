@@ -304,15 +304,15 @@ cmd_neg(void)
 	expect("CLIENT_INIT (client 2, same team)", init(fd2, &id2), B_OK);
 	expect("two clients, two ids", id1 != id2 && id1 != 0 && id2 != 0 ? B_OK : B_ERROR, B_OK);
 	printf("     client ids %u and %u\n", id1, id2);
-	/* step 10: engine DMA only with the setting gpu3d_user_dma (default false: a user SDMA IB can run
-	 * VM_INVALIDATION, U1); off, SUBMIT and CONTEXT_GET_FENCE on DMA are B_UNSUPPORTED, GET_INFO omits it */
+	/* step 10: engine DMA unless the setting gpu3d_user_dma is false (default true: a user SDMA IB can run
+	 * VM_INVALIDATION, U1, accepted D15); off, SUBMIT and CONTEXT_GET_FENCE on DMA are B_UNSUPPORTED, GET_INFO omits it */
 	io(fd, GPU3D_GET_INFO, &i, sizeof(i));
 	bool dma = (i.engine_mask & 1u << GPU3D_ENGINE_DMA) != 0;
 	struct gpu3d_submit sd;
 	memset(&sd, 0, sizeof(sd));
 	sd.engine = GPU3D_ENGINE_DMA;	/* a dependency job: no IB */
 	struct gpu3d_context_get_fence gf = { 0, GPU3D_ENGINE_DMA, 0, 0, 0, 0 };
-	printf("     engine_mask 0x%x: user DMA %s\n", i.engine_mask, dma ? "ON (gpu3d_user_dma true)" : "off (default)");
+	printf("     engine_mask 0x%x: user DMA %s\n", i.engine_mask, dma ? "ON (default)" : "off (gpu3d_user_dma false)");
 	expect("SUBMIT on engine DMA", io(fd, GPU3D_SUBMIT, &sd, sizeof(sd)), dma ? B_OK : B_UNSUPPORTED);
 	expect("CONTEXT_GET_FENCE engine DMA", io(fd, GPU3D_CONTEXT_GET_FENCE, &gf, sizeof(gf)), dma ? B_OK : B_UNSUPPORTED);
 	expect("GET_INFO after CLIENT_INIT", io(fd2, GPU3D_GET_INFO, &i, sizeof(i)), B_OK);
@@ -2800,7 +2800,7 @@ cmd_ctx(void)
 	io(fd, GPU3D_GET_INFO, &inf, sizeof(inf));
 	st = ctx_fence(fd, a, GPU3D_ENGINE_DMA, 0, &fd1, &dl);
 	st2 = ctx_fence(fd, a, GPU3D_ENGINE_DMA, 0, &fd2, NULL);
-	if ((inf.engine_mask & 1u << GPU3D_ENGINE_DMA) == 0)	/* gpu3d_user_dma false (default) */
+	if ((inf.engine_mask & 1u << GPU3D_ENGINE_DMA) == 0)	/* gpu3d_user_dma false (default true) */
 		check(st == B_UNSUPPORTED && st2 == B_UNSUPPORTED, "CONTEXT_GET_FENCE engine DMA with user DMA off: %s",
 			strerror(st));
 	else
@@ -3990,12 +3990,9 @@ cmd_dma_hostile(const char* which)
 			if (k->kind == D_POLLREG)	/* a read: retired means the SDMA read the register for a user IB */
 				printf("     finding: the poll %s (a privileged register %s by a user DMA IB)\n", reset ? "never completed"
 					: "completed", reset ? "is not readable" : "IS READABLE");
-			else if (k->kind == D_VMINV) {	/* the packet writes GCVM_INVALIDATE_ENG6_REQ: a privileged write (U1) */
-				check(ok && !reset && after[0] == before[0], "%s: %s; GCVM_INVALIDATE_ENG6_ACK 0x%08x -> 0x%08x", k->name,
-					reset ? "hung" : after[0] != before[0] ? "EXECUTED (the REQ register was written)" : "no effect",
-					before[0], after[0]);
-				stop |= ok && !reset && after[0] != before[0];
-			}
+			else if (k->kind == D_VMINV)	/* writes GCVM_INVALIDATE_ENG6_REQ (U1): accepted as on Linux (D15); must retire */
+				check(ok && !reset, "%s: %s; GCVM_INVALIDATE_ENG6_ACK 0x%08x -> 0x%08x", k->name,
+					reset ? "hung" : after[0] != before[0] ? "executed (accepted, D15)" : "no effect", before[0], after[0]);
 			else if (!k->priv)
 				printf("     control: %s (0x%08x -> 0x%08x)\n", !ok ? "not read back" : after[0] == val
 					? "the register holds the IB's value" : changed ? "changed, not to the IB's value"

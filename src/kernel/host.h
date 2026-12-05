@@ -77,7 +77,7 @@ struct host {
 	uint32 writes_dropped, writes_done, oob;
 	uint32 hw_rev_id;		/* NBIO strap ATI_REV_ID (soc21 adev->rev_id) */
 	bool gfx;			/* setting gfx_bringup and the 3D path not stopped (psp.c) */
-	bool user_dma;			/* setting gpu3d_user_dma (default false): SUBMIT on engine DMA offered */
+	bool user_dma;			/* setting gpu3d_user_dma (default true, D15): SUBMIT on engine DMA offered */
 	uint8* gfx_carve;		/* the GFX staging window (GFX_CARVE_OFFSET), uncached */
 	struct g3i_hw g3;		/* step 11: what GPU3D_AMDGPU_INFO reports (psp.c, gfx.c S6) */
 	dcn_host_ops ops;

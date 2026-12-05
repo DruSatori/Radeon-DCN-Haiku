@@ -158,6 +158,27 @@ g3i_vbios(const uint8* rom, uint32 len, struct g3i_hw* hw)
 	hw->sclk = fwOk ? U32(fw + 8) : 0;
 	hw->mclk = fwOk ? U32(fw + 12) : 0;
 	hw->refclk = gfxOk ? U32(gfx + 40) : smuOk ? U32(smu + 16) : 0;
+	/* an APU's vram_type/width (amdgpu_gmc_get_vram_info, amdgpu_gmc.c:1914-1916):
+	 * amdgpu_atomfirmware_get_integrated_system_info (amdgpu_atomfirmware.c:376-454), integratedsysteminfo is
+	 * entry 30 (atomfirmware.h:421); memorytype, umachannelnumber at +42 in v1.11/v1.12, +26 in v2.1-v2.3
+	 * (:1458-1478, 1574-1586, 1681-1693); convert_atom_mem_type_to_vram_type's APU branch (:243-270) */
+	uint32 igp = master ? U16(master + 4 + 30 * 2) : 0;
+	uint32 frev = igp != 0 && igp + 4 <= len ? rom[igp + 2] : 0, crev = frev != 0 ? rom[igp + 3] : 0;
+	uint32 mt = frev == 1 && (crev == 11 || crev == 12) ? 42 : frev == 2 && crev >= 1 && crev <= 3 ? 26 : 0;
+	hw->vram_type = hw->vram_width = 0;
+	if (mt != 0 && igp + mt + 2 <= len) {
+		uint32 type = rom[igp + mt], ch = rom[igp + mt + 1] != 0 ? rom[igp + mt + 1] : 1;
+		hw->vram_width = ch * (type == 35 ? 32 : 64);	/* LpDdr5MemType: 32-bit channels */
+		switch (type) {	/* atom_dmi_t17_mem_type_def (atomfirmware.h:1742-1776) */
+			case 19: case 28: hw->vram_type = AMDGPU_VRAM_TYPE_DDR2; break;		/* DDR2, LPDDR2 */
+			case 24: case 29: hw->vram_type = AMDGPU_VRAM_TYPE_DDR3; break;		/* DDR3, LPDDR3 */
+			case 26: hw->vram_type = AMDGPU_VRAM_TYPE_DDR4; break;
+			case 30: hw->vram_type = AMDGPU_VRAM_TYPE_LPDDR4; break;
+			case 34: hw->vram_type = AMDGPU_VRAM_TYPE_DDR5; break;
+			case 35: hw->vram_type = AMDGPU_VRAM_TYPE_LPDDR5; break;
+			default: hw->vram_type = AMDGPU_VRAM_TYPE_UNKNOWN; break;	/* LPDDR5x too, as Linux */
+		}
+	}
 #undef U16
 #undef U32
 }
@@ -177,9 +198,18 @@ dev_info(const struct g3i_hw* h, struct drm_amdgpu_info_device* d)
 	d->num_shader_arrays_per_engine = h->sa_per_se;
 	/* soc21_get_xclk (soc21.c:258-266): an APU's 100 MHz reference counts 99.81 MHz; kHz */
 	d->gpu_counter_freq = (h->refclk == 10000 ? 9981 : h->refclk) * 10;
-	/* no DPM here: the !dpm_enabled branch (amdgpu_kms.c:973-979), the VBIOS boot clocks, kHz */
-	d->max_engine_clock = d->min_engine_clock = (uint64)h->sclk * 10;
-	d->max_memory_clock = d->min_memory_clock = (uint64)h->mclk * 10;
+	/* kHz. The dpm_enabled branch (amdgpu_kms.c:975-979) with smu_get_sclk/mclk (amdgpu_smu.c:198-224) over
+	 * the PMFW table (gfx_max: dc_backend.c do_dpm_clocks); before that table, the !dpm_enabled branch
+	 * (:980-987): the VBIOS boot clocks */
+	if (h->gfx_max != 0) {
+		d->max_engine_clock = (uint64)h->gfx_max * 1000;
+		d->min_engine_clock = (uint64)h->gfx_min * 1000;
+		d->max_memory_clock = (uint64)h->mem_max * 1000;
+		d->min_memory_clock = (uint64)h->mem_min * 1000;
+	} else {
+		d->max_engine_clock = d->min_engine_clock = (uint64)h->sclk * 10;
+		d->max_memory_clock = d->min_memory_clock = (uint64)h->mclk * 10;
+	}
 	uint32 nsa = h->num_se * h->sa_per_se;
 	uint32 sa = mask(nsa) & ~((h->sa_disable >> 8) & 0xffff);
 	uint32 rbAll = mask(h->rb_per_se * h->num_se) & ~((h->rb_disable >> 4) & 0x0fffffff);
@@ -232,7 +262,9 @@ dev_info(const struct g3i_hw* h, struct drm_amdgpu_info_device* d)
 	d->sqc_inst_cache_size = h->sqc_inst_size;
 	d->gl1c_cache_size = h->gl1c_size * h->gl1c_per_sa;
 	d->gl2c_cache_size = h->gl2c_size;
-	/* 0 and not read: vram_type/vram_bit_width (integratedsysteminfo), pcie_gen/lanes, mall_size (no
+	d->vram_type = h->vram_type;		/* amdgpu_kms.c:1041-1042 */
+	d->vram_bit_width = h->vram_width;
+	/* 0 and not read: pcie_gen/lanes, mall_size (no
 	 * MALL_INFO table), cu_ao_*, ce_ram_size; shadow/csa (no shadow chunk), userq_ip_mask (no user queues) */
 }
 

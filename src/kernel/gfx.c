@@ -428,7 +428,8 @@ gfx_config(const char* s)
 		ok ? "ok" : why, h->gc_ip >> 16, h->gc_ip >> 8 & 0xff, h->gc_ip & 0xff, h->gc_base0, h->sdma_ip >> 16,
 		h->sdma_ip >> 8 & 0xff, h->sdma_ip & 0xff, h->smuio_base1, h->num_se, h->sa_per_se,
 		h->wgp0_per_sa + h->wgp1_per_sa, h->rb_per_se, h->gl2c);
-	report("%s: VBIOS sclk %u mclk %u refclk %u (10 kHz)\n", s, h->sclk, h->mclk, h->refclk);
+	report("%s: VBIOS sclk %u mclk %u refclk %u (10 kHz), vram_type %u vram_width %u\n", s, h->sclk, h->mclk,
+		h->refclk, h->vram_type, h->vram_width);
 	if (!ok)
 		return;
 	h->sa_disable = rd(CC_GC_SA_UNIT_DISABLE) | rd(GC_USER_SA_UNIT_DISABLE);

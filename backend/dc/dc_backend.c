@@ -31,6 +31,8 @@
 #include "dc_bios_types.h"
 #include "hw_sequencer_private.h"
 #include "dcn20/dcn20_hubp.h"
+#include "dcn314/dcn314_smu.h"
+#include "dm_helpers.h"
 
 struct dcn_backend {
 	struct dm_lite dm;
@@ -117,6 +119,39 @@ static void do_hwinit(void *arg)
 		b->dc->caps.dmub_caps.psr, b->dc->caps.dmub_caps.mclk_sw);
 }
 
+/*
+ * GPU3D DEV_INFO clocks: the table dcn314_clk_mgr_construct reads and frees (dcn314_clk_mgr.c:873,
+ * 921-923), fetched again with the same three allowlisted messages. It is Linux's SMU 13.0.4
+ * DpmClocks_t (smu13_driver_if_v13_0_4.h): smu_v13_0_4_get_dpm_ultimate_freq takes GFX from
+ * Min/MaxGfxClk and memory from DfPstateTable[NumDfPstatesEnabled - 1 / 0].MemClk
+ * (smu_v13_0_4_ppt.c:756-835, 429-460). The buffer is zeroed: no answer leaves MaxGfxClk 0.
+ */
+static void do_dpm_clocks(void *arg)
+{
+	struct dcn_backend *b = arg;
+	struct clk_mgr_internal *ci = TO_CLK_MGR_INTERNAL(b->dc->clk_mgr);
+	long long mc = 0;
+	DpmClocks314_t *t;
+	uint32 n;
+
+	if (!ci->smu_present)
+		return;
+	t = dm_helpers_allocate_gpu_mem(b->dc->ctx, DC_MEM_ALLOC_TYPE_FRAME_BUFFER, sizeof(*t), &mc);
+	if (t == NULL)
+		return;
+	dcn314_smu_set_dram_addr_high(ci, (uint64)mc >> 32);
+	dcn314_smu_set_dram_addr_low(ci, (uint32)mc);
+	dcn314_smu_transfer_dpm_table_smu_2_dram(ci);
+	n = t->NumDfPstatesEnabled;
+	if (t->MaxGfxClk != 0 && n >= 1 && n <= NUM_DF_PSTATE_LEVELS)
+		b->dm.ops->dpm_clocks(b->dm.host, t->MinGfxClk, t->MaxGfxClk, t->DfPstateTable[n - 1].MemClk,
+			t->DfPstateTable[0].MemClk);
+	else
+		b->dm.ops->log("dc backend: PMFW DPM table not read (MaxGfxClk %u, %u DF P-states)\n",
+			t->MaxGfxClk, n);
+	dm_helpers_free_gpu_mem(b->dc->ctx, DC_MEM_ALLOC_TYPE_FRAME_BUFFER, t);
+}
+
 static void stage(const dcn_host_ops *ops, void *host, uint32 s)
 {
 	if (ops->stage != NULL)
@@ -201,6 +236,8 @@ static status_t dcb_create(const dcn_host_ops *ops, void *host, struct dcn_backe
 		return st;
 	}
 	b->dm.dc = b->dc;
+	if (ops->dpm_clocks != NULL && b->dc->clk_mgr != NULL)	/* still the SMU gate (stage CORE) */
+		ops->run_big_stack(host, do_dpm_clocks, b);
 	/* as amdgpu_dm_init after dc_create (amdgpu_dm.c:687-693) */
 	b->dc->debug.ignore_cable_id = true;
 	*out = b;

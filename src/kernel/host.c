@@ -259,6 +259,18 @@ now_ns(void)
 	return system_time() * 1000;
 }
 
+/* the backend's read of the PMFW DPM clock table (dc_backend.c do_dpm_clocks), for GPU3D DEV_INFO */
+static void
+dpm_clocks(void* h, uint32 gfxMin, uint32 gfxMax, uint32 memMin, uint32 memMax)
+{
+	struct g3i_hw* g = &gHost.g3;
+	g->gfx_min = gfxMin;
+	g->mem_min = memMin;
+	g->mem_max = memMax;
+	g->gfx_max = gfxMax;	/* last: DEV_INFO switches to the DPM clocks on it */
+	report("smu: PMFW DPM table: GFX %u-%u MHz, memory %u-%u MHz\n", gfxMin, gfxMax, memMin, memMax);
+}
+
 static uint32
 le32(const uint8* p)
 {
@@ -782,6 +794,7 @@ init_driver(void)
 		.fb_mc_base = gHost.fb_mc_base,
 		.fb_phys_base = gHost.carve_phys - gHost.carve_vram_off,
 		.dmub_cmd = host_dmub_cmd,
+		.dpm_clocks = dpm_clocks,
 	};
 	adopt_at_load();
 	/* DIG stride 0x400, HPD 0x20 (dcn_3_1_4_offset.h); shortcut: HPD instance = DIG, true on

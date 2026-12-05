@@ -35,6 +35,11 @@ struct g3i_hw {
 	uint32 wgp_inactive[G3I_MAX_SE][2];
 	/* VBIOS (atomfirmware.h firmwareinfo v3, smu_info v3/v4), 10 kHz units, 0: absent */
 	uint32 sclk, mclk, refclk;
+	/* VBIOS integratedsysteminfo: AMDGPU_VRAM_TYPE_* and bits, as amdgpu_atomfirmware_get_integrated_system_info;
+	 * 0: absent */
+	uint32 vram_type, vram_width;
+	/* the PMFW DPM clock table (host.c dpm_clocks, after dc_create), MHz; gfx_max 0: not read */
+	uint32 gfx_min, gfx_max, mem_min, mem_max;
 	/* firmware headers: gfx_fw_versions (index GFX_FW_*: ucode_version, feature) and the DMCUB's */
 	uint32 fw[GFX_FW_FILES][2], dmcub;
 	/* PCI device id and revision, the NBIO strap ATI_REV_ID (soc21 adev->rev_id) */
@@ -59,7 +64,8 @@ uint32 g3i_disc_size(const uint8* bin, uint32 len);
  * 11.0.1, at most G3I_MAX_SE SEs of 2 SAs, no MALL_INFO table) and fills hw's discovery fields and
  * hw->disc; false with *why */
 bool g3i_disc_parse(const uint8* bin, uint32 len, struct g3i_hw* hw, const char** why);
-/* hw->sclk, mclk, refclk from the VBIOS image (0 for a table that is absent or out of bounds) */
+/* hw->sclk, mclk, refclk, vram_type, vram_width from the VBIOS image (0 for a table that is absent or out
+ * of bounds) */
 void g3i_vbios(const uint8* rom, uint32 len, struct g3i_hw* hw);
 /*
  * AMDGPU_INFO_<query> with its param (gpu3d_amdgpu_info.param) into out (G3I_OUT_MAX bytes, 8-byte

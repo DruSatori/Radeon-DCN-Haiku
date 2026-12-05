@@ -2894,6 +2894,27 @@ gpu3d_info_cases(const char* dir)
 	rom[0x282] = 3;
 	g3i_vbios(rom, sizeof(rom), &hw);
 	check(hw.refclk == 10000, "gpu3d info: VBIOS gfx_info refclk restored");
+	/* integratedsysteminfo v2.3 (entry 30) at 0x3c0: LpDdr5MemType (35), 4 channels -> LPDDR5, 128 bits */
+	rom[0x200 + 4 + 60] = 0xc0; rom[0x200 + 4 + 61] = 0x03;
+	rom[0x3c2] = 2; rom[0x3c3] = 3;
+	rom[0x3c0 + 26] = 35; rom[0x3c0 + 27] = 4;
+	g3i_vbios(rom, sizeof(rom), &hw);
+	bool vr = hw.vram_type == AMDGPU_VRAM_TYPE_LPDDR5 && hw.vram_width == 128;
+	rom[0x3c0 + 26] = 34; rom[0x3c0 + 27] = 0;	/* DDR5, 0 channels: Linux counts 1 of 64 bits */
+	g3i_vbios(rom, sizeof(rom), &hw);
+	vr = vr && hw.vram_type == AMDGPU_VRAM_TYPE_DDR5 && hw.vram_width == 64;
+	rom[0x3c3] = 4;	/* v2.4: Linux refuses it, 0 */
+	g3i_vbios(rom, sizeof(rom), &hw);
+	vr = vr && hw.vram_type == 0 && hw.vram_width == 0;
+	rom[0x3c2] = 1; rom[0x3c3] = 12; rom[0x3c0 + 42] = 36; rom[0x3c0 + 43] = 2;	/* v1.12 LPDDR5x: UNKNOWN */
+	g3i_vbios(rom, sizeof(rom), &hw);
+	vr = vr && hw.vram_type == AMDGPU_VRAM_TYPE_UNKNOWN && hw.vram_width == 128;
+	rom[0x3c2] = 2; rom[0x3c3] = 3; rom[0x3c0 + 26] = 35; rom[0x3c0 + 27] = 4;
+	g3i_vbios(rom, 0x3c0 + 27, &hw);	/* the channel byte past the image */
+	vr = vr && hw.vram_width == 0;
+	g3i_vbios(rom, sizeof(rom), &hw);
+	check(vr, "gpu3d info: integratedsysteminfo vram_type/width (v2.3 LPDDR5, DDR5 no channels, v2.4, v1.12"
+		" LPDDR5x, truncated)");
 	hw.sa_disable = 0x00fffc01 | 0x00fffc00;
 	hw.rb_disable = 0x1;
 	hw.tcc_disable = 0x1;
@@ -2931,7 +2952,8 @@ gpu3d_info_cases(const char* dir)
 	/* haiku780's own: ids, VA top (2^48 - AMDGPU_VA_RESERVED_TOP), boot clocks, flags without GANG/TMZ */
 	di = di && d->device_id == 0x1900 && d->chip_rev == 0xc && d->external_rev == 0xd && d->pci_rev == 0xc4
 		&& d->high_va_max == 0xffffffffffbf0000ull && d->ids_flags == 0x9 && d->max_engine_clock == 2700000
-		&& d->min_engine_clock == 2700000 && d->max_memory_clock == 937000 && d->pte_fragment_size == 4096;
+		&& d->min_engine_clock == 2700000 && d->max_memory_clock == 937000 && d->pte_fragment_size == 4096
+		&& d->vram_type == AMDGPU_VRAM_TYPE_LPDDR5 && d->vram_bit_width == 128;
 	if (!di)
 		printf("     dev %x rev %x/%x/%x fam %u se %u sa %u xclk %u cu %u bm %x %x rb %x/%u ctx %u va %llx %llx %llx %llx"
 			" al %u frag %u gart %u wave %u vgpr %u cush %u tcc %u gs %u %u %u tccdis %llx caches %u %u %u %u %u %u"
@@ -2949,6 +2971,11 @@ gpu3d_info_cases(const char* dir)
 			(unsigned long long)d->min_engine_clock, (unsigned long long)d->max_memory_clock);
 	check(di, "gpu3d info: DEV_INFO matches Mesa's Phoenix record (CU, RB, caches, VA bottom/low max) and"
 		" haiku780's ids, VA top, flags FUSION|TRUNC_COORD");
+	hw.gfx_min = 800; hw.gfx_max = 2700; hw.mem_min = 400; hw.mem_max = 937;	/* the PMFW DPM table */
+	g3i_answer(&src, AMDGPU_INFO_DEV_INFO, p0, out, &len);
+	check(d->max_engine_clock == 2700000 && d->min_engine_clock == 800000 && d->max_memory_clock == 937000
+		&& d->min_memory_clock == 400000, "gpu3d info: DEV_INFO clocks from the PMFW DPM table (MHz -> kHz)");
+	hw.gfx_max = 0;
 	hw.wgp_inactive[0][1] = 0xfffc0001;	/* SA1: WGP 2 off */
 	hw.sa_disable = 0x00fffe00;		/* SA1 disabled */
 	g3i_answer(&src, AMDGPU_INFO_DEV_INFO, p0, out, &len);

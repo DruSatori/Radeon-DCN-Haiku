@@ -1,14 +1,14 @@
 Build/run on Haiku from the repo root (talks to the 3D node /dev/gpu/radeon_dcn_<bdf>, published
 only when the setting gfx_bringup is true and the 3D stages S0-S9 passed; fence, bo, vm*, hostile*,
-submit* and hang also write the dev commands gpu3d, gpu3d-fence, gpu3d-bo, gpu3d-vm, gpu3d-client to
+submit* and hang* also write the dev commands gpu3d, gpu3d-fence, gpu3d-bo, gpu3d-vm, gpu3d-client to
 /dev/misc/radeon_dcn and read its report):
   gcc -O2 -Wall -Iinclude -o gpu3d_test tools/gpu3d_test/gpu3d_test.c
   ./gpu3d_test info | cycles <n> | neg | hold <s> | fence | bo | bo-neg | vm | vm-iso | vm-fault | vm-neg
                | hostile [N|N+|chain|wait] | hostile-submit [...] | submit | submit-neg | submit-loop <n>
-               | hang | bank-carry | ctx | wait-idle | cap-map [node]
+               | hang-matrix <n> | hang-kill | bank-carry | ctx | wait-idle | cap-map [node]
   ./gpu3d_test soak <seconds> [clients [depth]]   (step 8 exit test; children are soak-child teams)
 hostile* read registers back with gfx_survey -r, which must sit next to gpu3d_test (tools/gfx_survey).
-A hostile case that hangs the ring (a privileged register write stops the CP) and hang leave the gfx
-ring hung until a reboot.
-(bo-child <token> <domain>, hang-child and soak-child are the second teams bo and hang start with load_image.)
+A job that hangs the ring (a privileged register write stops the CP, an infinite wait) is reset by the
+driver's L1 recovery 2 s later (step 9); only a failed reset (3D DEAD) needs a reboot.
+(bo-child <token> <domain>, hang-child and soak-child are the second teams bo, hang-kill and soak start with load_image.)
 Exit status: 0 = every check passed, 1 = a check failed, 2 = usage or no node.

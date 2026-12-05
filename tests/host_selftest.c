@@ -1939,6 +1939,29 @@ gfx_ring_cases(void)
 		" gc_11_0_0_offset.h agree with context 0 / engine 17), no PT base, SH_MEM_BASES in GATE_GC, RUN_VM"
 		" = GCVM_L2_PROTECTION_FAULT_CNTL only; RUN_BANK (step 7) = GRBM_GFX_CNTL with a VMID select only; the"
 		" per-VMID register offsets of the U1 read-back");
+	/* step 9: RUN_RESET = GATE_GC_RING's list + GRBM_SOFT_RESET (only the CP/GFX/CPF/CPC/CPG bits),
+	 * CP_SOFT_RESET_CNTL, RLC_SAFE_MODE, CP_DEBUG (offsets: gc_11_0_0_offset.h, BASE_IDX 0 / 1); not
+	 * CP_VMID_RESET (0x1e53) or CP_GFX_INDEX_MUTEX (0x1e78), Linux's handshake the reset leaves out */
+	uint32 resetHits = 0, ringN;
+	gfx_gate_list(GFX_GATE_RING, &ringN);
+	for (uint32 b = 0; b < 0x80000; b += 4)
+		resetHits += gfx_reset_runtime_allows(b, 0);
+	gc = resetHits == ringN + 4 && gfx_reset_runtime_allows(CP_RB0_BASE, 0x12345678)
+		&& gfx_reset_runtime_allows(GRBM_SOFT_RESET, GRBM_SOFT_RESET_CP_GFX)
+		&& !gfx_reset_runtime_allows(GRBM_SOFT_RESET, GRBM_SOFT_RESET_CP_GFX | 1u << 2)	/* SOFT_RESET_RLC */
+		&& !gfx_reset_runtime_allows(GRBM_SOFT_RESET, 1u << 20) && GRBM_SOFT_RESET_CP_GFX == (1u | 0xfu << 16)
+		&& gfx_reset_runtime_allows(CP_DEBUG, 1u << 15) && gfx_reset_runtime_allows(RLC_SAFE_MODE, 3)
+		&& !gfx_reset_runtime_allows((0x1260 + 0x1e53) * 4, 0) && !gfx_reset_runtime_allows((0x1260 + 0x1e78) * 4, 0)
+		&& !gfx_reset_runtime_allows(SH_MEM_CONFIG, 0) && !gfx_reset_runtime_allows(GCVM_CONTEXT1_CNTL, 0)
+		&& !gfx_reset_runtime_allows(SDMA0_F32_CNTL, 0) && !gfx_reset_runtime_allows(IH_RB_CNTL, 0)
+		&& !gfx_reset_runtime_allows(0x0d6d4, 0) && !gfx_reset_runtime_allows(0x69fa4, 0)	/* DCN, MMHUB */
+		&& GRBM_SOFT_RESET == (0x1260 + 0x0da8) * 4 && CP_GFX_HQD_ACTIVE == (0x1260 + 0x1e80) * 4
+		&& CP_HQD_ACTIVE == (0x1260 + 0x1fab) * 4 && CP_SOFT_RESET_CNTL == (0x1260 + 0x1f59) * 4
+		&& RLC_SAFE_MODE == (0xa000 + 0x0980) * 4 && RLC_CNTL == (0xa000 + 0x4c00) * 4
+		&& CP_ME_CNTL == (0xa000 + 0x0803) * 4;
+	check(gc, "step 9 RUN_RESET: the S7 ring registers + GRBM_SOFT_RESET (CP|GFX|CPF|CPC|CPG only),"
+		" CP_SOFT_RESET_CNTL, RLC_SAFE_MODE, CP_DEBUG; not CP_VMID_RESET / CP_GFX_INDEX_MUTEX; no VM, SH_MEM,"
+		" SDMA, IH, display or MMHUB register; offsets from gc_11_0_0_offset.h");
 	/* GATE_IH's SMN pair: the index only to the three NBIO IH registers, the data only behind them */
 	check(gfx_ih_nbio_allows(PCIE_INDEX2_REG, SMN_BIF_BX1_INTERRUPT_CNTL, 0)
 		&& gfx_ih_nbio_allows(PCIE_INDEX2_REG, SMN_BIF_BX1_INTERRUPT_CNTL2, 0)

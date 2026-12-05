@@ -114,6 +114,18 @@ gfx_bank_runtime_allows(uint32 byteoff, uint32 v)
 }
 
 bool
+gfx_reset_runtime_allows(uint32 byteoff, uint32 v)
+{
+	static const uint32 kReset[] = { CP_SOFT_RESET_CNTL, RLC_SAFE_MODE, CP_DEBUG };
+	if (byteoff == GRBM_SOFT_RESET)
+		return (v & ~GRBM_SOFT_RESET_CP_GFX) == 0;
+	for (uint32 i = 0; i < sizeof(kReset) / sizeof(kReset[0]); i++)
+		if (kReset[i] == byteoff)
+			return true;
+	return gfx_gate_allows(GFX_GATE_RING, byteoff);
+}
+
+bool
 gfx_gate_allows(int stage, uint32 byteoff)
 {
 	uint32 n;

@@ -91,8 +91,9 @@ void host_wr32(void* h, uint32 dword, uint32 v, const char* who);
  * lock for all classes with interrupts off, so a read-modify-write (mask != ~0: the bits of v under
  * mask replace the register's) is atomic against the IH top half; false: refused */
 /* IH_RB_RPTR / IH_RB_CNTL; CP_RB0_WPTR(_HI), SDMA0 queue 0 RB_WPTR(_HI); GCVM_L2_PROTECTION_FAULT_CNTL
- * bit 0 only (step 6, the VM fault handler) */
-enum { RUN_IH, RUN_GFX, RUN_VM };
+ * bit 0 only (step 6, the VM fault handler); RUN_RESET (step 9 L1, whole-register writes only):
+ * gfx_reset_runtime_allows */
+enum { RUN_IH, RUN_GFX, RUN_VM, RUN_RESET };
 bool host_run_wr32(int cls, uint32 dword, uint32 mask, uint32 v);
 /* step 7 (U1 read-back, class RUN_BANK = gfx_bank_runtime_allows): under the run-time lock, select
  * VMID vmid's bank (GRBM_GFX_CNTL = vmid << 4), read the n registers (dwords), select 0 again; false:
@@ -185,9 +186,13 @@ void gpu3d_kjob_done(void* arg, bool irq);
 struct gpu3d_vmjob;
 status_t gfx_vmjob(const struct gpu3d_vmjob* j, bool wait, void* arg, uint64* seq);
 /* step 7: the job at seq timed out (logged with CP_STAT/GRBM_STATUS): no job is emitted (B_NOT_ALLOWED,
- * gpu3d-ring refused) until the fence passes it; done: the fence passed seq */
+ * gpu3d-ring refused) until the fence passes it or gfx_reset passes; done: the fence passed seq */
 void gfx_ring_hang(uint64 seq);
 bool gfx_seq_done(uint64 seq);
+/* step 9 L1: soft-reset the CP/GFX and bring gfx ring 0 up again as S7 did (the caller holds sEmitLock,
+ * no sLock); true: the ring tests passed, the fence is at the last seq emitted and every pending kernel
+ * job went to gpu3d_kjob_done; false: the ring is dead (L3), nothing pending was completed */
+bool gfx_reset(void);
 /* step 6: GCVM_L2_PROTECTION_FAULT_STATUS (the dummy read first) and, when it is not 0, the fault
  * decoded, cleared and handed to gpu3d_vm_fault (the polled fallback of the IH handler) */
 uint32 gfx_vm_fault_status(void);

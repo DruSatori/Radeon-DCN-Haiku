@@ -41,6 +41,9 @@
 
 static int sW;
 static bool sFault;
+/* step 9: gfx_reset runs cp_halt and the S7 sequence at run time: every write through host_run_wr32
+ * (RUN_RESET), gHost.gate (the display threads') untouched, only failures and changed state logged */
+static bool sReset;
 /* step 3: the rings after S7/S8 passed (live: running, not halted) */
 static struct gpu3d_ring sGfx, sSdma;
 static bool sCpLive, sSdmaLive;
@@ -88,12 +91,28 @@ static void
 w(const char* s, const char* name, uint32 off, uint32 v, uint32 mask)
 {
 	uint32 old = rd(off), done = gHost.writes_done;
-	host_wr32(&gHost, off / 4, v, "gfx");
+	bool refused;
+	if (sReset)
+		refused = !host_run_wr32(RUN_RESET, off / 4, ~0u, v);
+	else {
+		host_wr32(&gHost, off / 4, v, "gfx");
+		refused = gHost.writes_done == done;
+	}
 	uint32 now = rd(off);
-	bool refused = gHost.writes_done == done, ok = !refused && (now & mask) == (v & mask);
-	report("%s W%02d %s [0x%05x] 0x%08x -> 0x%08x, reads 0x%08x%s\n", s, ++sW, name, off, old, v,
-		now, refused ? " REFUSED" : !ok ? " DID NOT STICK" : mask == 0 ? " (not verified)" : "");
+	bool ok = !refused && (now & mask) == (v & mask);
+	sW++;
+	if (!sReset || !ok)
+		report("%s W%02d %s [0x%05x] 0x%08x -> 0x%08x, reads 0x%08x%s\n", s, sW, name, off, old, v,
+			now, refused ? " REFUSED" : !ok ? " DID NOT STICK" : mask == 0 ? " (not verified)" : "");
 	sFault |= !ok;
+}
+
+/* the stage's gate, never while gfx_reset runs (the display threads own gHost.gate then) */
+static void
+gate(int g)
+{
+	if (!sReset)
+		gHost.gate = g;
 }
 #define W(s, reg, v)		w(s, #reg, reg, v, 0xffffffffu)
 #define W_NV(s, reg, v)		w(s, #reg, reg, v, 0)	/* action / pointer registers */
@@ -104,10 +123,13 @@ set(const char* s, const char* name, uint32 off, uint32 mask, uint32 val)
 {
 	uint32 old = rd(off), want = (old & ~mask) | (val & mask);
 	if (old == want) {
-		report("%s     %s [0x%05x] 0x%08x already as Linux sets it: not written\n", s, name, off,
-			old);
+		if (!sReset)
+			report("%s     %s [0x%05x] 0x%08x already as Linux sets it: not written\n", s, name, off,
+				old);
 		return;
 	}
+	if (sReset)	/* state the reset changed, or the sequence's own enables: named */
+		report("%s     %s [0x%05x] 0x%08x -> 0x%08x\n", s, name, off, old, want);
 	w(s, name, off, want, mask);
 }
 #define SET(s, reg, mask, val)	set(s, #reg, reg, mask, val)
@@ -401,14 +423,14 @@ cp_halt(const char* s)	/* gfx_v11_0_cp_gfx_enable(false), gfx_v11_0.c:3234-3253 
 {
 	uint32 v;
 	bigtime_t dt = 0;
-	gHost.gate = GATE_GC_RING;
+	gate(GATE_GC_RING);
 	SET(s, CP_ME_CNTL, 1u << 26 | 1u << 28, 1u << 26 | 1u << 28);
 	SET(s, CP_MEC_CNTL, 1u << 30, 1u << 30);	/* MEC_ME1 halted again, as the firmware left it */
 	SET(s, CP_INT_CNTL_RING0, CP_INT_EOP, 0);	/* set_gfx_eop_interrupt_state(DISABLE) */
 	bool idle = poll(CP_STAT_REG, ~0u, 0, &v, &dt);
 	report("%s: CP PFP/ME halted: CP_ME_CNTL 0x%08x, CP_STAT %s 0x%08x after %lld us\n", s,
 		rd(CP_ME_CNTL), idle ? "idle" : "BUSY", v, (long long)dt);
-	gHost.gate = GATE_DMUB;
+	gate(GATE_DMUB);
 }
 
 static void
@@ -870,11 +892,11 @@ gfx_ih(void)
 static bool
 gfx_ring(void)
 {
-	const char* s = "S7.ring";
+	const char* s = sReset ? "L1.ring" : "S7.ring";
 	uint32 v = 0, n, wptr = 0;
 	bigtime_t dt = 0;
 	uint64 ring = win_mc(gfx_layout[GFX_SLOT_GFX_RING].off);
-	gHost.gate = GATE_GC_RING;
+	gate(GATE_GC_RING);
 	sFault = false;
 	/* gfx_v11_0_cp_set_doorbell_range (4175-4188, called by cp_resume first, 4749): gfx ring0
 	 * 0x8b .. gfx user queues 0xff, KIQ 0 .. user queues 0x8a (amdgpu_doorbell.h:189-207), * 2 << 2 */
@@ -950,7 +972,7 @@ gfx_ring(void)
 	W(s, CP_MAX_CONTEXT, 7);
 	W(s, CP_DEVICE_ID, 1);
 	if (sFault || !fault_ok(s, "the ring registers")) {
-		gHost.gate = GATE_DMUB;
+		gate(GATE_DMUB);
 		report("%s: S7 FAIL (ring registers; the CP was not unhalted)\n", s);
 		return false;
 	}
@@ -1048,7 +1070,7 @@ gfx_ring(void)
 	/* step 3: the CP stays running (and MEC ME1, as during the tests); step 4: the EOP interrupt stays
 	 * enabled, a job asks for it per RELEASE_MEM (INT_SEL 2: the kernel jobs; the gpu3d-ring jobs
 	 * use INT_SEL 0 and raise none) */
-	gHost.gate = GATE_DMUB;
+	gate(GATE_DMUB);
 	sGfx = (struct gpu3d_ring){ .buf = win(gfx_layout[GFX_SLOT_GFX_RING].off), .dwords = GFX_RING_BYTES / 4,
 		.wptr = wptr, .seq = SEQ };
 	sCpLive = true;
@@ -1241,9 +1263,9 @@ gfx_rings(const char** why)
 #define RUN_SLOTS	64	/* IBs per ring: 32-byte slots, their write targets at RUN_DST */
 #define RUN_DST		0x800
 static int32 sRunBusy;
-static bool sRunDead;	/* a run timed out or faulted: no more jobs until reboot */
+static bool sRunDead;	/* a run timed out or faulted, or (step 9) gfx_reset failed: no more jobs until reboot */
 /* step 7: the seq of a job that timed out (gfx_ring_hang), 0: none. While set the ring takes no job
- * (the hung one may still run); cleared once the fence passes it (gfx_retire) */
+ * (the hung one may still run); cleared once the fence passes it (gfx_retire) or gfx_reset passed */
 static volatile uint64 sHungSeq;
 
 static void
@@ -1537,4 +1559,95 @@ gfx_engines_stop(const char* s)
 		sSdmaLive = false;
 		sdma_halt(s);
 	}
+}
+
+/*
+ * Step 9 L1 (docs/3D-KERNEL-INTERFACE.md 6.4 "Hang and recovery", D8, U10): gfx ring 0 back after a SUBMIT
+ * job timed out, from the scheduler thread (its caller holds sEmitLock: no SUBMIT or gpu3d-vm job is
+ * emitted meanwhile; sRunBusy keeps gpu3d-ring and the kernel jobs out). From gfx_v11_0_soft_reset
+ * (gfx_v11_0.c:5199-5330), what this register-programmed ring needs: RLC safe mode when the RLC runs
+ * (set/unset_safe_mode, 5479-5501); as the spec orders, PFP/ME halted (cp_halt: CP_ME_CNTL, also MEC ME1;
+ * its idle poll times out on the hung CP, 100 ms); GRBM_SOFT_RESET CP|GFX|CPF|CPC|CPG on, 50 us, off;
+ * CP_SOFT_RESET_CNTL.CMP_HQD_REG_RESET (self-clearing); safe mode off; S5's CP_DEBUG.CPG_UTCL1_ERROR_HALT_DISABLE
+ * again (a CP register); then cp_resume's gfx part, which is S7 (gfx_ring: doorbell range, rings 0/1, MQD,
+ * MEC ME1 and PFP/ME unhalt, clear state, ring and IB test with the EOP IV) after the write-back pointers and
+ * the MQD are zeroed as S5 left them. Left out: the gfx HQD dequeue requests and CP_VMID_RESET under
+ * CP_GFX_INDEX_MUTEX (haiku780: either makes the hung CP save its queue state to MC address 0, the save
+ * area of an MQD no MES set up, a VMID-0 GCVM fault per reset; the GRBM soft reset alone recovers the CP),
+ * CP_INT_CNTL (its busy/idle interrupts are off here), the compute HQD dequeue (no compute queue mapped),
+ * CP_ME_CNTL = 0 after the reset (S7 unhalts), CP_MEC_RS64_CNTL (F32 firmware), MES and KIQ (none). Every
+ * write is RUN_RESET (gfx_reset_runtime_allows); waits are bounded. Pass: the fence is set to the last seq
+ * emitted and every kernel job pending on the old ring goes to gpu3d_kjob_done (the caller marked the
+ * SUBMIT ones lost). Fail: sRunDead (S7's failure path halted the CP); the pending jobs stay pending.
+ */
+bool
+gfx_reset(void)
+{
+	const char* s = "L1.reset";
+	uint32 v;
+	bigtime_t dt, t0 = system_time();
+	if (!sCpLive || sRunDead)
+		return false;
+	while (atomic_test_and_set(&sRunBusy, 1, 0) != 0) {	/* gpu3d-ring or an emission: bounded by its own 2 s */
+		if (system_time() - t0 > 2 * JOB_US) {
+			report("%s: the ring's other submitter stayed busy: no reset\n", s);
+			return false;
+		}
+		snooze(1000);
+	}
+	gfx_vm_fault_poll();	/* a fault the hung job left: its client's, and the sticky status clear for S7 */
+	uint64 seq = sGfx.seq;
+	uint32 cfg0 = rd(SH_MEM_CONFIG), grbm0 = rd(GRBM_CNTL), tcp0 = rd(TCP_CNTL), gcr0 = rd(CPF_GCR_CNTL);
+	report("%s: CP_STAT 0x%08x GRBM_STATUS 0x%08x CP_ME_CNTL 0x%08x CP_GFX_HQD_ACTIVE 0x%08x, rptr wb 0x%x wptr"
+		" 0x%llx, fence 0x%llx, last seq 0x%llx\n", s, rd(CP_STAT_REG), rd(GRBM_STATUS_REG), rd(CP_ME_CNTL),
+		rd(CP_GFX_HQD_ACTIVE), *wb(WB_GFX_RPTR), (unsigned long long)sGfx.wptr, (unsigned long long)gfx_fence(),
+		(unsigned long long)seq);
+	sReset = true;
+	sFault = false;
+	sW = 0;
+	bool rlc = (rd(RLC_CNTL) & 1) != 0, safe = false;
+	if (rlc) {
+		W_NV(s, RLC_SAFE_MODE, 1u | 1u << 1);	/* CMD, MESSAGE 1: enter */
+		safe = poll(RLC_SAFE_MODE, 1, 0, &v, &dt);
+	}
+	report("%s: RLC %s; HQDs before the reset: CP_HQD_ACTIVE 0x%08x CP_GFX_HQD_ACTIVE 0x%08x\n", s, !rlc
+		? "not running (no safe mode)" : safe ? "in safe mode" : "SAFE MODE NOT ACKED", rd(CP_HQD_ACTIVE),
+		rd(CP_GFX_HQD_ACTIVE));
+	cp_halt(s);	/* the spec's order: PFP/ME halted before the reset */
+	uint32 g0 = rd(GRBM_SOFT_RESET);
+	W_NV(s, GRBM_SOFT_RESET, g0 | GRBM_SOFT_RESET_CP_GFX);
+	uint32 g1 = rd(GRBM_SOFT_RESET);
+	snooze(50);
+	W_NV(s, GRBM_SOFT_RESET, rd(GRBM_SOFT_RESET) & ~GRBM_SOFT_RESET_CP_GFX);
+	uint32 g2 = rd(GRBM_SOFT_RESET);
+	W_NV(s, CP_SOFT_RESET_CNTL, rd(CP_SOFT_RESET_CNTL) | 1u << 2);	/* CMP_HQD_REG_RESET: self-clearing */
+	if (rlc)
+		W_NV(s, RLC_SAFE_MODE, 1u);	/* CMD, MESSAGE 0: exit */
+	report("%s: GRBM_SOFT_RESET 0x%08x -> 0x%08x -> 0x%08x; CP_STAT 0x%08x GRBM_STATUS 0x%08x CP_ME_CNTL 0x%08x"
+		" CP_GFX_HQD_ACTIVE 0x%08x\n", s, g0, g1, g2, rd(CP_STAT_REG), rd(GRBM_STATUS_REG), rd(CP_ME_CNTL),
+		rd(CP_GFX_HQD_ACTIVE));
+	SET(s, CP_DEBUG, 1u << 15, 1u << 15);
+	volatile uint32* m = win(gfx_layout[GFX_SLOT_GFX_MQD].off);
+	for (uint32 i = 0; i < gfx_layout[GFX_SLOT_GFX_MQD].size / 4; i++)
+		m[i] = 0;
+	wb(WB_GFX_RPTR)[0] = wb(WB_GFX_WPTR)[0] = wb(WB_GFX_WPTR)[1] = 0;
+	wb(WB_GFX1_RPTR)[0] = wb(WB_GFX1_WPTR)[0] = wb(WB_GFX1_WPTR)[1] = 0;
+	gfx_vm_fault_poll();	/* S7 needs the sticky status 0; a fault the reset caused is logged, not left */
+	bool ok = !sFault && gfx_ring();
+	sReset = false;
+	report("%s: S6 state after the reset (not rewritten): SH_MEM_CONFIG 0x%08x -> 0x%08x, GRBM_CNTL 0x%08x ->"
+		" 0x%08x, TCP_CNTL 0x%08x -> 0x%08x, CPF_GCR_CNTL 0x%08x -> 0x%08x; %d writes\n", s, cfg0, rd(SH_MEM_CONFIG),
+		grbm0, rd(GRBM_CNTL), tcp0, rd(TCP_CNTL), gcr0, rd(CPF_GCR_CNTL), sW);
+	if (ok) {
+		sGfx.seq = seq;	/* the timeline goes on: every job emitted before the reset counts as reached */
+		*(volatile uint64*)wb(WB_GFX_FENCE) = seq;
+		sHungSeq = 0;
+	} else
+		sRunDead = true;
+	atomic_set(&sRunBusy, 0);
+	report("%s: %s after %lld us\n", s, ok ? "PASS, gfx ring 0 takes jobs again" : "FAIL, gfx ring 0 is dead (L3)",
+		(long long)(system_time() - t0));
+	if (ok)
+		gfx_retire(false, true);
+	return ok;
 }

@@ -141,6 +141,14 @@
 #define CP_STAT_REG				0x08680
 #define GRBM_STATUS_REG				0x08010
 #define SCRATCH_REG0				0x30100
+/* step 9 L1 (gfx_v11_0_soft_reset, gfx_v11_0.c:5199-5330; gc_11_0_0_offset.h, BASE_IDX 0 unless noted) */
+#define GRBM_SOFT_RESET				0x08020	/* 0x0da8 */
+#define GRBM_SOFT_RESET_CP_GFX			0x000f0001u	/* SOFT_RESET_CP, _GFX, _CPF, _CPC, _CPG */
+#define CP_GFX_HQD_ACTIVE			0x0c380	/* 0x1e80 */
+#define CP_HQD_ACTIVE				0x0c82c	/* 0x1fab */
+#define CP_SOFT_RESET_CNTL			0x0c6e4	/* 0x1f59; CMP_HQD_REG_RESET bit 2 */
+#define RLC_SAFE_MODE				0x2a600	/* 0x0980 BASE_IDX 1; CMD bit 0, MESSAGE 4:1 */
+#define RLC_CNTL				0x3b000	/* 0x4c00 BASE_IDX 1; RLC_ENABLE_F32 bit 0 */
 /* S8 SDMA0 queue 0 (sdma_v6_0.c:471-618) */
 #define SDMA0_F32_CNTL				0x3e268
 #define SDMA0_CNTL				0x049f0
@@ -223,6 +231,11 @@ bool gfx_vm_runtime_allows(uint32 byteoff);
 /* step 7 (U1 read-back): GRBM_GFX_CNTL with only a VMID (bits 7:4) selected, the bank select of the
  * per-VMID registers (soc21_grbm_select(0, 0, 0, vmid)); host_run_banked_rd32 restores 0 */
 bool gfx_bank_runtime_allows(uint32 byteoff, uint32 v);
+/* step 9 (RUN_RESET, gfx.c gfx_reset): the L1 recovery's writes, at run time from the scheduler: the S7
+ * ring list (GATE_GC_RING's), RLC_SAFE_MODE, CP_SOFT_RESET_CNTL, CP_DEBUG (S5's
+ * CPG_UTCL1_ERROR_HALT_DISABLE again); GRBM_SOFT_RESET only with bits of GRBM_SOFT_RESET_CP_GFX (never
+ * RLC, SDMA or any other block) */
+bool gfx_reset_runtime_allows(uint32 byteoff, uint32 v);
 
 /*
  * The GFX window (host.h GFX_CARVE_OFFSET): the firmware staging area of S2 first (it must stay

@@ -26,10 +26,8 @@
  * keeps its client (VM, page tables, VMID) alive: a client freed with emitted jobs becomes a zombie,
  * torn down when they retired; a BO that leaves the VM (VA_OP, teardown) while the client has jobs in
  * flight is released only after those jobs (deferred puts). A job unfinished 2 s after it became the
- * oldest marks its client LOST|GUILTY, every other client with an emitted job LOST|INNOCENT, cancels
- * the queued jobs, and quarantines: the ring takes no job (gfx_ring_hang), the VMIDs of emitted jobs
- * are stuck, and nothing those jobs can reach is freed, until the hung job retires (no recovery yet,
- * step 9; a leak until reboot is accepted). A VM fault marks the VMID's client LOST|GUILTY|PAGE_FAULT.
+ * oldest hangs: recovered from step 9 on (below). A VM fault marks the VMID's client
+ * LOST|GUILTY|PAGE_FAULT.
  * Step 8: contexts (spec 3.2-3.3): up to MAX_CONTEXTS per client, handle 0 the default one made by
  * CLIENT_INIT; each has its own in-order queue (two contexts of a client may wait on each other), its
  * queue timeline (CONTEXT_GET_FENCE) and its GPU3D_CTX_* state (CONTEXT_QUERY_STATE); a destroyed
@@ -37,6 +35,14 @@
  * not used by the scheduler. BO_WAIT_IDLE waits until no unfinished job lists the BO (bos or user
  * fence; a VM_ALWAYS_VALID BO: until the caller has no unfinished job). The scheduler counts the
  * emissions the ring refused for space or for its 64 pending kernel jobs (dev command gpu3d).
+ * Step 9 (spec 6.4 "Hang and recovery", D8): the timeout no longer quarantines for good. The hung job's
+ * context is LOST|GUILTY, every other context with an emitted job LOST|INNOCENT, each RESET with
+ * reset_count + 1; the queued jobs of lost contexts are cancelled, the others stay queued; then L1
+ * (gfx.c gfx_reset: CP/GFX soft reset, gfx ring 0 brought up again as S7 did): every emitted job ends
+ * without its user fence (its points signal), stuck VMIDs and every binding are released, zombies are torn
+ * down, the queued jobs run. If L1 fails, L3: 3D is DEAD (SUBMIT B_NOT_ALLOWED until reboot, GET_INFO still
+ * works, the display is not touched) and the quarantine stays. GPU3D_AMDGPU_INFO answers GPUVM_FAULT from
+ * the client's latched fault.
  *
  * Other gpu3d opcodes are B_NO_INIT before CLIENT_INIT and B_UNSUPPORTED after it, anything else is
  * B_DEV_INVALID_IOCTL. ioctl rule (spec 3.1): length == sizeof the struct, one copy in, validation of
@@ -183,6 +189,7 @@ struct job {			/* one SUBMIT (sLock) */
 	uint32 vmid;		/* emitted with (0: no IB) */
 	bool emitted;
 	bool emitting, early;	/* the scheduler is between kick and bookkeeping; it retired meanwhile */
+	bool lost;		/* step 9: on the ring at a reset: ends without its user fence */
 	int32 pending;		/* wait points not yet signalled */
 	uint32 nib;
 	uint64 ib_va[G3S_MAX_IBS];
@@ -221,7 +228,9 @@ static int32 sStop;
 static struct job *sEmit, *sEmitTail;	/* emitted, unretired SUBMIT jobs in ring order */
 static bigtime_t sOldest;		/* when sEmit's head became the oldest */
 static uint32 sQueued, sEmitted;
-static bool sHung;			/* a job timed out and has not retired */
+static bool sHung;			/* a job timed out: no emission until the reset (or for good: sDead) */
+static bool sDead;			/* step 9 L3: the reset failed; SUBMIT is B_NOT_ALLOWED until reboot */
+static uint32 sResets, sResetFails;
 static uint64 sHungSeq;
 static struct client *sZombies, *sReap;
 static uint32 sRrId;			/* the client served last (round robin) */
@@ -1353,10 +1362,12 @@ gpu3d_vm_fault(uint32 vmid, uint64 addr, uint32 status, bool write, bool iv)
 				c->cx[i].flags |= GPU3D_CTX_LOST | GPU3D_CTX_GUILTY | GPU3D_CTX_PAGE_FAULT;
 				c->cx[i].fault_addr = addr;
 			}
-			c->fault_addr = addr;
-			c->fault_status = status;
-			c->fault_vmid = vmid;
-			c->fault_write = write;
+			if (status != 0) {	/* as amdgpu_vm_update_fault_cache: a repeat IV of a cleared status keeps it */
+				c->fault_addr = addr;
+				c->fault_status = status;
+				c->fault_vmid = vmid;
+				c->fault_write = write;
+			}
 			atomic_add(&c->faults, 1);
 			id = c->id;
 		}
@@ -1569,7 +1580,7 @@ emit_one(void)
 {
 	acquire_sem(sEmitLock);
 	lock();
-	struct job* j = sHung ? NULL : pick();
+	struct job* j = sHung || sDead ? NULL : pick();
 	struct client* c = j != NULL ? j->c : NULL;
 	struct gpu3d_vmjob vj;
 	bool bind = false, flush = false;
@@ -1662,11 +1673,16 @@ emit_one(void)
 }
 
 /*
- * The 2 s timer (spec 6.4 "Hang and recovery", v1 without recovery): the oldest emitted job unfinished
- * 2 s after it became the oldest (and its fence not reached) hung. Its context is LOST|GUILTY, every
- * other context with an emitted job LOST|INNOCENT, every queued job is cancelled (LOST|INNOCENT for its
- * context). Quarantine until it retires: the ring takes no job (gfx_ring_hang), the VMIDs of the emitted
- * jobs are stuck, and their clients (VM, tables, BOs) stay alive as long as their jobs are unfinished.
+ * The 2 s timer and the recovery ladder (spec 6.4 "Hang and recovery", D8): the oldest emitted job
+ * unfinished 2 s after it became the oldest (and its fence not reached) hung. Its context is LOST|GUILTY,
+ * every other context with an emitted job LOST|INNOCENT, each of them RESET with reset_count + 1 (once
+ * per context); every emitted job is lost (it ends without its user fence; v1 does not re-emit), the
+ * queued jobs of lost contexts are cancelled, those of the other contexts stay queued. The ring takes no
+ * job meanwhile (sHung, gfx_ring_hang) and the emitted jobs' VMIDs are stuck. L1: gfx_reset under
+ * sEmitLock; on success every emitted job has ended through gpu3d_kjob_done (points signalled, zombies
+ * queued for teardown), every VMID is unbound (each next job writes its PT base and flushes again) and the
+ * queued jobs run. L3 (the reset failed): sDead, every queued job cancelled, the emitted jobs, their
+ * VMIDs and clients stay as the quarantine left them (a leak until reboot); L2 is not attempted.
  */
 static void
 hang_check(void)
@@ -1674,9 +1690,9 @@ hang_check(void)
 	struct job* cancelled = NULL;
 	lock();
 	struct job* h = sEmit;
-	bool hung = h != NULL && !sHung && h->seq != 0 && system_time() - sOldest > JOB_TIMEOUT
+	bool hung = h != NULL && !sHung && !sDead && h->seq != 0 && system_time() - sOldest > JOB_TIMEOUT
 		&& !gfx_seq_done(h->seq);
-	uint32 id = 0, vmid = 0, emitted = 0, ncan = sJobsCancelled;
+	uint32 id = 0, vmid = 0, emitted = 0, ctxs = 0, ncan = sJobsCancelled;
 	uint64 num = 0;
 	if (hung) {
 		sHung = true;
@@ -1689,27 +1705,64 @@ hang_check(void)
 		for (struct job* e = sEmit; e != NULL; e = e->next) {
 			if (e->x != h->x)
 				e->x->flags |= GPU3D_CTX_LOST | GPU3D_CTX_INNOCENT;
+			struct job* p = sEmit;
+			while (p != e && p->x != e->x)
+				p = p->next;
+			if (p == e) {	/* the context's first emitted job: counted once */
+				e->x->flags |= GPU3D_CTX_RESET;
+				e->x->reset_count++;
+				ctxs++;
+			}
+			e->lost = true;
 			if (e->vmid != 0)
 				sVmids.stuck |= 1u << e->vmid;
 			emitted++;
 		}
 		for (struct client* c = sClientList; c != NULL; c = c->next)
 			for (uint32 i = 0; i < MAX_CONTEXTS; i++)
-				if (c->cx[i].qhead != NULL) {
-					c->cx[i].flags |= GPU3D_CTX_LOST | (&c->cx[i] != h->x ? GPU3D_CTX_INNOCENT : 0);
+				if (c->cx[i].qhead != NULL && (c->cx[i].flags & GPU3D_CTX_LOST) != 0)
 					cancel_queue(&c->cx[i], &cancelled);
-				}
 		ncan = sJobsCancelled - ncan;
 	}
 	uint64 seq = sHungSeq;
-	uint32 stuck = sVmids.stuck, tables = sPtHeap.used, heap = sHeap.used;
+	uint32 stuck = sVmids.stuck;
 	unlock();
 	if (hung) {
 		gfx_ring_hang(seq);
 		report("gpu3d: client %u job %llu (seq %llu, VMID %u) TIMED OUT (2 s): context LOST|GUILTY; %u emitted"
-			" job(s) quarantined (VMIDs 0x%04x stuck, page tables %u and heap pages %u in use stay so), %u queued"
-			" job(s) cancelled\n", id, (unsigned long long)num, (unsigned long long)seq, vmid, emitted, stuck,
-			tables, heap, ncan);
+			" job(s) lost, %u context(s) RESET (VMIDs 0x%04x stuck until the reset), %u queued job(s) of lost"
+			" contexts cancelled; L1 CP soft reset\n", id, (unsigned long long)num, (unsigned long long)seq, vmid,
+			emitted, ctxs, stuck, ncan);
+		acquire_sem(sEmitLock);
+		bool ok = gfx_reset();
+		lock();
+		uint32 left = sEmitted, queued = sQueued, zombies = 0;
+		if (ok) {
+			sResets++;
+			memset(sVmids.owner, 0, sizeof(sVmids.owner));
+			sVmids.stuck = 0;
+			sHung = false;
+		} else {
+			sDead = true;
+			sResetFails++;
+			for (struct client* c = sClientList; c != NULL; c = c->next)
+				for (uint32 i = 0; i < MAX_CONTEXTS; i++)
+					if (c->cx[i].qhead != NULL) {
+						c->cx[i].flags |= GPU3D_CTX_LOST | GPU3D_CTX_INNOCENT;
+						cancel_queue(&c->cx[i], &cancelled);
+					}
+		}
+		for (struct client* z = sZombies; z != NULL; z = z->next)
+			zombies++;
+		unlock();
+		release_sem(sEmitLock);
+		if (ok)
+			report("gpu3d: L1 reset %u done: emitted jobs left %u, queued %u (they run now), zombies %u\n",
+				sResets, left, queued, zombies);
+		else
+			report("gpu3d: L1 reset FAILED: 3D is DEAD (SUBMIT B_NOT_ALLOWED until reboot; the display is not"
+				" touched); %u emitted job(s) stay quarantined, every queued job cancelled\n", left);
+		release_sem(sSchedSem);
 	}
 	free_jobs(cancelled);
 	drain();
@@ -1896,7 +1949,7 @@ submit(struct client* c, void* arg, size_t len)
 	while (st == B_OK) {
 		lock();
 		struct g3ctx* x = ctx_get(c, r->s.context);
-		bool stop = sHung || x == NULL || (x->flags & GPU3D_CTX_LOST) != 0;	/* g3s_resolve reports it */
+		bool stop = sDead || x == NULL || (x->flags & GPU3D_CTX_LOST) != 0;	/* g3s_resolve reports it */
 		if (!stop && c->njobs < MAX_JOBS && sQueued < MAX_QUEUED) {
 			c->njobs++;
 			sQueued++;
@@ -1922,7 +1975,7 @@ submit(struct client* c, void* arg, size_t len)
 		}
 		lock();
 		struct g3ctx* x = ctx_get(c, r->s.context);	/* again: CONTEXT_DESTROY may have run meanwhile */
-		struct g3s_env e = { sHung, sSched >= 0, x != NULL && (x->flags & GPU3D_CTX_LOST) != 0, &c->vm, x == NULL };
+		struct g3s_env e = { sDead, sSched >= 0, x != NULL && (x->flags & GPU3D_CTX_LOST) != 0, &c->vm, x == NULL };
 		if (st == B_OK)
 			st = g3s_resolve(&o, &e, r);
 		if (st == B_OK)
@@ -2104,7 +2157,7 @@ gpu3d_kjob_done(void* arg, bool irq)
 			unlock();
 			return;	/* the unload's retire-all: it may still run, so it keeps everything (a leak) */
 		}
-		job_end(j->job, true);
+		job_end(j->job, !j->job->lost);	/* lost: reached by the reset's fence, never ran to its end */
 		if (irq)
 			sRetIrq++;
 		else
@@ -2287,7 +2340,10 @@ banks_report(void)
 	static const uint32 kBanked[3] = { SH_MEM_CONFIG / 4, SH_MEM_BASES / 4, SPI_GDBG_PER_VMID_CNTL / 4 };
 	for (uint32 v = 0; v < 16; v++) {
 		uint32 b[3];
-		if (!host_run_banked_rd32(v, kBanked, 3, b))
+		acquire_sem(sEmitLock);	/* never between a reset's pipe selects (GRBM_GFX_CNTL) */
+		bool ok = host_run_banked_rd32(v, kBanked, 3, b);
+		release_sem(sEmitLock);
+		if (!ok)
 			return B_NOT_ALLOWED;
 		report("gpu3d-banks: VMID %2u SH_MEM_CONFIG 0x%08x SH_MEM_BASES 0x%08x SPI_GDBG_PER_VMID_CNTL 0x%08x"
 			" GDS_VMID_BASE 0x%08x SIZE 0x%08x GWS 0x%08x OA 0x%08x\n", v, b[0], b[1], b[2],
@@ -2356,11 +2412,12 @@ gpu3d_command(const char* cmd)
 			" %llu bytes), share tokens %u, kernel jobs retired on the EOP IV %u, by the 1 ms poll %u; page"
 			" tables %u of %u, VMIDs bound %u, VM faults %d; jobs queued %u, emitted %u, retired %u, cancelled"
 			" %u, timeouts %u, ring %s, VMIDs stuck 0x%04x, zombies %u; emissions refused: ring full %u, kernel-job"
-			" slots %u\n",
+			" slots %u; L1 resets %u, failed %u\n",
 			atomic_get(&sClients), g3_live, sBos, sHeap.used, sHeap.pages,
 			(unsigned long long)sGttUsed, (unsigned long long)sGttCap, sShareN, sRetIrq, sRetPoll,
 			sPtHeap.used, sPtHeap.pages, bound, atomic_get(&sVmFaults), sQueued, sEmitted, sJobsDone,
-			sJobsCancelled, sTimeouts, sHung ? "HUNG" : "ok", sVmids.stuck, zombies, sRingFull, sKjobBusy);
+			sJobsCancelled, sTimeouts, sDead ? "DEAD" : sHung ? "HUNG" : "ok", sVmids.stuck, zombies, sRingFull,
+			sKjobBusy, sResets, sResetFails);
 		unlock();
 		return B_OK;
 	}
@@ -2508,8 +2565,8 @@ teardown(struct client* c)
 /* the last reference: no ioctl of this file runs any more. Queued jobs are cancelled (their points
  * signal); the handles go (their CPU mappings with them); with an emitted job still unfinished the
  * client stays as a zombie (VMID, VM, tables, the BOs the jobs and mappings hold) until the scheduler
- * tears it down after its last retire, which never comes for a hung job (spec 6.4 "client exit with
- * jobs in flight": the quarantine) */
+ * tears it down after its last job ended: retired, or for a hung job ended by the 2 s timer's L1 reset
+ * (spec 6.4 "client exit with jobs in flight"); only after a failed reset (DEAD) does it stay */
 static status_t
 g3_free(void* cookie)
 {
@@ -2613,6 +2670,30 @@ client_init(struct client* c, void* arg, size_t len)
 	return B_OK;
 }
 
+/*
+ * GPU3D_AMDGPU_INFO (spec 4.1, 4.3). Step 9: AMDGPU_INFO_GPUVM_FAULT (0x23) only, as amdgpu_info_ioctl
+ * (amdgpu_kms.c:1403-1421): struct drm_amdgpu_info_gpuvm_fault { u64 addr; u32 status; u32 vmhub; } from
+ * the client's latched fault (gpu3d_vm_fault; zeros before one), vmhub AMDGPU_VMHUB_TYPE_GFX (0) with
+ * index 0, copied out up to return_size bytes. The other ids are B_UNSUPPORTED until step 11.
+ */
+#define AMDGPU_INFO_GPUVM_FAULT	0x23
+static status_t
+amdgpu_info(struct client* c, void* arg, size_t len)
+{
+	struct gpu3d_amdgpu_info a;
+	CIN(a);
+	if (a.reserved[0] != 0 || a.reserved[1] != 0 || a.reserved[2] != 0 || a.reserved[3] != 0)
+		return B_BAD_VALUE;
+	if (a.query != AMDGPU_INFO_GPUVM_FAULT)
+		return B_UNSUPPORTED;
+	if (a.param[0] != 0 || a.param[1] != 0 || a.param[2] != 0 || a.param[3] != 0 || a.return_size == 0)
+		return B_BAD_VALUE;
+	lock();
+	struct { uint64 addr; uint32 status, vmhub; } f = { c->fault_addr, c->fault_status, 0 };
+	unlock();
+	return cout(a.return_pointer, &f, a.return_size < sizeof(f) ? a.return_size : sizeof(f));
+}
+
 static status_t
 g3_control(void* cookie, uint32 op, void* arg, size_t len)
 {
@@ -2654,8 +2735,9 @@ g3_control(void* cookie, uint32 op, void* arg, size_t len)
 		case GPU3D_CONTEXT_QUERY_STATE:	return context_query_state(c, arg, len);
 		case GPU3D_CONTEXT_GET_FENCE:	return context_get_fence(c, arg, len);
 		case GPU3D_BO_WAIT_IDLE:	return bo_wait_idle(c, arg, len);
+		case GPU3D_AMDGPU_INFO:		return amdgpu_info(c, arg, len);
 	}
-	return B_UNSUPPORTED;	/* AMDGPU_INFO, AMDGPU_BO_METADATA: later steps */
+	return B_UNSUPPORTED;	/* AMDGPU_BO_METADATA: step 11 */
 }
 
 static status_t

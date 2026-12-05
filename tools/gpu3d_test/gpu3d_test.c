@@ -35,11 +35,14 @@
  *                 clients, a destroyed context's queued job, the state after a VM fault
  *   wait-idle     step 8: BO_WAIT_IDLE on listed, user-fence, unlisted and VM_ALWAYS_VALID BOs, timeouts
  *   cap-map       step 8 (review K2): the per-client cap counts BOs a mapping keeps alive after BO_CLOSE
- *   soak <s> [clients [depth]]  step 8 exit test: clients teams (default 8) for s seconds (see cmd_soak)
- *   hang          step 7: a child team's infinite WAIT_REG_MEM times out (LOST), the child exits, its
- *                 client stays a zombie holding VMID, tables and BOs; a new client gets other ones;
- *                 the ring refuses jobs (reboot afterwards)
- * fence, bo, vm*, hostile, submit* and hang use the dev commands gpu3d, gpu3d-fence, gpu3d-bo, gpu3d-vm
+ *   soak <s> [clients [depth]]  step 8 exit test: clients teams (default 8) for s seconds (see cmd_soak); a
+ *                 hang injected beside it (hang-child, then kill -9) must be recovered by L1, the children re-open
+ *   hang-matrix <n>  step 9: n x (A's infinite WAIT_REG_MEM: LOST|GUILTY|RESET within about 2 s; B's emitted job:
+ *                 LOST|INNOCENT; C's queued and new jobs run; one L1 reset; no frame missed); no leak
+ *   hang-kill     step 9: a child team killed (SIGKILL) with its job hung on the ring: zombie, reset, teardown,
+ *                 the engine alive, no leak
+ *   hostile-submit: a case that hangs the CP is reset by L1 (step 9) and the next case runs
+ * fence, bo, vm*, hostile, submit* and hang* use the dev commands gpu3d, gpu3d-fence, gpu3d-bo, gpu3d-vm
  * and gpu3d-client of /dev/misc/radeon_dcn (root).
  * Exit status 0: every check passed.
  */
@@ -213,8 +216,27 @@ cmd_neg(void)
 	expect("CLIENT_INIT (client 1)", init(fd, &id1), B_OK);
 	expect("CLIENT_INIT again", init(fd, &id2), B_NOT_ALLOWED);
 	expect("CONTEXT_CREATE after CLIENT_INIT (step 8)", io(fd, GPU3D_CONTEXT_CREATE, &cc, sizeof(cc)), B_OK);
-	expect("AMDGPU_INFO after CLIENT_INIT (not implemented yet)", io(fd, GPU3D_AMDGPU_INFO, &i, sizeof(i)),
-		B_UNSUPPORTED);
+	struct gpu3d_amdgpu_info ai;
+	uint64 fl[2] = { ~0ull, ~0ull };
+	expect("AMDGPU_INFO with length 128", io(fd, GPU3D_AMDGPU_INFO, &i, sizeof(i)), B_BAD_VALUE);
+	memset(&ai, 0, sizeof(ai));
+	ai.return_pointer = (addr_t)fl;
+	ai.return_size = sizeof(fl);
+	ai.query = 0x16;	/* DEV_INFO: step 11 */
+	expect("AMDGPU_INFO DEV_INFO (step 11)", io(fd, GPU3D_AMDGPU_INFO, &ai, sizeof(ai)), B_UNSUPPORTED);
+	ai.query = 0x23;
+	ai.param[1] = 1;
+	expect("AMDGPU_INFO GPUVM_FAULT with a param set", io(fd, GPU3D_AMDGPU_INFO, &ai, sizeof(ai)), B_BAD_VALUE);
+	ai.param[1] = 0;
+	ai.reserved[3] = 1;
+	expect("AMDGPU_INFO GPUVM_FAULT with reserved set", io(fd, GPU3D_AMDGPU_INFO, &ai, sizeof(ai)), B_BAD_VALUE);
+	ai.reserved[3] = 0;
+	ai.return_pointer = 16;
+	expect("AMDGPU_INFO GPUVM_FAULT to a bad address", io(fd, GPU3D_AMDGPU_INFO, &ai, sizeof(ai)), B_BAD_ADDRESS);
+	ai.return_pointer = (addr_t)fl;
+	expect("AMDGPU_INFO GPUVM_FAULT (step 9)", io(fd, GPU3D_AMDGPU_INFO, &ai, sizeof(ai)), B_OK);
+	expect("GPUVM_FAULT of a client that never faulted: addr 0, status 0, vmhub 0 (GFX)", fl[0] == 0 && fl[1] == 0
+		? B_OK : B_ERROR, B_OK);
 	expect("second file: CONTEXT_CREATE before its CLIENT_INIT", io(fd2, GPU3D_CONTEXT_CREATE, &cc,
 		sizeof(cc)), B_NO_INIT);
 	expect("CLIENT_INIT (client 2, same team)", init(fd2, &id2), B_OK);
@@ -1395,6 +1417,25 @@ cmd_vm_iso(void)
 	return sBad != 0;
 }
 
+/* AMDGPU_INFO_GPUVM_FAULT (struct drm_amdgpu_info_gpuvm_fault: addr, status, vmhub) of the client, size
+ * bytes of it (the rest of f stays 0xff) */
+struct gpuvm_fault {
+	uint64 addr;
+	uint32 status, vmhub;
+};
+
+static status_t
+gpuvm_fault(int fd, struct gpuvm_fault* f, uint32 size)
+{
+	struct gpu3d_amdgpu_info a;
+	memset(&a, 0, sizeof(a));
+	memset(f, 0xff, sizeof(*f));
+	a.return_pointer = (addr_t)f;
+	a.return_size = size;
+	a.query = 0x23;
+	return io(fd, GPU3D_AMDGPU_INFO, &a, sizeof(a));
+}
+
 /* vm-fault: exit test 3: a write to an unmapped VA faults with the client's VMID and the address, the
  * client is marked, the next job on the engine runs; an unmapped (formerly valid) VA faults too, so the
  * TLB flush after VA_OP took effect */
@@ -1432,6 +1473,15 @@ cmd_vm_fault(void)
 		&& rep && strstr(l, who) != NULL, "write to unmapped VA 0x%llx: the job retired, the fault names VMID %u"
 		" (the client's %u), address 0x%llx, write; the client is marked FAULTED", (unsigned long long)U, r.fvmid,
 		r.vmid, r.faddr);
+	/* step 9: AMDGPU_INFO_GPUVM_FAULT from the latched fault (status: VMID in 23:20, RW bit 18) */
+	struct gpuvm_fault gf, g8, gd;
+	status_t gs = gpuvm_fault(c.fd, &gf, sizeof(gf)), g8s = gpuvm_fault(c.fd, &g8, 8);
+	status_t gds = gpuvm_fault(d.fd, &gd, sizeof(gd));
+	check(gs == B_OK && gf.addr == U && gf.status != 0 && (gf.status >> 20 & 0xf) == r.vmid && (gf.status >> 18 & 1)
+		&& gf.vmhub == 0 && g8s == B_OK && g8.addr == U && g8.status == ~0u && gds == B_OK && gd.addr == 0
+		&& gd.status == 0 && gd.vmhub == 0, "AMDGPU_INFO_GPUVM_FAULT: addr 0x%llx status 0x%08x (VMID %u, write) vmhub"
+		" %u (GFX); return_size 8 copies the address only; the other client's is all 0 (%s)",
+		(unsigned long long)gf.addr, gf.status, gf.status >> 20 & 0xf, gf.vmhub, strerror(gds));
 	n = ib_write(ib + 0x100 / 4, Y, &good, 1);
 	vm_run(c.id, X + 0x100, n, &r);
 	check(r.st == B_OK && strstr(r.line, "fault: none") != NULL && s[0] == good, "the next job on the engine"
@@ -1633,6 +1683,7 @@ static const struct hcase kHostile[] = {
  * (step 7) when the client's SUBMIT path is asked for */
 static int sHostileSubmit;
 static status_t submit_ib(int fd, uint64 va, uint32 n, int32 sig, uint64 point, int64 wait_ns);
+static status_t ctx_state(int fd, int32 h, struct gpu3d_context_query_state* q);
 
 struct hctx {
 	struct cl c;
@@ -1825,6 +1876,7 @@ cmd_hostile(const char* which)
 	}
 	long priv0 = ih_ivs(0x14, 0xb8), inst0 = ih_ivs(0x14, 0xb9);
 	bool stop = false;
+	int hostileResets = 0;
 	for (int i = first; i <= last; i++) {
 		const struct hcase* k = &kHostile[i];
 		struct hctx h;
@@ -1850,8 +1902,15 @@ cmd_hostile(const char* which)
 		struct vmrun r = { 0 };
 		if (sHostileSubmit) {
 			__sync_synchronize();
-			st = submit_ib(h.c.fd, H_IB, n, 0, 0, 2500000000ll);
-			printf("     SUBMIT + FENCE_WAIT (2.5 s): %s\n", strerror(st));
+			/* step 9: a job that hangs is reset (L1) after 2 s; its point then signals, its context is LOST|GUILTY */
+			st = submit_ib(h.c.fd, H_IB, n, 0, 0, 6000000000ll);
+			struct gpu3d_context_query_state q;
+			bool reset = st == B_OK && ctx_state(h.c.fd, 0, &q) == B_OK && (q.flags & GPU3D_CTX_GUILTY) != 0;
+			printf("     SUBMIT + FENCE_WAIT (6 s): %s%s", strerror(st), reset ? "; the job HUNG and was reset (L1):" : "\n");
+			if (reset)
+				printf(" context 0x%x (LOST|GUILTY|RESET), reset_count %u; the next case runs without a reboot\n",
+					q.flags, q.reset_count);
+			hostileResets += reset;
 		} else {
 			vm_run(h.c.id, H_IB, n, &r);
 			st = r.st;
@@ -1909,6 +1968,20 @@ cmd_hostile(const char* which)
 	if (stop)
 		printf("hostile: STOP: a privileged register write from a user IB took effect (U1): the model needs IB"
 			" parsing\n");
+	if (sHostileSubmit) {	/* the ring after the resets: a fresh client's job runs */
+		struct hctx h;
+		const uint32 pat = 0x9a11ce;
+		bool ok = hostile_setup(&h);
+		status_t w = B_ERROR;
+		if (ok) {
+			__sync_synchronize();
+			w = submit_ib(h.c.fd, H_IB, ib_write(h.ib, H_RES, &pat, 1), 0, 0, 1000000000ll);
+		}
+		check(ok && w == B_OK && h.res[0] == pat, "after %d hung job(s) reset by L1 a new client's SUBMIT completes"
+			" (target 0x%08x)", hostileResets, ok ? h.res[0] : 0);
+		if (ok)
+			close(h.c.fd);
+	}
 	printf("hostile: %s\n", sBad == 0 ? "PASS" : "FAIL");
 	return sBad != 0;
 }
@@ -2373,125 +2446,6 @@ client_rep(uint32 id, struct crep* r)
 			r->nr++;
 	}
 	return true;
-}
-
-/* hang-child: a client of its own team submits an infinite WAIT_REG_MEM, sees it time out (LOST) and
- * exits with the job still on the ring; exit status: its client id (0: setup failed) */
-static int
-cmd_hang_child(void)
-{
-	struct sc s;
-	if (!sc_open(&s))
-		return 0;
-	/* WAIT_REG_MEM, memory, function equal, on a dword of its own target BO that never becomes 0xfeedf00d */
-	uint32 n = 0;
-	s.t[0x100] = 0;
-	s.ib[n++] = PKT3(0x3c, 5);
-	s.ib[n++] = 3 | 1u << 4;
-	s.ib[n++] = (uint32)(SY + 0x400);
-	s.ib[n++] = (uint32)((SY + 0x400) >> 32);
-	s.ib[n++] = 0xfeedf00d;
-	s.ib[n++] = ~0u;
-	s.ib[n++] = 4;
-	int32 bos[2] = { s.hib, s.ht };
-	struct sub u;
-	sub_init(&u, SX, n, bos, 2);
-	status_t st = sub_go(s.c.fd, &u);
-	status_t w = st == B_OK ? fwait(s.c.fd, u.s.queue_fence, u.s.point, 0, now_ns() + 3000000000ll) : st;
-	snooze(500000);	/* the scheduler's 2 s timer runs every 50 ms */
-	sub_init(&u, SX, n, bos, 2);
-	status_t again = sub_go(s.c.fd, &u);
-	printf("     child team %d, client %u: SUBMIT of the infinite WAIT_REG_MEM %s; FENCE_WAIT (3 s) %s; a second"
-		" SUBMIT %s\n", getpid(), s.c.id, strerror(st), strerror(w), strerror(again));
-	fflush(stdout);
-	return st == B_OK && w == B_TIMED_OUT && again == B_NOT_ALLOWED ? (int)s.c.id : 0;
-}
-
-static bool
-overlap(const struct crep* a, const struct crep* b)
-{
-	for (int i = 0; i < a->nr; i++)
-		for (int k = 0; k < b->nr; k++)
-			if (a->lo[i] <= b->hi[k] && b->lo[k] <= a->hi[i])
-				return true;
-	return false;
-}
-
-/*
- * hang: the 2 s timeout and the quarantine (the MANDATORY step-6 fix). A child team's job hangs (an
- * infinite WAIT_REG_MEM); it is marked LOST, the ring refuses jobs; the child exits; its client stays a
- * zombie holding its VMID (stuck), page tables and BOs; a new client's tables, heap pages and VMID are
- * not those; SUBMIT, a kernel job and gpu3d-ring are refused. The box needs a reboot afterwards.
- */
-static int
-cmd_hang(void)
-{
-	struct stats s0, s1, s2;
-	struct jstats j0, j1;
-	unsigned t0, b0, t1, b1, t2, b2;
-	int f;
-	if (!stats(&s0) || !vm_stats(&t0, &b0, &f) || !job_stats(&j0)) {
-		printf("FAIL counters\n");
-		return 1;
-	}
-	if (strcmp(j0.ring, "ok") != 0) {
-		printf("FAIL the ring is already hung (reboot first)\n");
-		return 1;
-	}
-	fflush(stdout);
-	const char* args[] = { sSelf, "hang-child", sNode, NULL };
-	extern char** environ;
-	thread_id t = load_image(3, args, (const char**)environ);
-	status_t id = 0;
-	if (t >= 0) {
-		resume_thread(t);
-		wait_for_thread(t, &id);
-	}
-	check(t >= 0 && id > 0, "child team: its job timed out (FENCE_WAIT 3 s: B_TIMED_OUT), the next SUBMIT was"
-		" B_NOT_ALLOWED (the ring refuses jobs); the team exited (client %d)", (int)id);
-	char l[400];
-	if (report_line("gpu3d: client ", l, sizeof(l)) && strstr(l, "TIMED OUT") != NULL)
-		printf("     %s\n", l);
-	if (report_line("gpu3d: gfx ring 0 HUNG", l, sizeof(l)))
-		printf("     %s\n", l);
-	struct crep a, b;
-	bool ra = id > 0 && client_rep((uint32)id, &a);
-	printf("     %s\n", ra ? a.head : "(no gpu3d-client report)");
-	check(ra && a.zombie && a.stuck && a.vmid >= 1 && a.tables > 0 && a.nr >= 1, "the exited client %d is a zombie:"
-		" VMID %u STUCK, %u page tables (root PA 0x%llx), %d device BO(s) still mapped (heap pages 0x%llx-0x%llx)",
-		(int)id, a.vmid, a.tables, a.root, a.nr, a.nr > 0 ? a.lo[0] : 0, a.nr > 0 ? a.hi[0] : 0);
-	bool got = stats(&s1) && vm_stats(&t1, &b1, &f) && job_stats(&j1);
-	check(got && j1.timeouts == j0.timeouts + 1 && strcmp(j1.ring, "HUNG") == 0 && j1.zombies == j0.zombies + 1
-		&& t1 >= t0 + a.tables && s1.used > s0.used, "counters: timeouts %u -> %u, ring %s, zombies %u, page tables"
-		" %u -> %u, heap pages %u -> %u (the zombie's stay in use)", j0.timeouts, j1.timeouts, j1.ring, j1.zombies,
-		t0, t1, s0.used, s1.used);
-	/* a new client allocates while the zombie holds its memory */
-	struct sc c;
-	bool ok = sc_open(&c);
-	ok = ok && client_rep(c.c.id, &b);
-	printf("     %s\n", ok ? b.head : "(no report)");
-	got = stats(&s2) && vm_stats(&t2, &b2, &f);
-	check(ok && !overlap(&a, &b) && b.root != a.root && b.nr >= 1 && b.vmid == 0 && t2 == t1 + b.tables
-		&& s2.used >= s1.used + 16, "a new client %u gets other memory: its device BO heap pages 0x%llx-0x%llx do not"
-		" overlap the zombie's, its root table 0x%llx is not the zombie's 0x%llx, page tables %u -> %u (+%u, the"
-		" zombie's kept), no VMID", c.c.id, b.nr > 0 ? b.lo[0] : 0, b.nr > 0 ? b.hi[0] : 0, b.root, a.root, t1, t2,
-		b.tables);
-	const uint32 pat = 1;
-	uint32 n = ib_write(c.ib, SY, &pat, 1);
-	int32 bos[2] = { c.hib, c.ht };
-	struct sub u;
-	sub_init(&u, SX, n, bos, 2);
-	expect("a new client's SUBMIT while the hung job is unretired", sub_go(c.c.fd, &u), B_NOT_ALLOWED);
-	expect("a kernel job (gpu3d-bo) on the hung ring", dev_cmd("gpu3d-bo %u %d 1", c.c.id, c.hib), B_NOT_ALLOWED);
-	expect("gpu3d-ring on the hung ring", dev_cmd("gpu3d-ring 10"), B_NO_INIT);
-	struct crep a2;
-	ra = client_rep((uint32)id, &a2);
-	check(ra && a2.zombie && a2.stuck && a2.vmid == a.vmid && a2.tables == a.tables && a2.root == a.root,
-		"the zombie is unchanged after the new client's allocations: VMID %u STUCK, %u tables, root 0x%llx", a2.vmid,
-		a2.tables, a2.root);
-	close(c.c.fd);
-	printf("hang: %s (the ring stays hung until a reboot)\n", sBad == 0 ? "PASS" : "FAIL");
-	return sBad != 0;
 }
 
 /* SH_MEM_CONFIG and SH_MEM_BASES of VMID v from a gpu3d-banks snapshot */
@@ -3049,6 +3003,244 @@ cmd_cap_map(void)
 	return sBad != 0;
 }
 
+/* ---- step 9: hang recovery (L1), the hang matrix, kill -9 mid-job ---- */
+
+/* an infinite WAIT_REG_MEM at ib (memory, function equal, on the dword at SY + 0x400 of the target t, which
+ * never becomes 0xfeedf00d); its dword count */
+static uint32
+ib_hang(volatile uint32* ib, volatile uint32* t)
+{
+	uint32 n = 0;
+	t[0x100] = 0;
+	ib[n++] = PKT3(0x3c, 5);
+	ib[n++] = 3 | 1u << 4;
+	ib[n++] = (uint32)(SY + 0x400);
+	ib[n++] = (uint32)((SY + 0x400) >> 32);
+	ib[n++] = 0xfeedf00d;
+	ib[n++] = ~0u;
+	ib[n++] = 4;
+	return n;
+}
+
+/* the L1 counters of the gpu3d line and the retrace poller's missed frames (the line after it) */
+static bool
+reset_stats(unsigned* resets, unsigned* failed, int* missed)
+{
+	char l[800];
+	const char* p;
+	for (int i = 0; i < 5; i++)	/* as leak_get */
+		if (dev_cmd("gpu3d") == B_OK && report_line("gpu3d: clients", l, sizeof(l))
+			&& (p = strstr(l, "; L1 resets ")) != NULL && sscanf(p, "; L1 resets %u, failed %u", resets, failed) == 2
+			&& report_line("gpu3d: retrace poller missed ", l, sizeof(l))
+			&& sscanf(l, "gpu3d: retrace poller missed %d", missed) == 1)
+			return true;
+	return false;
+}
+
+/* the scheduler's emitted-job count reached n (bounded 1 s) */
+static bool
+emitted_at_least(unsigned n)
+{
+	struct jstats j;
+	for (int i = 0; i < 100; i++) {
+		if (job_stats(&j) && j.emitted >= n)
+			return true;
+		snooze(10000);
+	}
+	return false;
+}
+
+#define CTX_GUILTY_RESET	(GPU3D_CTX_LOST | GPU3D_CTX_GUILTY | GPU3D_CTX_RESET)
+#define CTX_INNOCENT_RESET	(GPU3D_CTX_LOST | GPU3D_CTX_INNOCENT | GPU3D_CTX_RESET)
+
+/*
+ * hang-matrix <n> (docs/3D-KERNEL-INTERFACE.md 6.4, step 9): n times, three fresh clients. A submits an
+ * infinite WAIT_REG_MEM that signals A's exported timeline; C queues a job waiting on that point (not on
+ * the ring at the hang); B's unrelated job is emitted behind A's. Within about 2 s A's point signals (the
+ * reset), A is LOST|GUILTY|RESET with reset_count 1 and its next SUBMIT is B_CANCELED; B is
+ * LOST|INNOCENT|RESET and its job never ran; C's queued job and a new one run (C unaffected); one more L1
+ * reset, none failed; the display's retrace poller missed no frame. Then no leak.
+ */
+static int
+cmd_hang_matrix(long n)
+{
+	struct leak l0, l1;
+	unsigned r0, f0, rb, fb, ra, fa;
+	int m0, mb, ma;
+	if (n < 1 || !leak_get(&l0) || !reset_stats(&r0, &f0, &m0) || strcmp(l0.j.ring, "ok") != 0) {
+		printf("FAIL counters, n < 1, or the ring is not ok (%s)\n", l0.j.ring);
+		return 1;
+	}
+	long good = 0;
+	long long tmin = 1ll << 62, tmax = 0, umax = 0;
+	int missed = 0;
+	for (long k = 0; k < n; k++) {
+		dev_cmd("clear");	/* the report holds 512 KiB */
+		struct sc A, B, C;
+		int32 tla = 0, tlc = 0;
+		uint64 tok = 0;
+		bool setup = sc_open(&A) && sc_open(&B) && sc_open(&C) && (tla = fcreate(A.c.fd, GPU3D_FENCE_TIMELINE, 0)) > 0
+			&& fexport(A.c.fd, tla, &tok) == B_OK && (tlc = fimport(C.c.fd, tok)) > 0 && reset_stats(&rb, &fb, &mb);
+		if (!setup) {
+			printf("FAIL iteration %ld: clients, BOs, timeline or counters\n", k);
+			sBad++;
+			break;
+		}
+		int32 ba[2] = { A.hib, A.ht }, bb[2] = { B.hib, B.ht }, bc[2] = { C.hib, C.ht };
+		uint32 vb = 0xb0000000u | (uint32)k, v1 = 0xc1000000u | (uint32)k, v2 = 0xc2000000u | (uint32)k;
+		B.t[0] = C.t[0] = C.t[1] = 0;
+		struct sub ua, ub, uc1, uc2, ua2;
+		sub_init(&ua, SX, ib_hang(A.ib, A.t), ba, 2);
+		sub_signal(&ua, tla, 1);
+		bigtime_t t0 = system_time();
+		status_t sa = sub_go(A.c.fd, &ua);
+		bool ea = sa == B_OK && emitted_at_least(1);
+		sub_init(&uc1, SX, ib_write(C.ib, SY, &v1, 1), bc, 2);
+		sub_wait(&uc1, tlc, 1, 0);
+		status_t sc1 = sub_go(C.c.fd, &uc1);
+		sub_init(&ub, SX, ib_write(B.ib, SY, &vb, 1), bb, 2);
+		status_t sb = sub_go(B.c.fd, &ub);
+		bool eb = sb == B_OK && emitted_at_least(2);
+		status_t wa = fwait(A.c.fd, ua.s.queue_fence, ua.s.point, 0, now_ns() + 5000000000ll);
+		long long dt = (system_time() - t0) / 1000;
+		status_t wb = fwait(B.c.fd, ub.s.queue_fence, ub.s.point, 0, now_ns() + 1000000000ll);
+		status_t wc1 = fwait(C.c.fd, uc1.s.queue_fence, uc1.s.point, 0, now_ns() + 1000000000ll);
+		sub_init(&uc2, SX + 64, ib_write(C.ib + 16, SY + 4, &v2, 1), bc, 2);
+		status_t wc2 = sub_go(C.c.fd, &uc2);
+		if (wc2 == B_OK)
+			wc2 = fwait(C.c.fd, uc2.s.queue_fence, uc2.s.point, 0, now_ns() + 1000000000ll);
+		sub_init(&ua2, SX + 64, ib_write(A.ib + 16, SY, &vb, 1), ba, 2);
+		status_t again = sub_go(A.c.fd, &ua2);
+		struct gpu3d_context_query_state qa, qb, qc;
+		bool q = ctx_state(A.c.fd, 0, &qa) == B_OK && ctx_state(B.c.fd, 0, &qb) == B_OK && ctx_state(C.c.fd, 0, &qc) == B_OK;
+		bool rs = reset_stats(&ra, &fa, &ma);
+		char l[300];
+		long long us = -1;
+		if (report_line("L1.reset: PASS", l, sizeof(l)))
+			sscanf(l, "L1.reset: PASS, gfx ring 0 takes jobs again after %lld us", &us);
+		bool ok = setup && ea && sc1 == B_OK && eb && wa == B_OK && dt < 3000 && q && qa.flags == CTX_GUILTY_RESET
+			&& qa.reset_count == 1 && again == B_CANCELED && wb == B_OK && qb.flags == CTX_INNOCENT_RESET
+			&& qb.reset_count == 1 && B.t[0] != vb && wc1 == B_OK && C.t[0] == v1 && wc2 == B_OK && C.t[1] == v2
+			&& qc.flags == 0 && qc.reset_count == 0 && rs && ra == rb + 1 && fa == fb && ma == mb;
+		printf("%s hang-matrix %ld: A 0x%x (reset_count %u) after %lld ms, next SUBMIT %s; B 0x%x (reset_count %u, emitted"
+			" %s, its target 0x%08x); C 0x%x: queued job 0x%08x (%s), new job 0x%08x (%s); L1 resets %u -> %u (failed %u),"
+			" reset %lld us; retrace missed %d\n", ok ? "ok  " : "FAIL", k, qa.flags, qa.reset_count, dt, strerror(again),
+			qb.flags, qb.reset_count, eb ? "yes" : "NO", B.t[0], qc.flags, C.t[0], strerror(wc1), C.t[1], strerror(wc2), rb,
+			ra, fa - fb, us, ma - mb);
+		fflush(stdout);
+		good += ok;
+		missed += ma - mb;
+		tmin = dt < tmin ? dt : tmin;
+		tmax = dt > tmax ? dt : tmax;
+		umax = us > umax ? us : umax;
+		close(A.c.fd);
+		close(B.c.fd);
+		close(C.c.fd);
+		if (fa != fb)	/* L3: 3D is dead until reboot */
+			break;
+	}
+	snooze(100000);	/* the zombies' teardown (the scheduler) and the last frees */
+	bool got = leak_get(&l1) && reset_stats(&ra, &fa, &ma);
+	check(good == n, "hang-matrix: %ld of %ld iterations: A LOST|GUILTY|RESET after %lld..%lld ms, B LOST|INNOCENT|RESET,"
+		" C's queued and new jobs done, A's next SUBMIT B_CANCELED; longest reset %lld us", good, n, tmin, tmax, umax);
+	check(got && ra - r0 == (unsigned)n && fa == f0 && l1.j.timeouts - l0.j.timeouts == (unsigned)n && strcmp(l1.j.ring, "ok")
+		== 0, "L1 resets %u -> %u (failed %u), timeouts +%u, ring %s", r0, ra, fa - f0, l1.j.timeouts - l0.j.timeouts,
+		l1.j.ring);
+	check(got && missed == 0 && ma == m0, "display: the retrace poller missed %d frames over the matrix (%d -> %d)", missed,
+		m0, ma);
+	leak_check("hang-matrix", &l0, &l1);
+	printf("hang-matrix: %s\n", sBad == 0 ? "PASS" : "FAIL");
+	return sBad != 0;
+}
+
+/* hang-child: a client of its own team submits an infinite WAIT_REG_MEM and waits to be killed */
+static int
+cmd_hang_child(void)
+{
+	struct sc s;
+	if (!sc_open(&s))
+		return 1;
+	int32 bos[2] = { s.hib, s.ht };
+	struct sub u;
+	sub_init(&u, SX, ib_hang(s.ib, s.t), bos, 2);
+	status_t st = sub_go(s.c.fd, &u);
+	printf("     child team %d, client %u: SUBMIT of an infinite WAIT_REG_MEM: %s; waiting for SIGKILL\n", getpid(),
+		s.c.id, strerror(st));
+	fflush(stdout);
+	if (st != B_OK)
+		return 1;
+	for (;;)
+		snooze(1000000);
+}
+
+/*
+ * hang-kill (spec 6.4 "client exit with jobs in flight"): a child team's job is on the ring (hung) when the
+ * team is killed (SIGKILL); its client stays a zombie until the 2 s timer's L1 reset ends the job, then the
+ * scheduler tears it down; a new client's job runs; no leak.
+ */
+static int
+cmd_hang_kill(void)
+{
+	struct leak l0, l1;
+	struct jstats j;
+	unsigned r0, f0, r1 = 0, f1 = 0;
+	int m0, m1 = 0;
+	if (!leak_get(&l0) || !reset_stats(&r0, &f0, &m0) || strcmp(l0.j.ring, "ok") != 0) {
+		printf("FAIL counters, or the ring is not ok\n");
+		return 1;
+	}
+	fflush(stdout);
+	const char* args[] = { sSelf, "hang-child", sNode, NULL };
+	extern char** environ;
+	thread_id t = load_image(3, args, (const char**)environ);
+	if (t < 0) {
+		printf("FAIL load_image: %s\n", strerror(t));
+		return 1;
+	}
+	resume_thread(t);
+	bool on = emitted_at_least(1);
+	snooze(300000);	/* mid-job: the job is running (stuck) on the ring */
+	bigtime_t t0 = system_time();
+	status_t rc = 0;
+	kill(t, SIGKILL);
+	wait_for_thread(t, &rc);
+	bool zombie = false;
+	for (int i = 0; i < 50 && !zombie; i++) {
+		zombie = job_stats(&j) && j.zombies == l0.j.zombies + 1;
+		if (!zombie)
+			snooze(10000);
+	}
+	check(on && zombie, "the child's job was on the ring (emitted) when it was killed; its client is a zombie (zombies"
+		" %u, emitted %u)", j.zombies, j.emitted);
+	bool gone = false;
+	for (int i = 0; i < 80 && !gone; i++) {
+		snooze(100000);
+		gone = job_stats(&j) && j.zombies == l0.j.zombies && j.emitted == 0 && reset_stats(&r1, &f1, &m1) && r1 == r0 + 1;
+	}
+	check(gone && f1 == f0, "the L1 reset ended the job %lld ms after the kill and the zombie was torn down (resets %u -> %u,"
+		" failed %u, zombies %u)", (long long)(system_time() - t0) / 1000, r0, r1, f1 - f0, j.zombies);
+	struct sc s;
+	const uint32 pat = 0xa11fe;
+	bool ok = sc_open(&s);
+	status_t w = B_ERROR;
+	if (ok) {
+		int32 bos[2] = { s.hib, s.ht };
+		struct sub u;
+		sub_init(&u, SX, ib_write(s.ib, SY, &pat, 1), bos, 2);
+		w = sub_go(s.c.fd, &u);
+		w = w == B_OK ? fwait(s.c.fd, u.s.queue_fence, u.s.point, 0, now_ns() + 1000000000ll) : w;
+		check(w == B_OK && s.t[0] == pat, "the engine is alive: a new client's job ran (0x%08x)", s.t[0]);
+		close(s.c.fd);
+	} else
+		check(false, "a new client after the kill");
+	snooze(100000);
+	bool got = leak_get(&l1) && reset_stats(&r1, &f1, &m1);
+	check(got && m1 == m0, "display: the retrace poller missed %d frames", m1 - m0);
+	leak_check("hang-kill", &l0, &l1);
+	printf("hang-kill: %s\n", sBad == 0 ? "PASS" : "FAIL");
+	return sBad != 0;
+}
+
 /*
  * soak <seconds> [clients [depth]]: the step 8 exit test. clients teams (load_image) each run soak-child: a
  * second context, a batch of depth WRITE_DATA jobs alternating between the two contexts (user fence chunk,
@@ -3080,145 +3272,164 @@ static int
 cmd_soak_child(int idx, int nclients, long seconds, int depth, long tag)
 {
 	char path[128], tmp[128];
-	struct cl c;
-	long jobs = 0, batches = 0, errors = 0, chains = 0, reallocs = 0, intr = 0;
-	bigtime_t maxlat = 0;
+	long jobs = 0, batches = 0, errors = 0, chains = 0, reallocs = 0, intr = 0, lost = 0;
+	bigtime_t maxlat = 0, end = system_time() + seconds * 1000000ll;
+	uint32 cid = 0;
 #define SERR(...) do { if (errors++ < 10) { printf("soak-child %d: ", idx); printf(__VA_ARGS__); printf("\n"); \
 	fflush(stdout); } } while (0)
-	if (!cl_open(&c))
-		return 10;
-	int32 hib, ht, hu, c1, q[2], out, nb = 0;
-	volatile uint32* ib = soak_bo(c.fd, GPU3D_DOMAIN_DEVICE, 65536, SX, RWX, &hib);
-	volatile uint32* t = soak_bo(c.fd, GPU3D_DOMAIN_SYSTEM, 4096, SY, RW, &ht);
-	volatile uint32* uf = vm_bo(c.fd, GPU3D_DOMAIN_SYSTEM, 4096, &hu);
-	uint64 tok;
-	if (ib == NULL || t == NULL || uf == NULL || ctx_new(c.fd, GPU3D_PRIORITY_NORMAL, &c1) != B_OK
-		|| ctx_fence(c.fd, 0, GPU3D_ENGINE_GFX, 0, &q[0], NULL) != B_OK
-		|| ctx_fence(c.fd, c1, GPU3D_ENGINE_GFX, 0, &q[1], NULL) != B_OK
-		|| (out = fcreate(c.fd, GPU3D_FENCE_TIMELINE, 0)) <= 0 || fexport(c.fd, out, &tok) != B_OK)
-		return 11;
-	soak_path(tmp, sizeof(tmp), tag, idx, "tmp");
-	soak_path(path, sizeof(path), tag, idx, "tok");
-	FILE* f = fopen(tmp, "w");
-	if (f == NULL)
-		return 12;
-	fprintf(f, "%llx\n", (unsigned long long)tok);
-	fclose(f);
-	rename(tmp, path);
-	soak_path(path, sizeof(path), tag, (idx + nclients - 1) % nclients, "tok");
-	for (int i = 0; i < 300 && nb <= 0; i++) {	/* the previous client's timeline, up to 30 s */
-		unsigned long long nt;
-		f = fopen(path, "r");
-		if (f != NULL && fscanf(f, "%llx", &nt) == 1)
-			nb = fimport(c.fd, nt);
-		if (f != NULL)
-			fclose(f);
+	/* step 9: a reset while a job of this client is on the ring (another client's hang) leaves its contexts
+	 * LOST|INNOCENT: as an application would, it opens a new client and goes on; GUILTY is an error */
+	for (bool reopen = true; reopen; ) {
+		reopen = false;
+		struct cl c;
+		if (!cl_open(&c))
+			return 10;
+		cid = c.id;
+		int32 hib, ht, hu, c1, q[2], out, nb = 0;
+		volatile uint32* ib = soak_bo(c.fd, GPU3D_DOMAIN_DEVICE, 65536, SX, RWX, &hib);
+		volatile uint32* t = soak_bo(c.fd, GPU3D_DOMAIN_SYSTEM, 4096, SY, RW, &ht);
+		volatile uint32* uf = vm_bo(c.fd, GPU3D_DOMAIN_SYSTEM, 4096, &hu);
+		uint64 tok;
+		if (ib == NULL || t == NULL || uf == NULL || ctx_new(c.fd, GPU3D_PRIORITY_NORMAL, &c1) != B_OK
+			|| ctx_fence(c.fd, 0, GPU3D_ENGINE_GFX, 0, &q[0], NULL) != B_OK
+			|| ctx_fence(c.fd, c1, GPU3D_ENGINE_GFX, 0, &q[1], NULL) != B_OK
+			|| (out = fcreate(c.fd, GPU3D_FENCE_TIMELINE, 0)) <= 0 || fexport(c.fd, out, &tok) != B_OK)
+			return 11;
+		soak_path(tmp, sizeof(tmp), tag, idx, "tmp");
+		soak_path(path, sizeof(path), tag, idx, "tok");
+		FILE* f = fopen(tmp, "w");
+		if (f == NULL)
+			return 12;
+		fprintf(f, "%llx\n", (unsigned long long)tok);
+		fclose(f);
+		rename(tmp, path);
+		soak_path(path, sizeof(path), tag, (idx + nclients - 1) % nclients, "tok");
+		for (int i = 0; i < 300 && nb <= 0; i++) {	/* the previous client's timeline, up to 30 s */
+			unsigned long long nt;
+			f = fopen(path, "r");
+			if (f != NULL && fscanf(f, "%llx", &nt) == 1)
+				nb = fimport(c.fd, nt);
+			if (f != NULL)
+				fclose(f);
+			if (nb <= 0)
+				snooze(100000);
+		}
 		if (nb <= 0)
-			snooze(100000);
-	}
-	if (nb <= 0)
-		return 13;
-	uint64 outp = 0, last[2] = { 0, 0 };
-	struct sub u;
-	bigtime_t end = system_time() + seconds * 1000000ll;
-	for (uint32 dom = 0; system_time() < end; batches++) {
-		if (batches > 0 && batches % 64 == 0) {	/* free / realloc the target, the other domain */
-			int32 nh;
-			dom ^= 1;
-			bool ok = va_op(c.fd, GPU3D_AMDGPU_VA_UNMAP, ht, SY, 0, 4096, 0) == B_OK && bo_close(c.fd, ht) == B_OK;
-			t = ok ? soak_bo(c.fd, dom ? GPU3D_DOMAIN_DEVICE : GPU3D_DOMAIN_SYSTEM, 4096, SY, RW, &nh) : NULL;
-			if (t == NULL || !all_zero(t, 4096)) {
-				SERR("batch %ld: target realloc failed or not zero", batches);
-				break;
-			}
-			ht = nh;
-			reallocs++;
-			if (batches % 256 == 0) {
-				ok = va_op(c.fd, GPU3D_AMDGPU_VA_UNMAP, hib, SX, 0, 65536, 0) == B_OK && bo_close(c.fd, hib) == B_OK;
-				ib = ok ? soak_bo(c.fd, GPU3D_DOMAIN_DEVICE, 65536, SX, RWX, &nh) : NULL;
-				if (ib == NULL) {
-					SERR("batch %ld: IB realloc failed", batches);
+			return 13;
+		uint64 outp = 0, last[2] = { 0, 0 };
+		struct sub u;
+		for (uint32 dom = 0; system_time() < end; batches++) {
+			if (batches > 0 && batches % 64 == 0) {	/* free / realloc the target, the other domain */
+				int32 nh;
+				dom ^= 1;
+				bool ok = va_op(c.fd, GPU3D_AMDGPU_VA_UNMAP, ht, SY, 0, 4096, 0) == B_OK && bo_close(c.fd, ht) == B_OK;
+				t = ok ? soak_bo(c.fd, dom ? GPU3D_DOMAIN_DEVICE : GPU3D_DOMAIN_SYSTEM, 4096, SY, RW, &nh) : NULL;
+				if (t == NULL || !all_zero(t, 4096)) {
+					SERR("batch %ld: target realloc failed or not zero", batches);
 					break;
 				}
-				hib = nh;
+				ht = nh;
 				reallocs++;
-			}
-		}
-		int32 bos[2] = { hib, ht };
-		bool used[2] = { false, false };
-		bigtime_t t0 = system_time();
-		status_t st = B_OK;
-		for (int j = 0; j < depth && st == B_OK; j++) {
-			int x = j & 1;
-			uint32 v = (uint32)(batches * 64 + j) ^ (uint32)idx << 28;
-			uint32 n = ib_write(ib + j * 8, SY + 4 * j, &v, 1);
-			sub_ctx(&u, x ? c1 : 0, SX + j * 32, n, bos, 2);
-			sub_uf(&u, hu, 8 * x);
-			sub_signal(&u, out, ++outp);
-			if (j == 0 && batches % 4 == 0) {	/* the cross-client chain: a point the previous client queued */
-				status_t qs;
-				uint64 p = fquery(c.fd, nb, GPU3D_QUERY_LAST_QUEUED, &qs);
-				if (qs == B_OK && p > 0) {
-					sub_wait(&u, nb, p, 0);
-					chains++;
+				if (batches % 256 == 0) {
+					ok = va_op(c.fd, GPU3D_AMDGPU_VA_UNMAP, hib, SX, 0, 65536, 0) == B_OK && bo_close(c.fd, hib) == B_OK;
+					ib = ok ? soak_bo(c.fd, GPU3D_DOMAIN_DEVICE, 65536, SX, RWX, &nh) : NULL;
+					if (ib == NULL) {
+						SERR("batch %ld: IB realloc failed", batches);
+						break;
+					}
+					hib = nh;
+					reallocs++;
 				}
 			}
-			while ((st = sub_go(c.fd, &u)) == B_INTERRUPTED)	/* spec 3.1: retry */
+			int32 bos[2] = { hib, ht };
+			bool used[2] = { false, false };
+			bigtime_t t0 = system_time();
+			status_t st = B_OK;
+			for (int j = 0; j < depth && st == B_OK; j++) {
+				int x = j & 1;
+				uint32 v = (uint32)(batches * 64 + j) ^ (uint32)idx << 28;
+				uint32 n = ib_write(ib + j * 8, SY + 4 * j, &v, 1);
+				sub_ctx(&u, x ? c1 : 0, SX + j * 32, n, bos, 2);
+				sub_uf(&u, hu, 8 * x);
+				sub_signal(&u, out, ++outp);
+				if (j == 0 && batches % 4 == 0) {	/* the cross-client chain: a point the previous client queued */
+					status_t qs;
+					uint64 p = fquery(c.fd, nb, GPU3D_QUERY_LAST_QUEUED, &qs);
+					if (qs == B_OK && p > 0) {
+						sub_wait(&u, nb, p, 0);
+						chains++;
+					}
+				}
+				while ((st = sub_go(c.fd, &u)) == B_INTERRUPTED)	/* spec 3.1: retry */
+					intr++;
+				if (st != B_OK && st != B_CANCELED)	/* B_CANCELED: a lost context, checked below */
+					SERR("batch %ld job %d: SUBMIT %s", batches, j, strerror(st));
+				else if (st == B_OK && (u.s.queue_fence != q[x] || u.s.point != last[x] + 1))
+					SERR("batch %ld job %d: queue fence %d point %llu, want %d %llu", batches, j, u.s.queue_fence,
+						(unsigned long long)u.s.point, q[x], (unsigned long long)last[x] + 1);
+				if (st == B_OK) {
+					last[x] = u.s.point;
+					used[x] = true;
+					jobs++;
+				}
+			}
+			if (st != B_OK && st != B_CANCELED)
+				break;
+			int32 wh[2];
+			uint64 wp[2];
+			uint32 nw = 0;
+			for (int x = 0; x < 2; x++)
+				if (used[x]) {
+					wh[nw] = q[x];
+					wp[nw++] = last[x];
+				}
+			int64 abs = now_ns() + 5000000000ll;
+			status_t ws = B_OK;
+			while (nw > 0 && (ws = fwaitn(c.fd, wh, wp, nw, GPU3D_WAIT_ALL, abs, NULL)) == B_INTERRUPTED)	/* retry */
 				intr++;
-			if (st != B_OK)
-				SERR("batch %ld job %d: SUBMIT %s", batches, j, strerror(st));
-			else if (u.s.queue_fence != q[x] || u.s.point != last[x] + 1)
-				SERR("batch %ld job %d: queue fence %d point %llu, want %d %llu", batches, j, u.s.queue_fence,
-					(unsigned long long)u.s.point, q[x], (unsigned long long)last[x] + 1);
-			if (st == B_OK) {
-				last[x] = u.s.point;
-				used[x] = true;
-				jobs++;
+			bigtime_t lat = system_time() - t0;
+			maxlat = lat > maxlat ? lat : maxlat;
+			struct gpu3d_context_query_state s0, s1;
+			uint32 fl = ctx_state(c.fd, 0, &s0) == B_OK && ctx_state(c.fd, c1, &s1) == B_OK ? s0.flags | s1.flags : 0;
+			if ((fl & GPU3D_CTX_LOST) != 0) {	/* the batch's jobs did not all run: not verified */
+				if ((fl & GPU3D_CTX_GUILTY) != 0 || (fl & GPU3D_CTX_INNOCENT) == 0)
+					SERR("batch %ld: context lost, state 0x%x (not INNOCENT)", batches, fl);
+				else {
+					lost++;
+					reopen = true;
+				}
+				break;
+			}
+			if (st != B_OK || ws != B_OK) {
+				SERR("batch %ld: SUBMIT %s, FENCE_WAIT %s", batches, strerror(st), strerror(ws));
+				break;
+			}
+			for (int j = 0; j < depth; j++) {
+				uint32 v = (uint32)(batches * 64 + j) ^ (uint32)idx << 28;
+				if (t[j] != v)
+					SERR("batch %ld slot %d: 0x%08x, want 0x%08x", batches, j, t[j], v);
+			}
+			for (int x = 0; x < 2; x++) {
+				uint64 got = uf[2 * x] | (uint64)uf[2 * x + 1] << 32;
+				if (used[x] && got != last[x])
+					SERR("batch %ld context %d: user fence %llu, want %llu", batches, x, (unsigned long long)got,
+						(unsigned long long)last[x]);
 			}
 		}
-		if (st != B_OK)
-			break;
-		int32 wh[2];
-		uint64 wp[2];
-		uint32 nw = 0;
-		for (int x = 0; x < 2; x++)
-			if (used[x]) {
-				wh[nw] = q[x];
-				wp[nw++] = last[x];
-			}
-		int64 abs = now_ns() + 5000000000ll;
-		while ((st = fwaitn(c.fd, wh, wp, nw, GPU3D_WAIT_ALL, abs, NULL)) == B_INTERRUPTED)	/* spec 3.1: retry */
-			intr++;
-		bigtime_t lat = system_time() - t0;
-		maxlat = lat > maxlat ? lat : maxlat;
-		if (st != B_OK) {
-			SERR("batch %ld: FENCE_WAIT %s", batches, strerror(st));
-			break;
-		}
-		for (int j = 0; j < depth; j++) {
-			uint32 v = (uint32)(batches * 64 + j) ^ (uint32)idx << 28;
-			if (t[j] != v)
-				SERR("batch %ld slot %d: 0x%08x, want 0x%08x", batches, j, t[j], v);
-		}
-		for (int x = 0; x < 2; x++) {
-			uint64 got = uf[2 * x] | (uint64)uf[2 * x + 1] << 32;
-			if (used[x] && got != last[x])
-				SERR("batch %ld context %d: user fence %llu, want %llu", batches, x, (unsigned long long)got,
-					(unsigned long long)last[x]);
-		}
+		struct gpu3d_context_query_state qs0, qs1;
+		if (!reopen && (ctx_state(c.fd, 0, &qs0) != B_OK || ctx_state(c.fd, c1, &qs1) != B_OK || qs0.flags != 0
+			|| qs1.flags != 0))
+			SERR("context state 0x%x / 0x%x at the end", qs0.flags, qs1.flags);
+		ctx_del(c.fd, c1);
+		close(c.fd);
 	}
-	struct gpu3d_context_query_state qs0, qs1;
-	if (ctx_state(c.fd, 0, &qs0) != B_OK || ctx_state(c.fd, c1, &qs1) != B_OK || qs0.flags != 0 || qs1.flags != 0)
-		SERR("context state 0x%x / 0x%x at the end", qs0.flags, qs1.flags);
-	ctx_del(c.fd, c1);
-	close(c.fd);
 	soak_path(path, sizeof(path), tag, idx, "res");
 	soak_path(tmp, sizeof(tmp), tag, idx, "tmp");
-	f = fopen(tmp, "w");
+	FILE* f = fopen(tmp, "w");
 	if (f == NULL)
 		return 14;
-	fprintf(f, "%ld %ld %ld %lld %ld %ld %u %ld\n", jobs, batches, errors, (long long)maxlat, chains, reallocs, c.id,
-		intr);
+	fprintf(f, "%ld %ld %ld %lld %ld %ld %u %ld %ld\n", jobs, batches, errors, (long long)maxlat, chains, reallocs, cid,
+		intr, lost);
 	fclose(f);
 	rename(tmp, path);
 	return errors != 0;
@@ -3249,7 +3460,9 @@ cmd_soak(long seconds, int nclients, int depth)
 	struct leak l0, l1;
 	uint32 off = 0xa0a0, gcvm0 = ~0u, gcvm1 = ~0u;
 	unsigned rf0 = 0, kb0 = 0, rf1 = 0, kb1 = 0;
-	bool got = leak_get(&l0) && survey(&off, 1, &gcvm0) && refused(&rf0, &kb0);
+	unsigned rs0 = 0, rf0s = 0, rs1 = 0, rf1s = 0;
+	int ms0 = 0, ms1 = 0;
+	bool got = leak_get(&l0) && survey(&off, 1, &gcvm0) && refused(&rf0, &kb0) && reset_stats(&rs0, &rf0s, &ms0);
 	long tag = (long)getpid();
 	printf("soak: %d clients x depth %d for %ld s (tag %ld); baseline: clients %d, BOs %d, heap pages %u, fences %d,"
 		" page tables %u, VMIDs bound %u, jobs retired %u, VM faults %d, GCVM_L2_PROTECTION_FAULT_STATUS 0x%08x,"
@@ -3295,28 +3508,29 @@ cmd_soak(long seconds, int nclients, int depth)
 				j.timeouts - l0.j.timeouts, j.ring, fl - l0.faults);
 		fflush(stdout);
 	}
-	long jobs = 0, batches = 0, errors = 0, chains = 0, reallocs = 0, bad = 0;
+	long jobs = 0, batches = 0, errors = 0, chains = 0, reallocs = 0, bad = 0, lost = 0;
 	long long maxlat = 0;
 	for (int i = 0; i < nclients; i++) {
 		pthread_join(th[i], NULL);
 		char p[128];
-		long a, b, e, ch, r, in;
+		long a, b, e, ch, r, in, ls;
 		long long l;
 		unsigned id;
 		soak_path(p, sizeof(p), tag, i, "res");
 		FILE* f = fopen(p, "r");
-		if (f == NULL || fscanf(f, "%ld %ld %ld %lld %ld %ld %u %ld", &a, &b, &e, &l, &ch, &r, &id, &in) != 8) {
+		if (f == NULL || fscanf(f, "%ld %ld %ld %lld %ld %ld %u %ld %ld", &a, &b, &e, &l, &ch, &r, &id, &in, &ls) != 9) {
 			printf("FAIL child %d: exit %d, no result file\n", i, (int)w[i].ex);
 			bad++;
 		} else {
 			printf("     child %d (client %u): jobs %ld, batches %ld, errors %ld, max latency %lld us, cross-client"
-				" waits %ld, reallocs %ld, interrupted waits retried %ld, exit %d\n", i, id, a, b, e, l, ch, r, in,
-				(int)w[i].ex);
+				" waits %ld, reallocs %ld, interrupted waits retried %ld, INNOCENT losses (re-opened) %ld, exit %d\n", i, id,
+				a, b, e, l, ch, r, in, ls, (int)w[i].ex);
 			jobs += a;
 			batches += b;
 			errors += e;
 			chains += ch;
 			reallocs += r;
+			lost += ls;
 			maxlat = l > maxlat ? l : maxlat;
 			bad += w[i].ex != 0;
 		}
@@ -3327,21 +3541,26 @@ cmd_soak(long seconds, int nclients, int depth)
 		unlink(p);
 	}
 	snooze(100000);	/* the last frees */
-	got &= leak_get(&l1) && survey(&off, 1, &gcvm1) && refused(&rf1, &kb1);
+	got &= leak_get(&l1) && survey(&off, 1, &gcvm1) && refused(&rf1, &kb1) && reset_stats(&rs1, &rf1s, &ms1);
 	long long dt = (system_time() - t0) / 1000000;
+	unsigned hangs = l1.j.timeouts - l0.j.timeouts;
 	printf("soak: SUMMARY %d clients x depth %d, %lld s: jobs %ld (%ld/s), batches %ld, errors %ld, max latency %lld us,"
-		" cross-client waits %ld, reallocs %ld; driver: retired %u, cancelled %u, timeouts %u, ring %s, VM faults %d,"
-		" emissions refused: ring full %u, kernel-job slots %u (ring-full stalls)\n", nclients, depth, dt, jobs,
-		dt > 0 ? jobs / (long)dt : 0, batches, errors, maxlat, chains, reallocs, l1.j.retired - l0.j.retired,
-		l1.j.cancelled - l0.j.cancelled, l1.j.timeouts - l0.j.timeouts, l1.j.ring, l1.faults - l0.faults, rf1 - rf0,
-		kb1 - kb0);
+		" cross-client waits %ld, reallocs %ld, INNOCENT losses %ld; driver: retired %u, cancelled %u, timeouts %u, L1"
+		" resets %u (failed %u), ring %s, VM faults %d, emissions refused: ring full %u, kernel-job slots %u (ring-full"
+		" stalls); retrace missed %d\n", nclients, depth, dt, jobs, dt > 0 ? jobs / (long)dt : 0, batches, errors, maxlat,
+		chains, reallocs, lost, l1.j.retired - l0.j.retired, l1.j.cancelled - l0.j.cancelled, hangs, rs1 - rs0,
+		rf1s - rf0s, l1.j.ring, l1.faults - l0.faults, rf1 - rf0, kb1 - kb0, ms1 - ms0);
 	char line[700];
 	if (report_line("gpu3d: clients", line, sizeof(line)))
 		printf("     %s\n", line);
-	check(got && bad == 0 && errors == 0 && jobs > 0, "every child ran and verified every job (errors %ld, failed"
-		" children %ld)", errors, bad);
-	check(got && l1.j.timeouts == l0.j.timeouts && strcmp(l1.j.ring, "ok") == 0 && l1.j.cancelled == l0.j.cancelled,
-		"no timeout, no cancelled job, ring ok");
+	check(got && bad == 0 && errors == 0 && jobs > 0, "every child ran and verified every job it did not lose to a reset"
+		" (errors %ld, failed children %ld)", errors, bad);
+	/* step 9: a hang injected beside the soak (hang-child, killed) is a timeout L1 recovers; without one nothing
+	 * may time out, be cancelled or lost */
+	check(got && rs1 - rs0 == hangs && rf1s == rf0s && strcmp(l1.j.ring, "ok") == 0 && (hangs > 0
+		|| (l1.j.cancelled == l0.j.cancelled && lost == 0)), "%u hang(s) injected, each recovered by L1 (resets %u,"
+		" failed %u); cancelled jobs %u, INNOCENT losses %ld; ring ok", hangs, rs1 - rs0, rf1s - rf0s,
+		l1.j.cancelled - l0.j.cancelled, lost);
 	check(got && l1.faults == l0.faults && gcvm1 == 0, "no GCVM fault: VM faults %d -> %d,"
 		" GCVM_L2_PROTECTION_FAULT_STATUS 0x%08x", l0.faults, l1.faults, gcvm1);
 	leak_check("soak", &l0, &l1);
@@ -3357,7 +3576,8 @@ main(int argc, char** argv)
 {
 	if (argc < 2) {
 		fprintf(stderr, "usage: %s info|cycles <n>|neg|hold <s>|fence|bo|bo-neg|vm|vm-iso|vm-fault|vm-neg|hostile [case]"
-			"|hostile-submit [case]|submit|submit-neg|submit-loop <n>|hang|bank-carry|ctx|wait-idle|cap-map [node]\n"
+			"|hostile-submit [case]|submit|submit-neg|submit-loop <n>|hang-matrix <n>|hang-kill|bank-carry|ctx|wait-idle"
+			"|cap-map [node]\n"
 			"       %s soak <seconds> [clients [depth]]\n", argv[0], argv[0]);
 		return 2;
 	}
@@ -3370,7 +3590,8 @@ main(int argc, char** argv)
 		return argc < 8 || !find_node(argv[7]) ? 2 : cmd_soak_child(atoi(argv[2]), atoi(argv[3]), atol(argv[4]),
 			atoi(argv[5]), atol(argv[6]));
 	bool hostile = strcmp(argv[1], "hostile") == 0 || strcmp(argv[1], "hostile-submit") == 0;
-	int num = strcmp(argv[1], "cycles") == 0 || strcmp(argv[1], "hold") == 0 || strcmp(argv[1], "submit-loop") == 0 ? 1
+	int num = strcmp(argv[1], "cycles") == 0 || strcmp(argv[1], "hold") == 0 || strcmp(argv[1], "submit-loop") == 0
+		|| strcmp(argv[1], "hang-matrix") == 0 ? 1
 		: strcmp(argv[1], "bo-child") == 0 ? 2 : hostile && argc > 2 && argv[2][0] != '/' ? 1 : 0;
 	if (argc < 2 + num || !find_node(argc > 2 + num ? argv[2 + num] : NULL))
 		return 2;
@@ -3404,8 +3625,10 @@ main(int argc, char** argv)
 		return cmd_submit_neg();
 	if (strcmp(argv[1], "submit-loop") == 0)
 		return cmd_submit_loop(atol(argv[2]));
-	if (strcmp(argv[1], "hang") == 0)
-		return cmd_hang();
+	if (strcmp(argv[1], "hang-matrix") == 0)
+		return cmd_hang_matrix(atol(argv[2]));
+	if (strcmp(argv[1], "hang-kill") == 0)
+		return cmd_hang_kill();
 	if (strcmp(argv[1], "bank-carry") == 0)
 		return cmd_bank_carry();
 	if (strcmp(argv[1], "ctx") == 0)

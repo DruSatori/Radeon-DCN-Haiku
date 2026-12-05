@@ -58,3 +58,59 @@ gpu3d_gfx_kjob(uint32* p, uint64 wptr, uint64 mc, uint32 v, uint64 fence_mc, uin
 	n += pm4_release_mem64(p + n, fence_mc, seq, intr);
 	return n + pm4_pad(p + n, (uint32)wptr + n);
 }
+
+#define PACKET3(op, n)	(0xc0000000u | (uint32)(n) << 16 | (uint32)(op) << 8)
+
+/* WAIT_REG_MEM (0x3c), function 3 (equal), engine PFP: mem (memory, poll 4) or the write-and-wait
+ * of two registers (operation 1, poll 0x20), gfx_v11_0_wait_reg_mem */
+static uint32
+wait_reg_mem(uint32* p, bool mem, uint32 a0, uint32 a1, uint32 ref, uint32 mask)
+{
+	p[0] = PACKET3(0x3c, 5);
+	p[1] = 3 | (mem ? 1u << 4 : 1u << 6) | 1u << 8;
+	p[2] = a0;
+	p[3] = a1;
+	p[4] = ref;
+	p[5] = mask;
+	p[6] = mem ? 4 : 0x20;
+	return 7;
+}
+
+static uint32
+wreg(uint32* p, uint32 dword, uint32 v)	/* gfx_v11_0_ring_emit_wreg: WRITE_DATA ENGINE_SEL 1, WR_CONFIRM */
+{
+	p[0] = PACKET3(0x37, 3);
+	p[1] = 1u << 30 | 1u << 20;
+	p[2] = dword;
+	p[3] = 0;
+	p[4] = v;
+	return 5;
+}
+
+uint32
+gpu3d_gfx_vmjob(uint32* p, uint64 wptr, const struct gpu3d_vmjob* j, uint64 fence_mc, uint64 prev_seq,
+	uint64 seq)
+{
+	uint32 n = 0;
+	if (j->pt_base != 0) {
+		n += wait_reg_mem(p + n, true, (uint32)fence_mc, (uint32)(fence_mc >> 32), (uint32)prev_seq, ~0u);
+		n += wreg(p + n, GCVM_CONTEXT0_PT_BASE_LO32 / 4 + 2 * j->vmid, (uint32)j->pt_base);
+		n += wreg(p + n, GCVM_CONTEXT0_PT_BASE_HI32 / 4 + 2 * j->vmid, (uint32)(j->pt_base >> 32));
+		/* gfxhub_v3_0_get_invalidate_req(vmid, 0) */
+		n += wait_reg_mem(p + n, false, GCVM_INVALIDATE_ENG0_REQ / 4, GCVM_INVALIDATE_ENG0_ACK / 4,
+			1u << j->vmid | 0x1fu << 19, 1u << j->vmid);
+		p[n++] = PACKET3(0x42, 0);	/* PFP_SYNC_ME */
+		p[n++] = 0;
+	}
+	/* gfx_v11_0_emit_mem_sync (gfx_v11_0.c:6905-6926): ACQUIRE_MEM over everything, GCR_CNTL GL2_INV |
+	 * GL2_WB | GLM_INV | GLM_WB | GL1_INV | GLV_INV | GLK_INV | GLI_INV, as Linux emits it for every
+	 * kernel IB (AMDGPU_IB_FLAG_EMIT_MEM_SYNC, amdgpu_ib.c:76-78, 223-224): the IB and the data the CPU
+	 * wrote are fetched through GL2 (MTYPE NC caches), never from lines of an earlier use */
+	static const uint32 kAcquire[8] = { PACKET3(0x58, 6), 0, 0xffffffff, 0xffffff, 0, 0, 0xa, 0xc3b1 };
+	for (uint32 i = 0; i < 8; i++)
+		p[n++] = kAcquire[i];
+	n += pm4_ib(p + n, j->ib_va, j->ib_dw);
+	p[n - 1] |= j->vmid << 24;
+	n += pm4_release_mem64(p + n, fence_mc, seq, true);
+	return n + pm4_pad(p + n, (uint32)wptr + n);
+}

@@ -19,7 +19,7 @@
  * Built and run by tools/check_build.sh:
  *   cc -Iinclude -Isrc/kernel -Itests/haiku tests/host_selftest.c src/kernel/modeset.c
  *     src/kernel/gate_modeset.c src/kernel/gate_cursor.c src/kernel/gfx_fw.c src/kernel/gfx_ring.c
- *     src/kernel/gpu3d_ring.c src/kernel/gpu3d_fence.c src/kernel/gpu3d_heap.c
+ *     src/kernel/gpu3d_ring.c src/kernel/gpu3d_fence.c src/kernel/gpu3d_heap.c src/kernel/gpu3d_vm.c
  *   ./a.out tests/fixtures firmware/amdgpu
  */
 #include <errno.h>
@@ -39,6 +39,7 @@
 #include "gpu3d_ring.h"
 #include "gpu3d_fence.h"
 #include "gpu3d_heap.h"
+#include "gpu3d_vm.h"
 #include "gpu3d_amdgpu.h"
 #include "rdcn_ioctl.h"
 #define P1A_HOST_TYPES
@@ -1900,8 +1901,32 @@ gfx_ring_cases(void)
 	gc &= gfx_gate_allows(GFX_GATE_RING, CP_INT_CNTL_RING0) && !gfx_gate_allows(GFX_GATE_IH, CP_INT_CNTL_RING0)
 		&& gfx_gate_allows(GFX_GATE_IH, IH_RB_CNTL) && !gfx_gate_allows(GFX_GATE_SDMA, IH_RB_CNTL)
 		&& !gfx_gate_allows(GFX_GATE_IH, IH_CHICKEN) && !gfx_gate_allows(GFX_GATE_IH, SDMA0_CNTL);
-	check(gc && total == 34 + 17 + 34 + 21 + 13, "gfx gates: 119 GC/OSSSYS registers in five stage"
+	check(gc && total == 34 + 77 + 18 + 34 + 21 + 13, "gfx gates: 197 GC/OSSSYS registers in five stage"
 		" lists; display, PSP, SMU, MMHUB, IH_CHICKEN and the other stages' registers refused");
+	/* step 6: VMIDs 1-15 CNTL/START/END (header offsets, U16) and engine 0's range in GATE_GC_HUB,
+	 * never a PT base (the ring writes those) nor the next register after each run; SH_MEM_BASES in
+	 * GATE_GC; RUN_VM only GCVM_L2_PROTECTION_FAULT_CNTL */
+	gc = gfx_gate_allows(GFX_GATE_HUB, 0x0a3a4) && gfx_gate_allows(GFX_GATE_HUB, 0x0a3dc)
+		&& !gfx_gate_allows(GFX_GATE_HUB, 0x0a3e0) && gfx_gate_allows(GFX_GATE_HUB, 0x0a5d4)
+		&& gfx_gate_allows(GFX_GATE_HUB, 0x0a5d4 + 14 * 8 + 4)
+		&& gfx_gate_allows(GFX_GATE_HUB, 0x0a654) && gfx_gate_allows(GFX_GATE_HUB, 0x0a6c8)
+		&& !gfx_gate_allows(GFX_GATE_HUB, 0x0a6cc) && !gfx_gate_allows(GFX_GATE_HUB, 0x0a554)
+		&& !gfx_gate_allows(GFX_GATE_HUB, 0x0a554 + 14 * 8 + 4) && !gfx_gate_allows(GFX_GATE_HUB, GCVM_INVALIDATE_ENG0_REQ)
+		&& gfx_gate_allows(GFX_GATE_HUB, 0x0a4bc) && gfx_gate_allows(GFX_GATE_HUB, 0x0a4c0)
+		&& !gfx_gate_allows(GFX_GATE_HUB, 0x0a4c4) && gfx_gate_allows(GFX_GATE_GC, SH_MEM_BASES)
+		&& !gfx_gate_allows(GFX_GATE_HUB, SH_MEM_BASES) && GCVM_CONTEXT1_CNTL == GCVM_CONTEXT0_CNTL + 4
+		&& GCVM_INVALIDATE_ENG0_REQ + 17 * 4 == GCVM_INVALIDATE_ENG17_REQ
+		&& GCVM_INVALIDATE_ENG0_ACK + 17 * 4 == GCVM_INVALIDATE_ENG17_ACK
+		&& GCVM_INVALIDATE_ENG0_ADDR_RANGE_LO32 + 17 * 8 == GCVM_INVALIDATE_ENG17_ADDR_RANGE_LO32
+		&& GCVM_CONTEXT1_PT_START_LO32 == GCVM_CONTEXT0_PT_START_LO32 + 8
+		&& GCVM_CONTEXT1_PT_END_LO32 == GCVM_CONTEXT0_PT_END_LO32 + 8;
+	uint32 vmHits = 0;
+	for (uint32 b = 0; b < 0x80000; b += 4)
+		vmHits += gfx_vm_runtime_allows(b);
+	check(gc && vmHits == 1 && gfx_vm_runtime_allows(GCVM_L2_PROTECTION_FAULT_CNTL),
+		"step 6 gates: GCVM_CONTEXT1-15 CNTL/START/END and engine 0's range in GATE_GC_HUB (offsets from"
+		" gc_11_0_0_offset.h agree with context 0 / engine 17), no PT base, SH_MEM_BASES in GATE_GC, RUN_VM"
+		" = GCVM_L2_PROTECTION_FAULT_CNTL only");
 	/* GATE_IH's SMN pair: the index only to the three NBIO IH registers, the data only behind them */
 	check(gfx_ih_nbio_allows(PCIE_INDEX2_REG, SMN_BIF_BX1_INTERRUPT_CNTL, 0)
 		&& gfx_ih_nbio_allows(PCIE_INDEX2_REG, SMN_BIF_BX1_INTERRUPT_CNTL2, 0)
@@ -2279,6 +2304,214 @@ gpu3d_heap_cases(void)
 		" padded to 256 dwords");
 }
 
+/*
+ * Phase 3.4 step 6 (gpu3d_vm.c): the PTE/PDE encoder against hand-computed vectors (gmc_v11_0.c:418-447
+ * bit layout), the VA range rules, the 4-level table build checked entry by entry and by the walker,
+ * map / overlap / replace (split) / unmap / clear with the BO references, failure without side
+ * effects, teardown; the VMID manager; the ring frame of a VM job.
+ */
+#define VM_PAGES	32
+#define VM_BASE		0x770000000ull	/* table PAs: the pool alias */
+static uint64 sVmMem[VM_PAGES][512];
+static bool sVmUsed[VM_PAGES];
+static int sVmAllocs, sVmFrees, sVmCap;
+struct tbo { uint64 pa; bool system; int ref; };
+
+static uint64*
+t_table(void* ctx, uint64 pa)
+{
+	return sVmMem[(pa - VM_BASE) / 4096];
+}
+
+static uint64
+t_alloc(void* ctx)
+{
+	for (int i = 0; i < VM_PAGES && sVmAllocs - sVmFrees < sVmCap; i++)
+		if (!sVmUsed[i]) {
+			sVmUsed[i] = true;
+			memset(sVmMem[i], 0, 4096);
+			sVmAllocs++;
+			return VM_BASE + (uint64)i * 4096;
+		}
+	return 0;
+}
+
+static void
+t_free(void* ctx, uint64 pa)
+{
+	sVmUsed[(pa - VM_BASE) / 4096] = false;
+	sVmFrees++;
+}
+
+static uint64
+t_pte(void* ctx, void* bo, uint64 off, uint32 flags)
+{
+	struct tbo* b = bo;	/* system pages scattered (3 pages apart), device pages contiguous */
+	return gpu3d_pte(b->pa + (b->system ? off * 3 : off), flags, b->system, false);
+}
+
+static void
+t_ref(void* ctx, void* bo, int d)
+{
+	((struct tbo*)bo)->ref += d;
+}
+
+static void
+gpu3d_vm_cases(void)
+{
+	const uint32 R = GPU3D_AMDGPU_VM_PAGE_READABLE, W = GPU3D_AMDGPU_VM_PAGE_WRITEABLE,
+		X = GPU3D_AMDGPU_VM_PAGE_EXECUTABLE;
+	bool ok = gpu3d_pte(0x770003000ull, R | W | X, false, false) == 0x0000000770003071ull
+		&& gpu3d_pte(0x12345000ull, R | W, true, false) == 0x0000000012345067ull
+		&& gpu3d_pte(0x12345000ull, R | W, true, true) == 0x0003000012345067ull
+		&& gpu3d_pte(0x770003000ull, R | GPU3D_AMDGPU_VM_MTYPE_WC, false, false) == 0x0001000770003021ull
+		&& gpu3d_pte(0x770003000ull, R | GPU3D_AMDGPU_VM_MTYPE_CC, false, false) == 0x0002000770003021ull
+		&& gpu3d_pte(0x770003000ull, R | GPU3D_AMDGPU_VM_MTYPE_UC, false, false) == 0x0003000770003021ull
+		&& gpu3d_pte(0x770003000ull, R | GPU3D_AMDGPU_VM_MTYPE_RW, false, false) == 0x0000000770003021ull
+		&& gpu3d_pte(0x770003000ull, R | GPU3D_AMDGPU_VM_MTYPE_NC, false, false) == 0x0000000770003021ull
+		&& gpu3d_pte(0xabcdef123456fffull, GPU3D_AMDGPU_VM_PAGE_NOALLOC, false, false) == 0x0400def123456001ull
+		&& gpu3d_pte_prt() == 0x0088000000000006ull && gpu3d_pde(0x770001000ull) == 0x770001001ull
+		&& gpu3d_pde(0x123400770001fffull) == 0x400770001fc1ull;
+	check(ok, "gpu3d VM encoder: PTE valid|exec|read|write 0x770003071, system|snooped 0x12345067, coherent"
+		" MTYPE UC (3 << 48), WC 1, CC 2, RW and NC 0, NOALLOC bit 58, address 47:12; PRT 0x0088000000000006;"
+		" PDE address 47:6 | valid");
+	uint64 v48 = 0;
+	ok = gpu3d_va_check(0x10000, 4096, &v48) == B_OK && v48 == 0x10000
+		&& gpu3d_va_check(0xf000, 4096, &v48) == B_NOT_ALLOWED && gpu3d_va_check(0x10800, 4096, &v48) == B_BAD_VALUE
+		&& gpu3d_va_check(0x10000, 0, &v48) == B_BAD_VALUE && gpu3d_va_check(0x10000, 100, &v48) == B_BAD_VALUE
+		&& gpu3d_va_check(0x800000000000ull, 4096, &v48) == B_BAD_VALUE
+		&& gpu3d_va_check(0xffff7ffffffff000ull, 4096, &v48) == B_BAD_VALUE
+		&& gpu3d_va_check(0xffff800000100000ull, 4096, &v48) == B_OK && v48 == 0x800000100000ull
+		&& gpu3d_va_check(0xffffffffffbef000ull, 4096, &v48) == B_OK && v48 == 0xffffffbef000ull
+		&& gpu3d_va_check(0xffffffffffbf0000ull, 4096, &v48) == B_NOT_ALLOWED
+		&& gpu3d_va_check(0xffffffffffbef000ull, 8192, &v48) == B_NOT_ALLOWED
+		&& gpu3d_va_check(0x10000, ~0xfffull, &v48) == B_NOT_ALLOWED
+		&& gpu3d_va_check(0x7ffffffff000ull, 8192, &v48) == B_OK;
+	check(ok, "gpu3d VA check: page alignment and size, the 48-bit hole (B_BAD_VALUE), canonical high VAs"
+		" masked to 48 bits, the reserved 64 KiB bottom and 0x410000-byte top (B_NOT_ALLOWED)");
+
+	struct gpu3d_vm_ops o = { t_table, t_alloc, t_free, t_pte, t_ref, NULL };
+	struct gpu3d_vm vm = { .max = 64 };
+	struct tbo A = { 0x790000000ull, false, 0 }, B = { 0x20000000ull, true, 0 };
+	sVmCap = VM_PAGES;
+	/* MAP A [0x2000, 0x5000) at 0x123456789000: indexes 0x24 / 0xd1 / 0xb3 / 0x189 (hand-split) */
+	ok = gpu3d_vm_map(&o, &vm, &A, 0x10000, 0x123456789000ull, 0x2000, 0x3000, R | W | X, false) == B_OK;
+	uint64* t0 = sVmMem[0];
+	uint64* t1 = sVmMem[1];
+	uint64* t2 = sVmMem[2];
+	uint64* t3 = sVmMem[3];
+	ok &= vm.root == VM_BASE && t0[0x24] == 0x770001001ull && t1[0xd1] == 0x770002001ull
+		&& t2[0xb3] == 0x770003001ull && t3[0x188] == 0 && t3[0x189] == 0x790002071ull
+		&& t3[0x18a] == 0x790003071ull && t3[0x18b] == 0x790004071ull && t3[0x18c] == 0 && vm.tables == 4
+		&& A.ref == 1 && vm.n == 1 && vm.tlb_seq == 1;
+	uint64 pte = 0, pa = 0;
+	ok &= gpu3d_pt_walk(&o, vm.root, 0x12345678a123ull, &pte, &pa) && pa == 0x790003123ull
+		&& pte == 0x790003071ull && !gpu3d_pt_walk(&o, vm.root, 0x12345678c000ull, &pte, &pa) && pte == 0
+		&& !gpu3d_pt_walk(&o, vm.root, 0x400000000000ull, &pte, &pa);
+	check(ok, "gpu3d VM map: 4 tables (root, PDB1, PDB0, PTB), PDEs = table PA | valid at the hand-computed"
+		" indexes, three PTEs = the BO's pages at offset 0x2000 | 0x71, the neighbours 0; the walker"
+		" translates 0x12345678a123 -> 0x790003123 and finds 0x12345678c000 and 0x400000000000 unmapped");
+	/* an overlap is refused with nothing changed; B in the high half (canonical 0xffff800000100000) */
+	ok = gpu3d_vm_map(&o, &vm, &B, 0x4000, 0x12345678b000ull, 0, 0x2000, R, false) == B_BAD_VALUE
+		&& vm.n == 1 && B.ref == 0 && vm.tlb_seq == 1
+		&& gpu3d_vm_map(&o, &vm, &A, 0x10000, 0x200000ull, 0x1000, 0x10000, R, false) == B_BAD_VALUE
+		&& gpu3d_vm_map(&o, &vm, &A, 0x10000, 0x200000ull, 0x800, 0x1000, R, false) == B_BAD_VALUE;
+	ok &= gpu3d_vm_map(&o, &vm, &B, 0x4000, 0x800000100000ull, 0, 0x2000, R | W, false) == B_OK
+		&& vm.tables == 7 && t0[0x100] == 0x770004001ull && sVmMem[4][0] == 0x770005001ull
+		&& sVmMem[5][0] == 0x770006001ull && sVmMem[6][0x100] == 0x20000067ull
+		&& sVmMem[6][0x101] == 0x20003067ull && B.ref == 1;
+	check(ok, "gpu3d VM map: overlapping MAP, offset + size past the BO and an unaligned offset refused"
+		" without side effects; a system BO at 0x800000100000 gets root entry 0x100, three new tables and"
+		" per-page SYSTEM|SNOOPED PTEs (0x20000067, 0x20003067)");
+	/* REPLACE the middle page of A's mapping with B's page 1 read-only: A splits in two */
+	ok = gpu3d_vm_map(&o, &vm, &B, 0x4000, 0x12345678a000ull, 0x1000, 0x1000, R, true) == B_OK
+		&& vm.n == 4 && A.ref == 2 && B.ref == 2 && t3[0x189] == 0x790002071ull
+		&& t3[0x18a] == 0x20003027ull && t3[0x18b] == 0x790004071ull
+		&& gpu3d_pt_walk(&o, vm.root, 0x12345678b010ull, &pte, &pa) && pa == 0x790004010ull
+		&& gpu3d_vm_find(&vm, 0x12345678b000ull) != NULL && gpu3d_vm_find(&vm, 0x12345678b000ull)->off == 0x4000
+		&& gpu3d_vm_find(&vm, 0x12345678b000ull)->va == 0x12345678b000ull
+		&& gpu3d_vm_find(&vm, 0x123456789000ull)->size == 0x1000;
+	/* UNMAP: exact start and BO only */
+	ok &= gpu3d_vm_unmap(&o, &vm, &A, 0x12345678a000ull) == B_BAD_VALUE
+		&& gpu3d_vm_unmap(&o, &vm, &A, 0x123456780000ull) == B_BAD_VALUE
+		&& gpu3d_vm_unmap(&o, &vm, &A, 0x123456789000ull) == B_OK && A.ref == 1 && t3[0x189] == 0
+		&& gpu3d_vm_unmap(&o, &vm, &A, 0x123456789000ull) == B_BAD_VALUE && vm.n == 3;
+	/* CLEAR across B's page and A's tail; then a hole in the middle of B's high mapping */
+	ok &= gpu3d_vm_clear(&o, &vm, 0x123456789000ull, 0x3000) == B_OK && A.ref == 0 && B.ref == 1
+		&& t3[0x18a] == 0 && t3[0x18b] == 0 && vm.n == 1
+		&& gpu3d_vm_map(&o, &vm, &B, 0x4000, 0x800000102000ull, 0x2000, 0x2000, R, false) == B_OK
+		&& B.ref == 2 && gpu3d_vm_clear(&o, &vm, 0x800000101000ull, 0x2000) == B_OK && B.ref == 2
+		&& vm.n == 2 && sVmMem[6][0x100] == 0x20000067ull && sVmMem[6][0x101] == 0
+		&& sVmMem[6][0x102] == 0 && sVmMem[6][0x103] == 0x20009027ull
+		&& gpu3d_vm_find(&vm, 0x800000103000ull)->off == 0x3000;
+	check(ok, "gpu3d VM replace/unmap/clear: REPLACE of a middle page splits the mapping (A twice, the"
+		" tail at offset 0x4000), UNMAP needs the exact start and the BO, CLEAR removes and trims pieces"
+		" (references and PTEs follow), a CLEAR across two mappings keeps their outer pages");
+	/* failures change nothing: no table (cap), no mapping slot (max) */
+	uint64 seq = vm.tlb_seq;
+	uint32 nt = vm.tables;
+	sVmCap = sVmAllocs - sVmFrees + 1;	/* one more table: the new range needs three */
+	ok = gpu3d_vm_map(&o, &vm, &A, 0x10000, 0x400000000000ull, 0, 0x1000, R, false) == B_NO_MEMORY
+		&& vm.n == 2 && A.ref == 0 && vm.tlb_seq == seq && vm.tables == nt + 1;
+	sVmCap = VM_PAGES;
+	vm.max = 2;
+	ok &= gpu3d_vm_map(&o, &vm, &A, 0x10000, 0x500000000000ull, 0, 0x1000, R, false) == B_NO_MEMORY
+		&& gpu3d_vm_clear(&o, &vm, 0x800000100000ull, 0x1000) == B_OK && vm.n == 1 && B.ref == 1;
+	vm.max = 64;
+	/* a PRT range: no BO, invalid PTEs */
+	ok &= gpu3d_vm_map(&o, &vm, NULL, ~0ull, 0x10000, 0, 0x2000, GPU3D_AMDGPU_VM_PAGE_PRT, false) == B_OK
+		&& !gpu3d_pt_walk(&o, vm.root, 0x11000, &pte, &pa) && pte == 0x0088000000000006ull
+		&& gpu3d_vm_unmap(&o, &vm, NULL, 0x10000) == B_OK;
+	gpu3d_vm_fini(&o, &vm);
+	ok &= A.ref == 0 && B.ref == 0 && sVmAllocs == sVmFrees && vm.root == 0 && vm.n == 0;
+	check(ok, "gpu3d VM failures and teardown: a map without a table or a mapping slot returns B_NO_MEMORY"
+		" with mappings, references and PTEs unchanged; PRT pages are invalid PTE 0x0088000000000006;"
+		" fini drops every reference and frees every table");
+
+	struct gpu3d_vmids m;
+	memset(&m, 0, sizeof(m));
+	int own[17];
+	bool bind;
+	ok = true;
+	for (int i = 1; i <= 15; i++)
+		ok &= gpu3d_vmid_get(&m, &own[i], 0, &bind) == (uint32)i && bind;
+	ok &= gpu3d_vmid_get(&m, &own[1], 1, &bind) == 1 && !bind;	/* 1 is now the newest */
+	ok &= gpu3d_vmid_get(&m, &own[16], 0, &bind) == 2 && bind && m.owner[2] == &own[16];
+	ok &= gpu3d_vmid_get(&m, &own[2], 2, &bind) == 3 && bind;	/* lost its VMID: the next LRU */
+	gpu3d_vmid_put(&m, &own[5], 5);
+	gpu3d_vmid_put(&m, &own[6], 5);	/* not its VMID: no effect */
+	ok &= m.owner[5] == NULL && gpu3d_vmid_get(&m, &own[3], 3, &bind) == 5 && bind
+		&& gpu3d_vmid_get(&m, &own[3], 5, &bind) == 5 && !bind;
+	check(ok, "gpu3d VMIDs: 1-15 handed out once each, a holder keeps its VMID, a 16th owner takes the least"
+		" recently used one and its old owner rebinds, a freed VMID is reused, VMID 0 never");
+
+	uint32 p[300];
+	struct gpu3d_vmjob j = { 3, 0x770000001ull, 0x123456789000ull, 6 };
+	ok = true;
+	for (uint64 w = 0x900; w < 0x900 + 512; w += 37) {
+		uint32 n = gpu3d_gfx_vmjob(p, w, &j, 0x8004a03018ull, 0x1ffffffffull, 0x200000000ull);
+		ok &= (w + n) % 256 == 0 && n < 46 + 256 && p[0] == 0xc0053c00 && p[1] == 0x113 && p[2] == 0x04a03018
+			&& p[3] == 0x80 && p[4] == 0xffffffff && p[5] == ~0u && p[6] == 4
+			&& p[7] == 0xc0033700 && p[8] == 0x40100000 && p[9] == 0x2953 + 6 && p[10] == 0 && p[11] == 0x70000001
+			&& p[12] == 0xc0033700 && p[14] == 0x2954 + 6 && p[16] == 7
+			&& p[17] == 0xc0053c00 && p[18] == 0x143 && p[19] == 0x290b && p[20] == 0x291d
+			&& p[21] == 0x00f80008 && p[22] == 8 && p[23] == 0x20 && p[24] == 0xc0004200 && p[25] == 0
+			&& p[26] == 0xc0065800 && p[27] == 0 && p[28] == ~0u && p[29] == 0xffffff && p[32] == 0xa
+			&& p[33] == 0xc3b1
+			&& p[34] == 0xc0023f00 && p[35] == 0x56789000 && p[36] == 0x1234 && p[37] == (6 | 3u << 24)
+			&& p[38] == 0xc0064900 && p[40] == 0x42000000 && p[43] == 0 && p[44] == 2;
+	}
+	j.pt_base = 0;
+	uint32 n = gpu3d_gfx_vmjob(p, 0, &j, 0x8004a03018ull, 1, 2);
+	ok &= p[0] == 0xc0065800 && p[7] == 0xc3b1 && p[8] == 0xc0023f00 && p[11] == (6 | 3u << 24)
+		&& p[12] == 0xc0064900 && n == 256;
+	check(ok, "gpu3d VM job frame: pipeline sync on the fence's low dword, WRITE_DATA (ENGINE_SEL PFP) of"
+		" GCVM_CONTEXT3_PAGE_TABLE_BASE_ADDR_LO32/HI32 (dwords 0x2959/0x295a), write-and-wait of invalidate"
+		" engine 0 (0x290b/0x291d, req 0xf80008, ack mask 8), PFP_SYNC_ME, ACQUIRE_MEM GCR 0xc3b1, IB with VMID"
+		" 3 << 24, RELEASE_MEM64 INT_SEL 2, padded to 256; without a PT base only ACQUIRE_MEM, the IB and the"
+		" fence");
+}
+
 int
 main(int argc, char** argv)
 {
@@ -2329,6 +2562,7 @@ main(int argc, char** argv)
 	gpu3d_ring_cases();
 	gpu3d_fence_cases();
 	gpu3d_heap_cases();
+	gpu3d_vm_cases();
 	printf("host selftest: %s (%d failed, %d skipped)\n", sBad == 0 ? "PASS" : "FAIL", sBad,
 		sSkipped);
 	return sBad != 0;

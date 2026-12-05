@@ -27,6 +27,7 @@
  */
 #include "host.h"
 
+#include <stdio.h>
 #include <string.h>
 
 #include "gfx_ring.h"
@@ -280,10 +281,31 @@ gfx_hub(void)
 	SET(s, GCVM_L2_CONTEXT1_IDENTITY_HIGH_HI32, ~0u, 0);
 	SET(s, GCVM_L2_CONTEXT_IDENTITY_PHYS_LO32, ~0u, 0);
 	SET(s, GCVM_L2_CONTEXT_IDENTITY_PHYS_HI32, ~0u, 0);
-	/* setup_vmid_config (VMIDs 1-15) skipped: user VMs only, spec 5.2. program_invalidation
-	 * (336-346): only engine 17, the one this code flushes with */
+	/* step 6: setup_vmid_config (295-333) for VMIDs 1-15 (D12: all to graphics, no KFD half):
+	 * gfx_ring.h GCVM_CTX_CNTL (depth 3 = num_level, gmc_v11_0.c:795; RETRY 0 = !noretry, Linux's
+	 * default for GC >= 10.1, amdgpu_gmc.c:1117-1129: a faulting access gets a no-retry XNACK and
+	 * completes, the engine does not stall; the interrupt bits of amdgpu_gmc_set_vm_fault_masks,
+	 * amdgpu_gmc.c:1135-1157, gfxhub_v3_0.c:497-503), START 0, END max_pfn - 1. The PT bases are
+	 * written by the gfx ring when a VMID is bound (spec 6.3). program_invalidation (336-346): engine
+	 * 17 (the CPU flush of VMID 0 here) and engine 0 (gfx ring 0's: the first engine of
+	 * AMDGPU_VMHUB_INV_ENG_BITMAP 0x1fff3, amdgpu_gmc.c:647-690) */
+	for (uint32 i = 0; i < 15; i++) {
+		char n[48];
+		snprintf(n, sizeof(n), "GCVM_CONTEXT%u_CNTL", i + 1);
+		set(s, n, GCVM_CONTEXT1_CNTL + 4 * i, GCVM_CTX_MASK, GCVM_CTX_CNTL);
+		snprintf(n, sizeof(n), "GCVM_CONTEXT%u_PT_START_LO32", i + 1);
+		set(s, n, GCVM_CONTEXT1_PT_START_LO32 + 8 * i, ~0u, 0);
+		snprintf(n, sizeof(n), "GCVM_CONTEXT%u_PT_START_HI32", i + 1);
+		set(s, n, GCVM_CONTEXT1_PT_START_LO32 + 8 * i + 4, ~0u, 0);
+		snprintf(n, sizeof(n), "GCVM_CONTEXT%u_PT_END_LO32", i + 1);
+		set(s, n, GCVM_CONTEXT1_PT_END_LO32 + 8 * i, ~0u, 0xffffffff);
+		snprintf(n, sizeof(n), "GCVM_CONTEXT%u_PT_END_HI32", i + 1);
+		set(s, n, GCVM_CONTEXT1_PT_END_LO32 + 8 * i + 4, ~0u, 0xf);	/* (2^36 - 1) >> 32 */
+	}
 	SET(s, GCVM_INVALIDATE_ENG17_ADDR_RANGE_LO32, ~0u, 0xffffffff);
 	SET(s, GCVM_INVALIDATE_ENG17_ADDR_RANGE_HI32, ~0u, 0x1f);
+	SET(s, GCVM_INVALIDATE_ENG0_ADDR_RANGE_LO32, ~0u, 0xffffffff);
+	SET(s, GCVM_INVALIDATE_ENG0_ADDR_RANGE_HI32, ~0u, 0x1f);
 	/* set_fault_enable_default(true) (414-450): CP_DEBUG.CPG_UTCL1_ERROR_HALT_DISABLE; the eleven
 	 * *_FAULT_ENABLE_DEFAULT bits (2-12) on, CRASH_ON_(NO_)RETRY_FAULT (30, 31) off */
 	SET(s, CP_DEBUG, 1u << 15, 1u << 15);
@@ -312,8 +334,8 @@ out:
  * S6 (spec 9.3): gfx_v11_0_init_golden_registers (gfx_v11_0.c:512-531, the 11.0.1 list then the
  * 11.0 one, soc15_program_register_sequence RMW), and from gfx_v11_0_constants_init (2231-2279)
  * only GRBM_CNTL.READ_TIMEOUT 0xff and SH_MEM_CONFIG of VMID 0 (DEFAULT_SH_MEM_CONFIG 0xc00c:
- * ADDRESS_MODE_64, ALIGNMENT UNALIGNED, INITIAL_INST_PREFETCH 3). Skipped: setup_rb/CU info
- * (reads), DB_RING_CONTROL, SH_MEM for VMIDs 1-15, GDS/GWS/OA (shaders, user VMs). Then the PSP
+ * ADDRESS_MODE_64, ALIGNMENT UNALIGNED, INITIAL_INST_PREFETCH 3), and (step 6) SH_MEM_CONFIG/BASES of
+ * VMIDs 1-15. Skipped: setup_rb/CU info (reads), DB_RING_CONTROL, GDS/GWS/OA (shaders). Then the PSP
  * branch of gfx_v11_0_rlc_resume (2567-2574): gfx_v11_0_init_csb (2351-2362: the clear-state
  * buffer, gfx_v11_0_get_csb_buffer 881-897, its MC address and length in dwords, amdgpu_rlc.c:134)
  * and rlc_enable_srm (RLC_SRM_CNTL AUTO_INCR_ADDR | SRM_ENABLE, 2413-2421). Clock gating: Linux's
@@ -346,6 +368,15 @@ gfx_golden(void)
 	SET(s, GRBM_CNTL, 0xff, 0xff);
 	W_NV(s, GRBM_GFX_CNTL, 0);	/* soc21_grbm_select(0, 0, 0, VMID 0); it reads back 0 always */
 	SET(s, SH_MEM_CONFIG, ~0u, 0xc00c);
+	/* step 6 (spec 6.3): VMIDs 1-15 as constants_init does (gfx_v11_0.c:2258-2271): SH_MEM_CONFIG,
+	 * SH_MEM_BASES PRIVATE_BASE private_aperture_start >> 48 (0x1000), SHARED_BASE shared >> 48
+	 * (0x2000) (gmc_v11_0.c:633-637); GRBM_GFX_CNTL.VMID (bits 7:4) selects the copy */
+	for (uint32 i = 1; i < 16; i++) {
+		W_NV(s, GRBM_GFX_CNTL, i << 4);
+		W(s, SH_MEM_CONFIG, 0xc00c);
+		W(s, SH_MEM_BASES, 0x2000u << 16 | 0x1000u);
+	}
+	W_NV(s, GRBM_GFX_CNTL, 0);
 	uint32 n = pm4_clear_state(sPkt), bad = 0;
 	volatile uint32* csb = win(gfx_layout[GFX_SLOT_CSB].off);
 	for (uint32 i = 0; i < n; i++)
@@ -515,6 +546,52 @@ ih_count(const struct ih_entry* e)
 			e->data[1], e->data[2], e->data[3]);
 }
 
+/*
+ * Step 6 (spec 6.3 "VM faults"): a GFXHUB fault IV (client GFX, UTCL2 src 0) as
+ * gmc_v11_0_process_interrupt (gmc_v11_0.c:100-167) handles one: the address from src_data[0] << 12
+ * and src_data[1] bits 3:0 << 44, write from src_data[1] bit 5 (AMDGPU_GMC9_FAULT_SOURCE_DATA_WRITE),
+ * the status after a dummy read, then CLEAR_PROTECTION_FAULT_STATUS_ADDR (CNTL bit 0) through
+ * host_run_wr32 (RUN_VM). Linux sets the bit and leaves it; here it is set and cleared again, so the
+ * next fault latches whether the bit is a trigger or a level. The VMID names the client
+ * (gpu3d_vm_fault, the VMID manager; no IH_VMID_LUT/PASID needed). The engine is not stopped: the
+ * contexts are no-retry (S5) and CP_DEBUG.CPG_UTCL1_ERROR_HALT_DISABLE is set.
+ */
+uint32
+gfx_vm_fault_status(void)
+{
+	rd(GCVM_L2_PROTECTION_FAULT_STATUS);
+	return rd(GCVM_L2_PROTECTION_FAULT_STATUS);
+}
+
+static void
+vm_fault_clear(void)
+{
+	host_run_wr32(RUN_VM, GCVM_L2_PROTECTION_FAULT_CNTL / 4, 1, 1);
+	host_run_wr32(RUN_VM, GCVM_L2_PROTECTION_FAULT_CNTL / 4, 1, 0);
+}
+
+static void
+vm_fault_iv(const struct ih_entry* e)
+{
+	uint32 st = gfx_vm_fault_status();
+	vm_fault_clear();
+	uint64 a = (uint64)e->data[0] << 12 | (uint64)(e->data[1] & 0xf) << 44;
+	/* the status names the VMID too; the IV's is used when the status was already cleared */
+	gpu3d_vm_fault(st != 0 ? (st >> 20) & 0xf : e->vmid, a, st, (e->data[1] & 0x20) != 0, true);
+}
+
+void
+gfx_vm_fault_poll(void)
+{
+	uint32 st = gfx_vm_fault_status();
+	if (st == 0)
+		return;
+	uint32 lo = rd(GCVM_L2_PROTECTION_FAULT_ADDR_LO32), hi = rd(GCVM_L2_PROTECTION_FAULT_ADDR_HI32);
+	vm_fault_clear();
+	gpu3d_vm_fault((st >> 20) & 0xf, (uint64)lo << 12 | (uint64)(hi & 0xf) << 44, st, (st >> 18) & 1,
+		false);
+}
+
 /* true when a CP EOP IV was among the entries */
 static bool
 ih_process(void)
@@ -531,6 +608,8 @@ ih_process(void)
 			ih_decode(dw, &e);
 			ih_count(&e);
 			eop |= e.client == IH_CLIENT_GRBM_CP && e.src == IH_SRC_CP_EOP;
+			if (e.client == IH_CLIENT_GFX && e.src == IH_SRC_VM_FAULT)
+				vm_fault_iv(&e);
 			sIh.rptr = (sIh.rptr + 32) & (IH_RING_BYTES - 1);
 		}
 		ih_wr(IH_RB_RPTR, ~0u, sIh.rptr);
@@ -1329,10 +1408,11 @@ gfx_run_test(uint32 n)
 #define KJOB_MAX	64
 static struct { uint64 seq; void* arg; } sKjob[KJOB_MAX];
 static spinlock sKjobLock = B_SPINLOCK_INITIALIZER;
-static uint32 sKjobPkt[256];	/* sRunBusy */
+static uint32 sKjobPkt[512];	/* sRunBusy; a VM job frame is up to 46 + 255 dwords */
 
-status_t
-gfx_kjob(uint64 mc, uint32 v, bool intr, void* arg, uint64* seq)
+/* vm: a job in a client VM (step 6), else WRITE_DATA v at mc */
+static status_t
+kjob(const struct gpu3d_vmjob* vm, uint64 mc, uint32 v, bool intr, void* arg, uint64* seq)
 {
 	if (!sCpLive || sRunDead)
 		return B_NO_INIT;
@@ -1341,7 +1421,8 @@ gfx_kjob(uint64 mc, uint32 v, bool intr, void* arg, uint64* seq)
 	status_t st = B_OK;
 	if (mc == 0)
 		mc = wb_mc(WB_GFX_IB_DST);	/* the S7 IB test's target: a scratch dword */
-	uint32 n = gpu3d_gfx_kjob(sKjobPkt, sGfx.wptr, mc, v, wb_mc(WB_GFX_FENCE), sGfx.seq + 1, intr);
+	uint32 n = vm != NULL ? gpu3d_gfx_vmjob(sKjobPkt, sGfx.wptr, vm, wb_mc(WB_GFX_FENCE), sGfx.seq, sGfx.seq + 1)
+		: gpu3d_gfx_kjob(sKjobPkt, sGfx.wptr, mc, v, wb_mc(WB_GFX_FENCE), sGfx.seq + 1, intr);
 	if (atomic_get(&sKjobN) == KJOB_MAX)
 		st = B_BUSY;	/* only gfx_retire removes entries, and sRunBusy keeps other adders out */
 	else if (!run_wait(false, 0, n))
@@ -1362,6 +1443,20 @@ gfx_kjob(uint64 mc, uint32 v, bool intr, void* arg, uint64* seq)
 	if (st == B_OK && sIh.sem >= 0)
 		release_sem_etc(sIh.sem, 1, B_DO_NOT_RESCHEDULE);	/* the bottom half starts its 1 ms poll */
 	return st;
+}
+
+status_t
+gfx_kjob(uint64 mc, uint32 v, bool intr, void* arg, uint64* seq)
+{
+	return kjob(NULL, mc, v, intr, arg, seq);
+}
+
+status_t
+gfx_vmjob(const struct gpu3d_vmjob* j, void* arg, uint64* seq)
+{
+	if (j->vmid == 0 || j->vmid > 15 || j->ib_dw == 0 || (j->ib_va & 3) != 0)
+		return B_BAD_VALUE;	/* never VMID 0: client jobs stay off the FB aperture (spec 7.2 item 5) */
+	return kjob(j, 0, 0, true, arg, seq);
 }
 
 /* the kernel jobs the gfx fence has reached (all: every one); irq: found on an EOP IV, else by the

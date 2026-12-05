@@ -51,6 +51,24 @@
 #define GCVM_INVALIDATE_ENG17_REQ		0x0a470
 #define GCVM_INVALIDATE_ENG17_ACK		0x0a4b8
 #define CP_DEBUG				0x0c1fc
+/* phase 3.4 step 6, from gc_11_0_0_offset.h (U16: regGCVM_CONTEXT1_CNTL 0x1689,
+ * _PAGE_TABLE_BASE/START/END_ADDR_LO32 0x16f5/0x1715/0x1735, regGCVM_INVALIDATE_ENG0_REQ/ACK
+ * 0x16ab/0x16bd, _ADDR_RANGE_LO32 0x16cf; BASE_IDX 0): context n at + (n - 1) * 4 (CNTL) or * 8
+ * (the LO32/HI32 pairs), engine k at + k * 4 (REQ, ACK) or * 8 (ADDR_RANGE). They agree with the
+ * context-0 / engine-17 offsets above. */
+#define GCVM_CONTEXT1_CNTL			0x0a3a4
+#define GCVM_CONTEXT1_PT_START_LO32		0x0a5d4
+#define GCVM_CONTEXT1_PT_END_LO32		0x0a654
+#define GCVM_INVALIDATE_ENG0_REQ		0x0a42c
+#define GCVM_INVALIDATE_ENG0_ACK		0x0a474
+#define GCVM_INVALIDATE_ENG0_ADDR_RANGE_LO32	0x0a4bc
+#define GCVM_INVALIDATE_ENG0_ADDR_RANGE_HI32	0x0a4c0
+#define SH_MEM_BASES				0x2a78c	/* regSH_MEM_BASES 0x09e3, BASE_IDX 1 */
+/* GCVM_CONTEXTn_CNTL as gfxhub_v3_0_setup_vmid_config + amdgpu_gmc_set_vm_fault_masks leave it:
+ * ENABLE_CONTEXT, PAGE_TABLE_DEPTH 3, BLOCK_SIZE 0, RETRY_PERMISSION_OR_INVALID_PAGE_FAULT 0 (the
+ * fields under GCVM_CTX_MASK), the seven *_FAULT_ENABLE_DEFAULT and *_ENABLE_INTERRUPT (bits 9-22) */
+#define GCVM_CTX_MASK		0x007ffeffu
+#define GCVM_CTX_CNTL		0x007ffe07u
 /* S6 golden registers and constants (gfx_v11_0.c:319-340, 2231-2279) */
 #define CGTT_WD_CLK_CTRL			0x3c218
 #define CGTT_GS_NGG_CLK_CTRL			0x3c21c
@@ -169,6 +187,7 @@
 #define IH_SRC_CP_EOP		0xb5	/* GFX_11_0_0__SRCID__CP_EOP_INTERRUPT */
 #define IH_CLIENT_GFX		0x0a	/* SOC21_IH_CLIENTID_GFX: SDMA traps (sdma_v6_0.c:1298) */
 #define IH_SRC_SDMA_TRAP	0x31	/* GFX_11_0_0__SRCID__SDMA_TRAP */
+#define IH_SRC_VM_FAULT		0x00	/* GFX client: UTCL2_1_0__SRCID__FAULT, the GFXHUB (gmc_v11_0.c:810) */
 
 /* gate stages (host.h GATE_GC_HUB .. GATE_IH map to these) */
 enum { GFX_GATE_HUB, GFX_GATE_GC, GFX_GATE_RING, GFX_GATE_SDMA, GFX_GATE_IH, GFX_GATES };
@@ -184,6 +203,9 @@ bool gfx_ih_nbio_allows(uint32 byteoff, uint32 v, uint32 index_now);
  * SDMA0 queue 0's RB_WPTR/HI) */
 bool gfx_ih_runtime_allows(uint32 byteoff);
 bool gfx_run_allows(uint32 byteoff);
+/* step 6: the VM fault handler's one write, GCVM_L2_PROTECTION_FAULT_CNTL bit 0
+ * (CLEAR_PROTECTION_FAULT_STATUS_ADDR, gmc_v11_0.c:138); the caller checks the mask is bit 0 */
+bool gfx_vm_runtime_allows(uint32 byteoff);
 
 /*
  * The GFX window (host.h GFX_CARVE_OFFSET): the firmware staging area of S2 first (it must stay

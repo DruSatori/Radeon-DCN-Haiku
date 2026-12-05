@@ -39,4 +39,21 @@ uint32 gpu3d_sdma_job(uint32* p, uint64 wptr, uint64 ib_mc, uint32 ib_dw, uint64
  * to fence_mc (intr: INT_SEL 2, the CP EOP interrupt), the commit pad; returns the dwords (<= 256) */
 uint32 gpu3d_gfx_kjob(uint32* p, uint64 wptr, uint64 mc, uint32 v, uint64 fence_mc, uint64 seq, bool intr);
 
+/* step 6 (spec 6.3, 6.4; Linux's gfx_v11_0_ring_emit_vm_flush / gmc_v11_0_emit_flush_gpu_tlb,
+ * gmc_v11_0.c:355-400): a kernel job running an IB in a client VM. With pt_base (the root table's
+ * PA | VALID, amdgpu_gmc_pd_addr): the pipeline sync (WAIT_REG_MEM until the 64-bit fence's low dword
+ * equals prev_seq, the job before), WRITE_DATA of GCVM_CONTEXTn_PAGE_TABLE_BASE_ADDR_LO32/HI32, the
+ * write-and-wait of invalidate engine 0 (REQ = 1 << vmid | the L2 PTE/PDE0-2 and L1 bits, until ACK
+ * has 1 << vmid), PFP_SYNC_ME. Then ACQUIRE_MEM (the caches, as Linux's kernel IBs), INDIRECT_BUFFER(
+ * ib_va, ib_dw | vmid << 24), RELEASE_MEM64 seq to fence_mc (INT_SEL 2), the commit pad; returns the
+ * dwords (< 46 + 256) */
+struct gpu3d_vmjob {
+	uint32 vmid;		/* 1-15 */
+	uint64 pt_base;		/* 0: no bind/flush */
+	uint64 ib_va;		/* 48-bit, dword aligned */
+	uint32 ib_dw;
+};
+uint32 gpu3d_gfx_vmjob(uint32* p, uint64 wptr, const struct gpu3d_vmjob* j, uint64 fence_mc, uint64 prev_seq,
+	uint64 seq);
+
 #endif	/* RDCN_GPU3D_RING_H */

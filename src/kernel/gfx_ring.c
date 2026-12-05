@@ -20,11 +20,20 @@ static const uint32 kHub[] = {	/* S5: gfxhub_v3_0_gart_enable + set_fault_enable
 	GCVM_L2_CONTEXT_IDENTITY_PHYS_LO32, GCVM_L2_CONTEXT_IDENTITY_PHYS_HI32,
 	GCVM_INVALIDATE_ENG17_ADDR_RANGE_LO32, GCVM_INVALIDATE_ENG17_ADDR_RANGE_HI32, CP_DEBUG,
 	GCVM_L2_PROTECTION_FAULT_CNTL, GCVM_INVALIDATE_ENG17_REQ,
+	/* step 6: setup_vmid_config of VMIDs 1-15 (CNTL, START/END LO/HI) and engine 0's range */
+#define CTX(i)	GCVM_CONTEXT1_CNTL + 4 * (i), GCVM_CONTEXT1_PT_START_LO32 + 8 * (i), \
+	GCVM_CONTEXT1_PT_START_LO32 + 8 * (i) + 4, GCVM_CONTEXT1_PT_END_LO32 + 8 * (i), \
+	GCVM_CONTEXT1_PT_END_LO32 + 8 * (i) + 4
+	CTX(0), CTX(1), CTX(2), CTX(3), CTX(4), CTX(5), CTX(6), CTX(7), CTX(8), CTX(9), CTX(10), CTX(11),
+	CTX(12), CTX(13), CTX(14),
+#undef CTX
+	GCVM_INVALIDATE_ENG0_ADDR_RANGE_LO32, GCVM_INVALIDATE_ENG0_ADDR_RANGE_HI32,
 };
 static const uint32 kGc[] = {	/* S6: golden settings (11.0.1 list, then 11.0), GRBM_CNTL, SH_MEM_CONFIG, RLC SRM */
 	CGTT_GS_NGG_CLK_CTRL, CGTT_WD_CLK_CTRL, CPF_GCR_CNTL, GL2C_CTRL3, PA_CL_ENHANCE,
 	PA_SC_ENHANCE_3, PA_SC_VRS_SURFACE_CNTL_1, TA_CNTL_AUX, TCP_CNTL2, TCP_CNTL, GRBM_CNTL,
 	GRBM_GFX_CNTL, SH_MEM_CONFIG, RLC_SRM_CNTL, RLC_CSIB_ADDR_HI, RLC_CSIB_ADDR_LO, RLC_CSIB_LENGTH,
+	SH_MEM_BASES,	/* step 6: per VMID 1-15 through GRBM_GFX_CNTL */
 };
 static const uint32 kRing[] = {	/* S7: cp_set_doorbell_range, cp_gfx_resume/start/enable, the ring test */
 	CP_RB_WPTR_DELAY, CP_RB_VMID, GRBM_GFX_CNTL, CP_RB0_CNTL, CP_RB0_WPTR, CP_RB0_WPTR_HI,
@@ -90,6 +99,12 @@ gfx_run_allows(uint32 byteoff)
 {
 	return byteoff == CP_RB0_WPTR || byteoff == CP_RB0_WPTR_HI || byteoff == SDMA0_QUEUE0_RB_WPTR
 		|| byteoff == SDMA0_QUEUE0_RB_WPTR_HI;
+}
+
+bool
+gfx_vm_runtime_allows(uint32 byteoff)
+{
+	return byteoff == GCVM_L2_PROTECTION_FAULT_CNTL;
 }
 
 bool

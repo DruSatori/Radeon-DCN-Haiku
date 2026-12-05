@@ -85,7 +85,7 @@ Kernel add-ons are linked by `tools/link_addon.py`, which makes the Linux-target
 `tests/host_selftest.c` runs the portable logic on the developer PC with no hardware: the EDID mode lists of recorded monitors, the test-pattern generator against a reference decoder, the modeset state machine and slot allocator, the accelerant's list and mode conversion, the cursor layout and converters, and the recorded dry plans replayed through `GATE_MODESET` and `GATE_CURSOR` with mutated writes (a mutated sequence must be refused). It is built and run by `check_build.sh`; by hand:
 
 ```
-cc -Iinclude -Isrc/kernel -Itests/haiku tests/host_selftest.c src/kernel/modeset.c src/kernel/gate_modeset.c src/kernel/gate_cursor.c src/kernel/gfx_fw.c src/kernel/gfx_ring.c src/kernel/gpu3d_ring.c src/kernel/gpu3d_fence.c src/kernel/gpu3d_heap.c
+cc -Iinclude -Isrc/kernel -Itests/haiku tests/host_selftest.c src/kernel/modeset.c src/kernel/gate_modeset.c src/kernel/gate_cursor.c src/kernel/gfx_fw.c src/kernel/gfx_ring.c src/kernel/gpu3d_ring.c src/kernel/gpu3d_fence.c src/kernel/gpu3d_heap.c src/kernel/gpu3d_vm.c
 ./a.out tests/fixtures firmware/amdgpu     # the fetched blobs (tools/fetch_firmware.sh firmware); without them the GFX firmware cases are SKIPPED
 ```
 

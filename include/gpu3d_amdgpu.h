@@ -38,6 +38,18 @@ _Static_assert(sizeof(struct gpu3d_amdgpu_info) == 48, "gpu3d_amdgpu_info");
 
 #define GPU3D_AMDGPU_VA_MAP	1	/* = AMDGPU_VA_OP_MAP .. REPLACE 4 */
 #define GPU3D_AMDGPU_VA_UNMAP	2
+/* gpu3d_amdgpu_va_op.flags: the values of AMDGPU_VM_PAGE_* / AMDGPU_VM_MTYPE_* (amdgpu_drm.h) */
+#define GPU3D_AMDGPU_VM_PAGE_READABLE	(1u << 1)
+#define GPU3D_AMDGPU_VM_PAGE_WRITEABLE	(1u << 2)
+#define GPU3D_AMDGPU_VM_PAGE_EXECUTABLE	(1u << 3)
+#define GPU3D_AMDGPU_VM_PAGE_PRT	(1u << 4)	/* alone, with bo 0 */
+#define GPU3D_AMDGPU_VM_MTYPE_MASK	(0xfu << 5)	/* DEFAULT 0, NC 1, WC 2, CC 3, UC 4, RW 5 */
+#define GPU3D_AMDGPU_VM_MTYPE_NC	(1u << 5)
+#define GPU3D_AMDGPU_VM_MTYPE_WC	(2u << 5)
+#define GPU3D_AMDGPU_VM_MTYPE_CC	(3u << 5)
+#define GPU3D_AMDGPU_VM_MTYPE_UC	(4u << 5)
+#define GPU3D_AMDGPU_VM_MTYPE_RW	(5u << 5)
+#define GPU3D_AMDGPU_VM_PAGE_NOALLOC	(1u << 9)
 #define GPU3D_AMDGPU_VA_CLEAR	3
 #define GPU3D_AMDGPU_VA_REPLACE	4
 struct gpu3d_amdgpu_va_op {

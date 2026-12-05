@@ -14,7 +14,11 @@
  * A BO's kernel area is the source of every CPU mapping (vm_clone_area into the calling team only,
  * B_CLONEABLE_AREA only for SHAREABLE); when the last handle and the last kernel job let go, every
  * clone becomes a null area (a stale mapping faults, spec 6.2/7.3) before the pages are freed.
- * Jobs still use VMID 0 / MC addresses: no per-client VM yet (step 6), no SUBMIT (step 7).
+ * Step 6: a per-client GPU VM (gpu3d_vm.c: 4-level tables from a page-table pool at the start of the
+ * 3D heap, mapped uncached; Linux's geometry, D3), GPU3D_AMDGPU_VA_OP, VMIDs 1-15 bound per client
+ * (D12), the VM fault handler's client marking, and kernel-built jobs in a client VM (the dev command
+ * gpu3d-vm). Mappings hold a BO reference each (spec 6.2: a mapped BO is never released). No SUBMIT
+ * yet (step 7).
  *
  * Other gpu3d opcodes are B_NO_INIT before CLIENT_INIT and B_UNSUPPORTED after it, anything else is
  * B_DEV_INVALID_IOCTL. ioctl rule (spec 3.1): length == sizeof the struct, one copy in, validation of
@@ -32,6 +36,8 @@
 #include "gpu3d_amdgpu.h"
 #include "gpu3d_fence.h"
 #include "gpu3d_heap.h"
+#include "gpu3d_ring.h"
+#include "gpu3d_vm.h"
 
 /* private kernel API (fs/devfs.h, vm/vm.h, util/Random.h, team.h are C++ or private; prototypes as at
  * hrev60072, exported by the kernel) */
@@ -55,7 +61,13 @@ team_id team_get_current_team_id(void);
 	| GPU3D_AMDGPU_BO_VM_ALWAYS_VALID | GPU3D_AMDGPU_BO_EXPLICIT_SYNC | GPU3D_AMDGPU_BO_COHERENT \
 	| GPU3D_AMDGPU_BO_DISCARDABLE)
 #define FEATURES	(GPU3D_FEAT_BO_SHARE | GPU3D_FEAT_BO_IMPORT_AREA | GPU3D_FEAT_FENCE_SHARE \
-	| GPU3D_FEAT_CPU_COHERENT)
+	| GPU3D_FEAT_CPU_COHERENT | GPU3D_FEAT_CLIENT_VM)
+#define PT_POOL_PAGES	2048	/* 8 MiB of page tables at the start of the 3D heap */
+#define PT_CLIENT_MAX	512	/* tables per client (a hostile client cannot take the pool alone) */
+#define MAX_MAPS	4096	/* mapping pieces per client */
+#define VA_FLAGS	(GPU3D_AMDGPU_VM_PAGE_READABLE | GPU3D_AMDGPU_VM_PAGE_WRITEABLE \
+	| GPU3D_AMDGPU_VM_PAGE_EXECUTABLE | GPU3D_AMDGPU_VM_PAGE_PRT | GPU3D_AMDGPU_VM_MTYPE_MASK \
+	| GPU3D_AMDGPU_VM_PAGE_NOALLOC)
 
 struct bo {
 	int32 ref;		/* handles + kernel jobs (sLock) */
@@ -89,6 +101,12 @@ struct client {
 	void** fences;		/* struct g3_fence* (one reference each) */
 	uint32 nfences;
 	uint64 dev_bytes, sys_bytes;	/* through its handles, for the caps */
+	int32 busy;		/* dev commands using it (the free hook waits for 0) */
+	struct gpu3d_vm vm;	/* bo_lock */
+	int32 faults;		/* VM faults of its VMID; the last one below (sLock) */
+	uint64 fault_addr;
+	uint32 fault_status, fault_vmid;
+	bool fault_write;
 };
 
 struct share {
@@ -112,6 +130,14 @@ static struct gpu3d_heap sHeap;
 static uint64 sHeapBytes, sRamBytes, sGttCap, sGttUsed;
 static int32 sBos;
 static uint32 sRetIrq, sRetPoll;
+/* step 6: the page-table pool (heap pages [0, PT_POOL_PAGES), mapped uncached: every table write
+ * reaches memory before the ring kick that flushes) and the VMIDs (sLock) */
+static struct gpu3d_heap sPtHeap;
+static area_id sPtArea = -1;
+static uint8* sPt;
+static uint64 sPtPa;
+static struct gpu3d_vmids sVmids;
+static int32 sVmFaults;
 
 static void
 lock(void)
@@ -245,6 +271,20 @@ gpu3d_publish(void)
 		return;
 	}
 	sHeapBytes = (uint64)sHeap.pages * B_PAGE_SIZE;
+	/* spec 6.1/6.3: page tables from the heap's start, zeroed per table at allocation; uncached
+	 * rather than WC + sfence (U5): page-table writes are few and must never sit in a WC buffer */
+	int64 first = gpu3d_heap_alloc(&sHeap, PT_POOL_PAGES, 1);
+	sPtPa = gHost.carve_phys - gHost.carve_vram_off + GPU3D_HEAP_OFFSET + (uint64)first * B_PAGE_SIZE;
+	if (first >= 0)
+		sPtArea = map_physical_memory("gpu3d page tables", sPtPa, PT_POOL_PAGES * B_PAGE_SIZE,
+			B_ANY_KERNEL_ADDRESS | B_UNCACHED_MEMORY, B_KERNEL_READ_AREA | B_KERNEL_WRITE_AREA, (void**)&sPt);
+	if (sPtArea < 0 || !gpu3d_heap_init(&sPtHeap, PT_POOL_PAGES)) {
+		report("gpu3d: no page-table pool (%s); node not published\n", strerror(first < 0 ? B_NO_MEMORY
+			: sPtArea));
+		sName[0] = '\0';
+		gpu3d_free();
+		return;
+	}
 	status_t st = devfs_rescan_driver(DRIVER_NAME);
 	report("gpu3d: node /dev/%s %s (api %u, amdgpu extension %u); 3D heap VRAM 0x%llx-0x%llx (%u"
 		" pages, MC 0x%llx), GTT cap %llu MiB of %llu MiB RAM\n", sName,
@@ -252,6 +292,9 @@ gpu3d_publish(void)
 		(unsigned long long)GPU3D_HEAP_OFFSET, (unsigned long long)(GPU3D_HEAP_OFFSET + sHeapBytes),
 		sHeap.pages, (unsigned long long)(gHost.fb_mc_base + GPU3D_HEAP_OFFSET),
 		(unsigned long long)(sGttCap >> 20), (unsigned long long)(sRamBytes >> 20));
+	report("gpu3d: page-table pool %u tables at PA 0x%llx (uncached); client VA 0x%llx-0x%llx (48-bit, 4"
+		" levels), VMIDs 1-15\n", PT_POOL_PAGES, (unsigned long long)sPtPa, GPU3D_VM_BOTTOM,
+		0xffff000000000000ull | (GPU3D_VM_TOP - 1));
 }
 
 const char*
@@ -263,6 +306,10 @@ gpu3d_node(void)
 void
 gpu3d_free(void)
 {
+	if (sPtArea >= 0)
+		delete_area(sPtArea);
+	sPtArea = -1;
+	gpu3d_heap_fini(&sPtHeap);
 	gpu3d_heap_fini(&sHeap);
 	free(sShare);
 	sShare = NULL;
@@ -1008,6 +1055,141 @@ bo_import_area(struct client* c, void* arg, size_t len)
 	return st;
 }
 
+/* ---- the per-client VM (step 6) ---- */
+static uint64*
+pt_table(void* ctx, uint64 pa)
+{
+	return (uint64*)(sPt + (pa - sPtPa));
+}
+
+static uint64
+pt_alloc(void* ctx)
+{
+	struct client* c = ctx;
+	if (c->vm.tables >= PT_CLIENT_MAX)
+		return 0;
+	lock();
+	int64 i = gpu3d_heap_alloc(&sPtHeap, 1, 1);
+	unlock();
+	if (i < 0)
+		return 0;
+	memset(sPt + i * B_PAGE_SIZE, 0, B_PAGE_SIZE);
+	return sPtPa + (uint64)i * B_PAGE_SIZE;
+}
+
+static void
+pt_free(void* ctx, uint64 pa)
+{
+	lock();
+	gpu3d_heap_free(&sPtHeap, (uint32)((pa - sPtPa) / B_PAGE_SIZE), 1);
+	unlock();
+}
+
+/* the PTE of bo's page at off: device pages by their physical alias (FB_OFFSET << 24 + VRAM offset,
+ * as bo_alloc maps them), system pages (wired: B_FULL_LOCK or a locked import) by get_memory_map */
+static uint64
+pt_pte(void* ctx, void* bo, uint64 off, uint32 flags)
+{
+	struct bo* b = bo;
+	bool coherent = (b->flags & GPU3D_AMDGPU_BO_COHERENT) != 0;
+	if (b->domain == GPU3D_DOMAIN_DEVICE)
+		return gpu3d_pte(gHost.carve_phys - gHost.carve_vram_off + GPU3D_HEAP_OFFSET
+			+ (uint64)b->first * B_PAGE_SIZE + off, flags, false, coherent);
+	physical_entry pe;
+	if (get_memory_map(b->kaddr + off, B_PAGE_SIZE, &pe, 1) != B_OK)
+		return 0;	/* never for wired pages; an invalid PTE faults instead of reaching anything */
+	return gpu3d_pte(pe.address, flags, true, coherent);
+}
+
+static void
+pt_bo_ref(void* ctx, void* bo, int d)
+{
+	struct bo* b = bo;
+	if (d < 0) {
+		bo_put(b);
+		return;
+	}
+	lock();
+	b->ref++;
+	unlock();
+}
+
+static struct gpu3d_vm_ops
+vm_ops(struct client* c)
+{
+	struct gpu3d_vm_ops o = { pt_table, pt_alloc, pt_free, pt_pte, pt_bo_ref, c };
+	return o;
+}
+
+/*
+ * GPU3D_AMDGPU_VA_OP (spec 4.1; amdgpu_gem_va_ioctl, amdgpu_gem.c:864-1040): synchronous. MAP and
+ * REPLACE take a BO handle of this client (owned or imported) and the flags READABLE | WRITEABLE |
+ * EXECUTABLE | MTYPE_* (DEFAULT..RW) | NOALLOC, or PRT alone with bo 0; UNMAP the handle and the
+ * mapping's start (size ignored); CLEAR bo 0 and a range. va canonical, page aligned, outside the
+ * reserved bottom and top (B_NOT_ALLOWED). The tables change under bo_lock (no kernel job of this
+ * client is in flight then: gpu3d-vm holds it); the TLB is flushed by the client's next job.
+ */
+static status_t
+va_op(struct client* c, void* arg, size_t len)
+{
+	struct gpu3d_amdgpu_va_op a;
+	CIN(a);
+	bool prt = (a.flags & GPU3D_AMDGPU_VM_PAGE_PRT) != 0, clr = a.op == GPU3D_AMDGPU_VA_CLEAR;
+	uint64 va48;
+	if (a.reserved != 0 || a.reserved2[0] != 0 || a.reserved2[1] != 0 || a.op < GPU3D_AMDGPU_VA_MAP
+		|| a.op > GPU3D_AMDGPU_VA_REPLACE || (a.flags & ~VA_FLAGS) != 0
+		|| (a.flags & GPU3D_AMDGPU_VM_MTYPE_MASK) > GPU3D_AMDGPU_VM_MTYPE_RW
+		|| (prt && a.flags != GPU3D_AMDGPU_VM_PAGE_PRT) || (clr && a.flags != 0)
+		|| ((clr || prt) ? a.bo != 0 : a.bo == 0))
+		return B_BAD_VALUE;
+	status_t st = gpu3d_va_check(a.va, a.op == GPU3D_AMDGPU_VA_UNMAP ? B_PAGE_SIZE : a.size, &va48);
+	if (st != B_OK)
+		return st;
+	acquire_sem(c->bo_lock);
+	struct bo_h* bh = a.bo != 0 ? h_get(c->bos, c->nbos, a.bo) : NULL;
+	struct bo* b = bh != NULL ? bh->bo : NULL;
+	struct gpu3d_vm_ops o = vm_ops(c);
+	if (a.bo != 0 && b == NULL)
+		st = B_BAD_VALUE;
+	else if (a.op == GPU3D_AMDGPU_VA_UNMAP)
+		st = gpu3d_vm_unmap(&o, &c->vm, b, va48);
+	else if (clr)
+		st = gpu3d_vm_clear(&o, &c->vm, va48, a.size);
+	else
+		st = gpu3d_vm_map(&o, &c->vm, b, b != NULL ? b->size : ~0ull, va48, a.bo_offset, a.size, a.flags,
+			a.op == GPU3D_AMDGPU_VA_REPLACE);
+	release_sem(c->bo_lock);
+	return st;
+}
+
+/* the IH handler's (or the poll's) fault: the VMID's owner is marked FAULTED (spec 6.3: its contexts
+ * PAGE_FAULT | GUILTY | LOST once contexts exist, step 7); nothing is stopped */
+void
+gpu3d_vm_fault(uint32 vmid, uint64 addr, uint32 status, bool write, bool iv)
+{
+	uint32 id = 0;
+	if (sLock >= 0) {
+		lock();
+		struct client* c = vmid >= 1 && vmid <= 15 ? sVmids.owner[vmid] : NULL;
+		if (c != NULL) {
+			c->fault_addr = addr;
+			c->fault_status = status;
+			c->fault_vmid = vmid;
+			c->fault_write = write;
+			atomic_add(&c->faults, 1);
+			id = c->id;
+		}
+		unlock();
+	}
+	if (atomic_add(&sVmFaults, 1) < 64)
+		report("gpu3d: VM fault (%s) VMID %u address 0x%llx %s, GCVM_L2_PROTECTION_FAULT_STATUS 0x%08x"
+			" (client %s CID %u, PERMISSION_FAULTS 0x%x MAPPING_ERROR %u WALKER_ERROR %u MORE_FAULTS %u):"
+			" %s%u%s\n", iv ? "IV" : "polled status", vmid, (unsigned long long)addr, write ? "write" : "read",
+			status, gfx_fault_client(status), (status >> 9) & 0xff, (status >> 4) & 0xf, (status >> 8) & 1,
+			(status >> 1) & 7, status & 1, id != 0 ? "gpu3d client " : "no client holds the VMID",
+			id, id != 0 ? " marked FAULTED; the engine keeps running" : "");
+}
+
 /* ---- kernel jobs (gfx.c) and the dev commands of the box test ---- */
 void
 gpu3d_kjob_done(void* arg, bool irq)
@@ -1060,6 +1242,109 @@ parse3(const char* p, uint32* id, int32* h, uint64* v, const char** rest)
 }
 
 /*
+ * gpu3d-vm <client> <dwords> <ib va>: a kernel job running the client's IB (its bytes in a BO it
+ * mapped executable) in the client's VM at its VMID, bound and flushed first when needed; waited for
+ * (2 s), then a fault of the job is waited for (the IV, 100 ms; else the polled status). The client's
+ * bo_lock is held throughout: no VA_OP changes the tables under the job.
+ */
+static status_t
+vm_job(const char* p)
+{
+	uint32 id;
+	int32 dw;
+	uint64 va, va48 = 0, seq = 0;
+	const char* rest;
+	if (!parse3(p, &id, &dw, &va, &rest) || *rest != '\0' || dw <= 0 || dw > 16384 || va % 4 != 0
+		|| (va >= GPU3D_VM_HOLE_START && va < GPU3D_VM_HOLE_END))
+		return B_BAD_VALUE;
+	if (sLock < 0)
+		return B_NO_INIT;
+	va48 = va & 0x0000ffffffffffffull;
+	struct kjob* j = calloc(1, sizeof(*j));
+	struct g3_fence* f = NULL;
+	lock();
+	struct client* c = find_client(id);
+	status_t st = c == NULL ? B_BAD_VALUE : j == NULL ? B_NO_MEMORY : B_OK;
+	if (st == B_OK) {
+		atomic_add(&c->busy, 1);
+		f = g3_fence_new(false, false, 0);
+		st = f != NULL ? g3_sp_queue(f, 0, &j->sp) : B_NO_MEMORY;
+	}
+	unlock();
+	if (c == NULL || st != B_OK) {
+		if (f != NULL) {
+			lock();
+			g3_fence_put(f);
+			unlock();
+		}
+		if (c != NULL)
+			atomic_add(&c->busy, -1);
+		free(j);
+		return st;
+	}
+	acquire_sem(c->bo_lock);
+	const struct gpu3d_map* m = gpu3d_vm_find(&c->vm, va48);
+	/* spec 7.4 item 4: the IB inside one executable mapping (a clean error, not a GPU fault) */
+	if (m == NULL || (m->flags & GPU3D_AMDGPU_VM_PAGE_EXECUTABLE) == 0 || m->bo == NULL
+		|| va48 + (uint64)dw * 4 > m->va + m->size)
+		st = B_BAD_VALUE;
+	bool bind = false, flush = false;
+	uint32 vmid = 0;
+	int32 f0 = atomic_get(&c->faults);
+	struct gpu3d_vmjob vj = { 0, 0, va48, (uint32)dw };
+	if (st == B_OK) {
+		lock();
+		vmid = gpu3d_vmid_get(&sVmids, c, c->vm.vmid, &bind);
+		c->vm.vmid = vmid;
+		unlock();
+		flush = bind || c->vm.flushed_seq != c->vm.tlb_seq;
+		vj.vmid = vmid;
+		vj.pt_base = flush ? gpu3d_pde(c->vm.root) : 0;
+		st = gfx_vmjob(&vj, j, &seq);
+		if (st == B_OK)
+			c->vm.flushed_seq = c->vm.tlb_seq;
+		else if (bind) {	/* never programmed: the next job binds again */
+			lock();
+			gpu3d_vmid_put(&sVmids, c, vmid);
+			unlock();
+		}
+	}
+	if (st != B_OK) {	/* no job: the point still signals */
+		lock();
+		g3_sp_complete(j->sp);
+		g3_sp_put(j->sp);
+		unlock();
+		free(j);
+	} else {		/* j is the retire path's now */
+		uint64 zero = 0;
+		uint32 first;
+		st = fence_wait(&f, &zero, 1, 0, (system_time() + 2000000) * 1000, &first);
+		for (int i = 0; st == B_OK && i < 100 && atomic_get(&c->faults) == f0; i++) {
+			if (i >= 5 && gfx_vm_fault_status() == 0)
+				break;	/* no fault pending */
+			snooze(1000);
+		}
+		if (st == B_OK && atomic_get(&c->faults) == f0)
+			gfx_vm_fault_poll();
+	}
+	release_sem(c->bo_lock);
+	char fl[96] = "none";
+	lock();
+	int32 nf = c->faults;
+	if (nf != f0)
+		snprintf(fl, sizeof(fl), "VMID %u address 0x%llx %s status 0x%08x", c->fault_vmid,
+			(unsigned long long)c->fault_addr, c->fault_write ? "write" : "read", c->fault_status);
+	g3_fence_put(f);
+	unlock();
+	report("gpu3d-vm: client %u VMID %u%s PT base 0x%llx, IB 0x%llx %d dwords, seq %llu: %s; fault: %s;"
+		" client faults %d, tables %u, mappings %u\n", id, vmid, bind ? " (bound, flushed)" : flush ? " (flushed)"
+		: "", (unsigned long long)gpu3d_pde(c->vm.root), (unsigned long long)va48, dw, (unsigned long long)seq,
+		st == B_OK ? "retired" : strerror(st), fl, nf, c->vm.tables, c->vm.n);
+	atomic_add(&c->busy, -1);
+	return st;
+}
+
+/*
  * gpu3d                                   the counters (objects alive, heap, retire paths)
  * gpu3d-fence <client> <fence> <point> [nointr]
  *     a kernel job (WRITE_DATA to a scratch dword + RELEASE_MEM64) whose completion signals the
@@ -1067,6 +1352,7 @@ parse3(const char* p, uint32* id, int32* h, uint64* v, const char** rest)
  * gpu3d-bo <client> <handle> <value>
  *     a kernel job writing value to the first dword of the client's device BO through its VMID-0 MC
  *     address, waited for (2 s); the line names the MC and VRAM address of the BO
+ * gpu3d-vm <client> <dwords> <ib va>       step 6, above
  */
 status_t
 gpu3d_command(const char* cmd)
@@ -1075,13 +1361,20 @@ gpu3d_command(const char* cmd)
 		if (sLock < 0)
 			return B_NO_INIT;
 		lock();
+		uint32 bound = 0;
+		for (int i = 1; i < 16; i++)
+			bound += sVmids.owner[i] != NULL;
 		report("gpu3d: clients %d, fence objects alive %d, BOs %d (heap %u of %u pages used, GTT %llu of"
-			" %llu bytes), share tokens %u, kernel jobs retired on the EOP IV %u, by the 1 ms poll %u\n",
+			" %llu bytes), share tokens %u, kernel jobs retired on the EOP IV %u, by the 1 ms poll %u; page"
+			" tables %u of %u, VMIDs bound %u, VM faults %d\n",
 			atomic_get(&sClients), g3_live, sBos, sHeap.used, sHeap.pages,
-			(unsigned long long)sGttUsed, (unsigned long long)sGttCap, sShareN, sRetIrq, sRetPoll);
+			(unsigned long long)sGttUsed, (unsigned long long)sGttCap, sShareN, sRetIrq, sRetPoll,
+			sPtHeap.used, sPtHeap.pages, bound, atomic_get(&sVmFaults));
 		unlock();
 		return B_OK;
 	}
+	if (strncmp(cmd, "gpu3d-vm ", 9) == 0)
+		return vm_job(cmd + 9);
 	bool isFence = strncmp(cmd, "gpu3d-fence ", 12) == 0, isBo = strncmp(cmd, "gpu3d-bo ", 9) == 0;
 	if (!isFence && !isBo)
 		return B_DEV_INVALID_IOCTL;
@@ -1173,6 +1466,7 @@ g3_open(const char* name, uint32 flags, void** cookie)
 		atomic_add(&sClients, -1);
 		return B_NO_MEMORY;
 	}
+	c->vm.max = MAX_MAPS;
 	lock();
 	c->next = sClientList;
 	sClientList = c;
@@ -1201,6 +1495,13 @@ g3_free(void* cookie)
 		if (c->fences[i] != NULL)
 			g3_fence_put(c->fences[i]);
 	unlock();
+	while (atomic_get(&c->busy) != 0)	/* a gpu3d-vm found it before it left the list */
+		snooze(1000);
+	lock();
+	gpu3d_vmid_put(&sVmids, c, c->vm.vmid);	/* after the last job bound it; a later IV names no one */
+	unlock();
+	struct gpu3d_vm_ops o = vm_ops(c);
+	gpu3d_vm_fini(&o, &c->vm);	/* the mappings' BO references, the tables */
 	for (uint32 i = 0; i < c->nbos; i++)
 		if (c->bos[i] != NULL)
 			handle_close(c, (int32)i + 1);
@@ -1224,7 +1525,10 @@ get_info(void* arg, size_t len)
 	i.driver_version = GPU3D_AMDGPU_API_VERSION;
 	i.page_size = B_PAGE_SIZE;
 	i.features = FEATURES;
-	/* no engine, VA range, SUBMIT or job limit is offered to clients yet (steps 6-7) */
+	/* no engine, SUBMIT or job limit is offered to clients yet (step 7); the VA range (step 6) is the
+	 * canonical [AMDGPU_VA_RESERVED_BOTTOM, 2^48 - AMDGPU_VA_RESERVED_TOP), hole included */
+	i.va_start = GPU3D_VM_BOTTOM;
+	i.va_end = 0xffff000000000000ull | (GPU3D_VM_TOP - 1);
 	i.domain_mask = GPU3D_DOMAIN_SYSTEM | GPU3D_DOMAIN_DEVICE;
 	i.domain_size[0] = sGttCap;
 	i.domain_size[1] = sHeapBytes;
@@ -1293,6 +1597,7 @@ g3_control(void* cookie, uint32 op, void* arg, size_t len)
 		case GPU3D_FENCE_TRANSFER:	return fence_transfer(c, arg, len);
 		case GPU3D_FENCE_EXPORT:	return fence_export(c, arg, len);
 		case GPU3D_FENCE_IMPORT:	return fence_import(c, arg, len);
+		case GPU3D_AMDGPU_VA_OP:	return va_op(c, arg, len);
 	}
 	return B_UNSUPPORTED;	/* contexts, BO_WAIT_IDLE, SUBMIT, the amdgpu ops: steps 6-8 */
 }

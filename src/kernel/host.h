@@ -90,7 +90,9 @@ void host_wr32(void* h, uint32 dword, uint32 v, const char* who);
 /* run-time writers (D11): each class an exact allow-list (gfx_ring.c), any gate, untraced, one
  * lock for all classes with interrupts off, so a read-modify-write (mask != ~0: the bits of v under
  * mask replace the register's) is atomic against the IH top half; false: refused */
-enum { RUN_IH, RUN_GFX };	/* IH_RB_RPTR / IH_RB_CNTL; CP_RB0_WPTR(_HI), SDMA0 queue 0 RB_WPTR(_HI) */
+/* IH_RB_RPTR / IH_RB_CNTL; CP_RB0_WPTR(_HI), SDMA0 queue 0 RB_WPTR(_HI); GCVM_L2_PROTECTION_FAULT_CNTL
+ * bit 0 only (step 6, the VM fault handler) */
+enum { RUN_IH, RUN_GFX, RUN_VM };
 bool host_run_wr32(int cls, uint32 dword, uint32 mask, uint32 v);
 
 uint32 trace_seq(void);
@@ -172,6 +174,16 @@ status_t gfx_run_test(uint32 n);
  * unload). B_NO_INIT: the ring is not live; B_BUSY: gpu3d-ring runs or 64 jobs are pending */
 status_t gfx_kjob(uint64 mc, uint32 v, bool intr, void* arg, uint64* seq);
 void gpu3d_kjob_done(void* arg, bool irq);
+/* step 6: a kernel job in a client VM (gpu3d_ring.h struct gpu3d_vmjob: the PT base write and flush
+ * when pt_base != 0, then the IB at its VMID), retired as gfx_kjob's; B_NO_INIT, B_BUSY as there */
+struct gpu3d_vmjob;
+status_t gfx_vmjob(const struct gpu3d_vmjob* j, void* arg, uint64* seq);
+/* step 6: GCVM_L2_PROTECTION_FAULT_STATUS (the dummy read first) and, when it is not 0, the fault
+ * decoded, cleared and handed to gpu3d_vm_fault (the polled fallback of the IH handler) */
+uint32 gfx_vm_fault_status(void);
+void gfx_vm_fault_poll(void);
+/* gpu3d_dev.c: a GFXHUB fault of vmid at addr (iv: from the IH, else polled): its client FAULTED */
+void gpu3d_vm_fault(uint32 vmid, uint64 addr, uint32 status, bool write, bool iv);
 /* gpu3d_dev.c (docs/3D-KERNEL-INTERFACE.md step 2): the 3D node gpu/radeon_dcn_<bdf>. publish: after
  * S0-S9 passed (psp.c), rescans this driver's devices; node: its devfs name (NULL before); find:
  * its hooks for that name */

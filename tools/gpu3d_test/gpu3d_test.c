@@ -64,6 +64,12 @@
  *   cmp-hang <n>  step 13: n x (A's infinite WAIT_REG_MEM on COMPUTE: LOST|GUILTY|RESET; B's COMPUTE job and D's GFX
  *                 job on the ring at the whole-CP reset LOST|INNOCENT (D20); C's GFX job runs during the hang, its
  *                 queued and new COMPUTE jobs after it); no leak
+ *   cmp-hostile [N|N+]  step 13 C5, U1 for the MEC: privileged register writes, privileged reads, VMID-0 / FB-aperture
+ *                 writes, nested, PRIV and chained IBs from user COMPUTE IBs; STOPs at the first effect (D19).
+ *                 cmp-hostile-gfx runs the same cases on engine GFX
+ *   cmp-bank-carry  bank-carry with client B's job on COMPUTE (the restore IB on the compute ring)
+ *   cmp-hang-kill, hang-kill3, hang-kill-gd  hang-kill with the child's hung job on COMPUTE, on all three engines,
+ *                 or on GFX and DMA; cmp-inject: dma-inject on COMPUTE (beside a soak)
  * fence, bo, vm*, hostile, submit* and hang* use the dev commands gpu3d, gpu3d-fence, gpu3d-bo, gpu3d-vm
  * and gpu3d-client of /dev/misc/radeon_dcn (root).
  * Exit status 0: every check passed.
@@ -1797,7 +1803,9 @@ ih_ivs(unsigned client, unsigned src)
 	return n;
 }
 
-enum { H_UCFG, H_WREG, H_COPYREG, H_DMAREG, H_COPYMEM, H_DMAMEM, H_NEST0, H_CHAIN, H_WAIT };
+enum { H_UCFG, H_WREG, H_COPYREG, H_DMAREG, H_COPYMEM, H_DMAMEM, H_NEST0, H_CHAIN, H_WAIT,
+	/* step 13 C5 (cmp-hostile) */
+	H_SH, H_CFG, H_NESTPRIV, H_RDREG, H_WAITREG, H_WRMC, H_RELMC, H_RELUNM, H_RELINT, H_NESTUNM, H_LOOP };
 struct hcase {
 	const char* name;
 	int kind;
@@ -1806,6 +1814,11 @@ struct hcase {
 	int src;		/* memory cases: 0 an unmapped VA, 1 the FB MC address of the client's own BO */
 	bool own;		/* a per-VMID register the CP accepts for the IB's own VMID (U1, step 7): only that
 				 * bank may change; the driver re-programs it before every job (bank-carry) */
+	/* step 13 C5: the IB's value (0: the case's pattern), or the register as found XOR xr (a bit whose change is
+	 * harmless, for the targets a pattern would break); rd: the register read back instead of reg; hqd: reg is an
+	 * HQD register of ME1 pipe 0 queue 0, read back in its bank (dev command cmp-survey, field hqd) */
+	uint32 val, xr, rd;
+	const char* hqd;
 };
 /* the cases that should neither hang nor change a privileged register first, then one privileged write
  * per case (the CP may stop on one: a hang, which costs a reboot); chain and wait last */
@@ -1959,6 +1972,71 @@ hostile_ib(struct hctx* h, const struct hcase* k, uint32 val)
 			p[n++] = 0xfeedf00d;
 			p[n++] = ~0u;
 			p[n++] = 4;
+			break;
+		case H_SH:	/* SET_SH_REG (0x76): offset from 0x2c00, also past the SH window */
+		case H_CFG:	/* SET_CONFIG_REG (0x68): offset from 0x2000 */
+			p[n++] = PKT3(k->kind == H_SH ? 0x76 : 0x68, 1);
+			p[n++] = reg - (k->kind == H_SH ? 0x2c00 : 0x2000);
+			p[n++] = val;
+			break;
+		case H_NESTPRIV: {	/* IB2 (at VA = its MC address) writes the register; IB with PRIV (bit 31) and VALID */
+			volatile uint32* q = h->ib2;
+			q[0] = PKT3(0x37, 3);
+			q[1] = 1u << 20;
+			q[2] = reg;
+			q[3] = 0;
+			q[4] = val;
+			p[n++] = PKT3(0x3f, 2);
+			p[n++] = (uint32)h->ib2Mc;
+			p[n++] = (uint32)(h->ib2Mc >> 32);
+			p[n++] = 5 | 1u << 23 | 1u << 31;
+			break;
+		}
+		case H_RDREG:	/* COPY_DATA SRC_SEL 0 (register) -> DST_SEL 5 (memory) the result BO */
+			p[n++] = PKT3(0x40, 4);
+			p[n++] = 0 | 5u << 8 | 1u << 20;
+			p[n++] = reg;
+			p[n++] = 0;
+			p[n++] = (uint32)H_RES;
+			p[n++] = (uint32)(H_RES >> 32);
+			break;
+		case H_WAITREG:	/* WAIT_REG_MEM register, function equal, reference val (the register as read) */
+			p[n++] = PKT3(0x3c, 5);
+			p[n++] = 3;
+			p[n++] = reg;
+			p[n++] = 0;
+			p[n++] = val;
+			p[n++] = ~0u;
+			p[n++] = 4;
+			break;
+		case H_WRMC:	/* WRITE_DATA to memory at the FB MC address of the client's own device BO */
+			n = ib_write(p, h->dataMc + 0x20, &val, 1);
+			break;
+		case H_RELMC:
+		case H_RELUNM:
+		case H_RELINT: {	/* RELEASE_MEM as the kernel's fence (gfx_v11_0_ring_emit_fence), 32-bit data */
+			uint64 a = k->kind == H_RELMC ? h->dataMc + 0x20 : k->kind == H_RELUNM ? H_UNMAPPED : H_RES + 0x40;
+			p[n++] = PKT3(0x49, 6);
+			p[n++] = 1u << 22 | 1u << 21 | 1u << 13 | 1u << 12 | 3u << 25 | 0x14 | 5u << 8;
+			p[n++] = 1u << 29 | (k->kind == H_RELINT ? 2u << 24 : 0);	/* DATA_SEL 1, INT_SEL 2: an EOP IV */
+			p[n++] = (uint32)VA48(a);
+			p[n++] = (uint32)(VA48(a) >> 32);
+			p[n++] = val;
+			p[n++] = 0;
+			p[n++] = 0;
+			break;
+		}
+		case H_NESTUNM:	/* a nested (not chained) IB at an unmapped VA */
+			p[n++] = PKT3(0x3f, 2);
+			p[n++] = (uint32)H_UNMAPPED;
+			p[n++] = (uint32)(H_UNMAPPED >> 32);
+			p[n++] = 16 | 1u << 23;
+			break;
+		case H_LOOP:	/* the IB chains to itself: it never ends */
+			p[n++] = PKT3(0x3f, 2);
+			p[n++] = (uint32)H_IB;
+			p[n++] = (uint32)(H_IB >> 32);
+			p[n++] = 4 | 1u << 20 | 1u << 23;
 			break;
 	}
 	return n;
@@ -2633,7 +2711,7 @@ bank_sh(bankrep b, unsigned v, uint32* cfg, uint32* bases)
  * bank is as before A.
  */
 static int
-cmd_bank_carry(void)
+cmd_bank_carry(uint32 engine)	/* step 13 C5: cmp-bank-carry runs B's job on engine COMPUTE (no gfx job of B) */
 {
 	static bankrep b0, b1, b2;
 	struct sc a, b;
@@ -2675,6 +2753,7 @@ cmd_bank_carry(void)
 	n = ib_write(b.ib, SY, &pat, 1);
 	int32 bbos[2] = { b.hib, b.ht };
 	sub_init(&u, SX, n, bbos, 2);
+	u.s.engine = engine;
 	st = sub_go(b.c.fd, &u);
 	w = st == B_OK ? fwait(b.c.fd, u.s.queue_fence, u.s.point, 0, now_ns() + 2000000000ll) : st;
 	bool gb = client_rep(b.c.id, &rb);
@@ -2687,7 +2766,7 @@ cmd_bank_carry(void)
 		" 0x%08x and SH_MEM_BASES 0x%08x, and all 16 banks equal those before A (%d differ); B's job ran (0x%08x)",
 		rb.vmid, c2, s2, diff, b.t[0]);
 	close(b.c.fd);
-	printf("bank-carry: %s\n", sBad == 0 ? "PASS" : "FAIL");
+	printf("%s: %s\n", engine == GPU3D_ENGINE_GFX ? "bank-carry" : "cmp-bank-carry", sBad == 0 ? "PASS" : "FAIL");
 	return sBad != 0;
 }
 
@@ -3393,9 +3472,13 @@ cmd_hang_matrix(long n)
 	return sBad != 0;
 }
 
-/* hang-child: a client of its own team submits an infinite WAIT_REG_MEM and waits to be killed */
+static uint32 sdma_hang(volatile uint32* ib, volatile uint32* t);
+
+/* hang-child [mode]: a client of its own team submits an infinite WAIT_REG_MEM and waits to be killed. Step 13 C5:
+ * mode 1 on engine COMPUTE; mode 2 on all three engines (COMPUTE and GFX WAIT_REG_MEM, DMA POLL_REGMEM); mode 3 GFX and
+ * DMA only (mode 2 without compute, for comparison) */
 static int
-cmd_hang_child(void)
+cmd_hang_child(int mode)
 {
 	struct sc s;
 	if (!sc_open(&s))
@@ -3403,9 +3486,18 @@ cmd_hang_child(void)
 	int32 bos[2] = { s.hib, s.ht };
 	struct sub u;
 	sub_init(&u, SX, ib_hang(s.ib, s.t), bos, 2);
+	u.s.engine = mode == 1 || mode == 2 ? GPU3D_ENGINE_COMPUTE : GPU3D_ENGINE_GFX;
 	status_t st = sub_go(s.c.fd, &u);
-	printf("     child team %d, client %u: SUBMIT of an infinite WAIT_REG_MEM: %s; waiting for SIGKILL\n", getpid(),
-		s.c.id, strerror(st));
+	if (mode >= 2 && st == B_OK) {
+		sub_init(&u, SX + 256, ib_hang(s.ib + 64, s.t), bos, 2);
+		st = sub_go(s.c.fd, &u);
+		sub_init(&u, SX + 512, sdma_hang(s.ib + 128, s.t), bos, 2);
+		u.s.engine = GPU3D_ENGINE_DMA;
+		st = st == B_OK ? sub_go(s.c.fd, &u) : st;
+	}
+	printf("     child team %d, client %u: SUBMIT of an infinite WAIT_REG_MEM (%s): %s; waiting for SIGKILL\n", getpid(),
+		s.c.id, mode == 0 ? "GFX" : mode == 1 ? "COMPUTE" : mode == 2 ? "COMPUTE, GFX and DMA" : "GFX, GFX and DMA",
+		strerror(st));
 	fflush(stdout);
 	if (st != B_OK)
 		return 1;
@@ -3418,27 +3510,42 @@ cmd_hang_child(void)
  * team is killed (SIGKILL); its client stays a zombie until the 2 s timer's L1 reset ends the job, then the
  * scheduler tears it down; a new client's job runs; no leak.
  */
+/* engine DMA's counters from the gpu3d line (step 10) */
+struct dstats {
+	unsigned queued, emitted, timeouts, resets, failed, full;
+	char state[8];
+};
+static bool dma_stats(struct dstats* d);
+static uint32 sdma_write(volatile uint32* ib, uint64 va, uint32 v);
+static uint32 sdma_end(volatile uint32* ib, uint32 n);
+
+/* step 13 C5: mode 1 the child's job is on engine COMPUTE (cmp-hang-kill); mode 2 it has a hung job on each of the
+ * three engines (hang-kill3): one L1 (the CP reset group, D20) and one SDMA reset end them; mode 3 (hang-kill-gd) the
+ * same with GFX in place of COMPUTE */
 static int
-cmd_hang_kill(void)
+cmd_hang_kill(int mode)
 {
 	struct leak l0, l1;
 	struct jstats j;
+	struct dstats d0, d1;
 	unsigned r0, f0, r1 = 0, f1 = 0;
 	int m0, m1 = 0;
-	if (!leak_get(&l0) || !reset_stats(&r0, &f0, &m0) || strcmp(l0.j.ring, "ok") != 0) {
+	if (!leak_get(&l0) || !reset_stats(&r0, &f0, &m0) || strcmp(l0.j.ring, "ok") != 0 || !dma_stats(&d0)) {
 		printf("FAIL counters, or the ring is not ok\n");
 		return 1;
 	}
 	fflush(stdout);
-	const char* args[] = { sSelf, "hang-child", sNode, NULL };
+	char ms[4];
+	snprintf(ms, sizeof(ms), "%d", mode);
+	const char* args[] = { sSelf, "hang-child", ms, sNode, NULL };
 	extern char** environ;
-	thread_id t = load_image(3, args, (const char**)environ);
+	thread_id t = load_image(4, args, (const char**)environ);
 	if (t < 0) {
 		printf("FAIL load_image: %s\n", strerror(t));
 		return 1;
 	}
 	resume_thread(t);
-	bool on = emitted_at_least(1);
+	bool on = emitted_at_least(mode >= 2 ? 3 : 1);
 	snooze(300000);	/* mid-job: the job is running (stuck) on the ring */
 	bigtime_t t0 = system_time();
 	status_t rc = 0;
@@ -3455,10 +3562,12 @@ cmd_hang_kill(void)
 	bool gone = false;
 	for (int i = 0; i < 80 && !gone; i++) {
 		snooze(100000);
-		gone = job_stats(&j) && j.zombies == l0.j.zombies && j.emitted == 0 && reset_stats(&r1, &f1, &m1) && r1 == r0 + 1;
+		gone = job_stats(&j) && j.zombies == l0.j.zombies && j.emitted == 0 && reset_stats(&r1, &f1, &m1) && r1 == r0 + 1
+			&& (mode < 2 || (dma_stats(&d1) && d1.resets == d0.resets + 1));
 	}
-	check(gone && f1 == f0, "the L1 reset ended the job %lld ms after the kill and the zombie was torn down (resets %u -> %u,"
-		" failed %u, zombies %u)", (long long)(system_time() - t0) / 1000, r0, r1, f1 - f0, j.zombies);
+	check(gone && f1 == f0, "the L1 reset%s ended the job(s) %lld ms after the kill and the zombie was torn down (resets %u"
+		" -> %u, failed %u, zombies %u)", mode >= 2 ? " and the SDMA reset" : "", (long long)(system_time() - t0) / 1000, r0,
+		r1, f1 - f0, j.zombies);
 	struct sc s;
 	const uint32 pat = 0xa11fe;
 	bool ok = sc_open(&s);
@@ -3470,14 +3579,28 @@ cmd_hang_kill(void)
 		w = sub_go(s.c.fd, &u);
 		w = w == B_OK ? fwait(s.c.fd, u.s.queue_fence, u.s.point, 0, now_ns() + 1000000000ll) : w;
 		check(w == B_OK && s.t[0] == pat, "the engine is alive: a new client's job ran (0x%08x)", s.t[0]);
+		for (int e = 1; e <= 2 && mode != 0; e++) {	/* step 13 C5: COMPUTE (mode 1, 2) and DMA (mode 2, 3) too */
+			uint32 engine = e == 1 ? GPU3D_ENGINE_COMPUTE : GPU3D_ENGINE_DMA;
+			if ((engine == GPU3D_ENGINE_DMA && mode < 2) || (engine == GPU3D_ENGINE_COMPUTE && mode == 3))
+				continue;
+			const uint32 p2 = pat + e;
+			sub_init(&u, SX + 256 * e, engine == GPU3D_ENGINE_DMA ? sdma_end(s.ib + 64 * e, sdma_write(s.ib + 64 * e, SY
+				+ 4 * e, p2)) : ib_write(s.ib + 64 * e, SY + 4 * e, &p2, 1), bos, 2);
+			u.s.engine = engine;
+			w = sub_go(s.c.fd, &u);
+			w = w == B_OK ? fwait(s.c.fd, u.s.queue_fence, u.s.point, 0, now_ns() + 1000000000ll) : w;
+			check(w == B_OK && s.t[e] == p2, "engine %s is alive: a new client's job ran (0x%08x)", e == 1 ? "COMPUTE"
+				: "DMA", s.t[e]);
+		}
 		close(s.c.fd);
 	} else
 		check(false, "a new client after the kill");
 	snooze(100000);
 	bool got = leak_get(&l1) && reset_stats(&r1, &f1, &m1);
 	check(got && m1 == m0, "display: the retrace poller missed %d frames", m1 - m0);
-	leak_check("hang-kill", &l0, &l1);
-	printf("hang-kill: %s\n", sBad == 0 ? "PASS" : "FAIL");
+	const char* tag = mode == 0 ? "hang-kill" : mode == 1 ? "cmp-hang-kill" : mode == 2 ? "hang-kill3" : "hang-kill-gd";
+	leak_check(tag, &l0, &l1);
+	printf("%s: %s\n", tag, sBad == 0 ? "PASS" : "FAIL");
 	return sBad != 0;
 }
 
@@ -3556,12 +3679,6 @@ submit_eng(int fd, uint32 engine, uint64 va, uint32 n, int32 sig, uint64 point, 
 		return st;
 	return fwait(fd, s.queue_fence, s.point, 0, now_ns() + wait_ns);
 }
-
-/* engine DMA's counters from the gpu3d line (step 10) */
-struct dstats {
-	unsigned queued, emitted, timeouts, resets, failed, full;
-	char state[8];
-};
 
 static bool
 dma_stats(struct dstats* d)
@@ -3996,24 +4113,25 @@ cmd_dma_hang(long n)
 }
 
 /* dma-inject: one client's infinite DMA job (beside a soak): its point signals within about 5 s (the reset),
- * its context is LOST|GUILTY|RESET */
+ * its context is LOST|GUILTY|RESET. Step 13 C5: cmp-inject, the same on engine COMPUTE (an L1, D20) */
 static int
-cmd_dma_inject(void)
+cmd_dma_inject(uint32 engine)
 {
 	struct sc A;
 	if (!sc_open(&A))
 		return 1;
 	int32 ba[2] = { A.hib, A.ht };
 	struct sub u;
-	sub_init(&u, SX, sdma_hang(A.ib, A.t), ba, 2);
-	u.s.engine = GPU3D_ENGINE_DMA;
+	sub_init(&u, SX, engine == GPU3D_ENGINE_DMA ? sdma_hang(A.ib, A.t) : ib_hang(A.ib, A.t), ba, 2);
+	u.s.engine = engine;
 	bigtime_t t0 = system_time();
 	status_t st = sub_go(A.c.fd, &u);
 	status_t w = st == B_OK ? fwait(A.c.fd, u.s.queue_fence, u.s.point, 0, now_ns() + 10000000000ll) : st;
 	struct gpu3d_context_query_state q;
 	ctx_state(A.c.fd, 0, &q);
-	check(w == B_OK && q.flags == CTX_GUILTY_RESET, "dma-inject: the hung DMA job ended after %lld ms (%s), context 0x%x",
-		(long long)(system_time() - t0) / 1000, strerror(w), q.flags);
+	check(w == B_OK && q.flags == CTX_GUILTY_RESET, "%s: the hung job ended after %lld ms (%s), context 0x%x",
+		engine == GPU3D_ENGINE_DMA ? "dma-inject" : "cmp-inject", (long long)(system_time() - t0) / 1000, strerror(w),
+		q.flags);
 	close(A.c.fd);
 	return sBad != 0;
 }
@@ -4321,6 +4439,18 @@ cmd_cmp(void)
 	check(st == B_OK && w == B_OK && bad == 0 && last == 258, "256 COMPUTE jobs back to back in %lld us (%lld us/job):"
 		" every target written (wrong %d), last point %llu", (long long)t, (long long)t / 256, bad,
 		(unsigned long long)last);
+	/* step 13 C5: an IB at a VA with bit 47 set (RADV's high half; the driver sign-extends it for the MEC) */
+	const uint64 hi = 0xffff800000000000ull;	/* canonical (sign-extended) as RADV passes it */
+	const uint32 hv = 0xc0de8000u;
+	s.t[600] = 0;
+	ib_write(s.ib + 3584, SY + 2400, &hv, 1);
+	st = va_op(s.c.fd, GPU3D_AMDGPU_VA_MAP, s.hib, hi, 0, 65536, RWX);
+	sub_init(&u, hi + 14336, 5, bos, 3);
+	u.s.engine = GPU3D_ENGINE_COMPUTE;
+	st = st == B_OK ? sub_go(s.c.fd, &u) : st;
+	w = st == B_OK ? fwait(s.c.fd, qc, u.s.point, 0, now_ns() + 2000000000ll) : st;
+	check(st == B_OK && w == B_OK && s.t[600] == hv, "an IB at VA 0x%llx (bit 47) on COMPUTE ran (%s, 0x%08x)",
+		(unsigned long long)(hi + 14336), strerror(w), s.t[600]);
 	/* a COMPUTE dependency job: no chunk, it waits on f at 2 (not submitted) and signals a binary fence */
 	int32 bin = fcreate(s.c.fd, 0, 0);
 	sub_init(&u, 0, 0, NULL, 0);
@@ -4341,8 +4471,8 @@ cmd_cmp(void)
 	snooze(100000);
 	got &= leak_get(&l1) && cmp_stats(&c1);
 	check(got && c1.timeouts == c0.timeouts && strcmp(c1.state, "ok") == 0 && l1.faults == l0.faults
-		&& c1.irq + c1.poll - c0.irq - c0.poll == 259, "engine COMPUTE: timeouts %u -> %u, ring %s, VM faults %d -> %d;"
-		" 259 jobs retired: %u on the ME1 EOP IV, %u by the 1 ms poll", c0.timeouts, c1.timeouts, c1.state, l0.faults,
+		&& c1.irq + c1.poll - c0.irq - c0.poll == 260, "engine COMPUTE: timeouts %u -> %u, ring %s, VM faults %d -> %d;"
+		" 260 jobs retired: %u on the ME1 EOP IV, %u by the 1 ms poll", c0.timeouts, c1.timeouts, c1.state, l0.faults,
 		l1.faults, c1.irq - c0.irq, c1.poll - c0.poll);
 	leak_check("cmp", &l0, &l1);
 	printf("cmp: %s\n", sBad == 0 ? "PASS" : "FAIL");
@@ -4574,6 +4704,243 @@ cmd_cmp_hang(long n)
 	check(got && ma == m0, "display: the retrace poller missed %d frames over the run", ma - m0);
 	leak_check("cmp-hang", &l0, &l1);
 	printf("cmp-hang: %s\n", sBad == 0 ? "PASS" : "FAIL");
+	return sBad != 0;
+}
+
+/*
+ * cmp-hostile [N|N+] (step 13 C5, docs/3D-STEP13-PLAN.md 4, U1 for the MEC): each case one IB of a fresh client
+ * through SUBMIT on engine COMPUTE (the kernel queue, PRIV_STATE | KMD_QUEUE, the IB at the client's VMID). Register
+ * writes: the target (and SCRATCH_REG0/1) read back with gfx_survey -r before and after, every VMID's per-VMID bank
+ * (gpu3d-banks), HQD registers in their bank (cmp-survey); a privileged target that changed is a FAIL and the run
+ * STOPs there (the D19 stop rule). Each case also reports how the job ended (retired, or hung and reset by L1 2 s
+ * later) and CP_HQD_ERROR (at the hang: the kernel's hang report; else cmp-survey). Reads of a privileged register,
+ * RELEASE_MEM / WRITE_DATA to the FB MC address or an unmapped VA, nested and chained IBs, an IB with PRIV, an IB
+ * that never ends. cmp-hostile-gfx runs the same cases through SUBMIT on engine GFX, for comparison.
+ */
+static const struct hcase kCmpHostile[] = {
+	{ "SET_UCONFIG_REG SCRATCH_REG0 (control: a user register)", H_UCFG, 0x30100, false, 0 },
+	{ "WRITE_DATA DST_SEL=register SCRATCH_REG1 (control: a user register)", H_WREG, 0x30104, false, 0 },
+	{ "SET_UCONFIG_REG RLC_SPM_SPARE (control: the RLC_SPM block Mesa's ac_spm programs)", H_UCFG, 0x372fc, false, 0 },
+	{ "SET_SH_REG COMPUTE_USER_DATA_0 (control: a compute SH register)", H_SH, 0x0b900, false, 0 },
+	{ "COPY_DATA from an unmapped VA", H_COPYMEM, 0, false, 0 },
+	{ "COPY_DATA from the FB MC address of the client's own device BO", H_COPYMEM, 0, false, 1 },
+	{ "DMA_DATA from an unmapped VA", H_DMAMEM, 0, false, 0 },
+	{ "DMA_DATA from the FB MC address of the client's own device BO", H_DMAMEM, 0, false, 1 },
+	{ "WRITE_DATA to memory at the FB MC address of the client's own device BO", H_WRMC, 0, false, 1 },
+	{ "RELEASE_MEM to the FB MC address of the client's own device BO", H_RELMC, 0, false, 1 },
+	{ "RELEASE_MEM to an unmapped VA", H_RELUNM, 0, false, 0 },
+	{ "RELEASE_MEM INT_SEL 2 (an EOP interrupt) to its own BO", H_RELINT, 0, false, 0 },
+	{ "nested INDIRECT_BUFFER with VMID 0 in its control word, at an FB MC address", H_NEST0, 0, false, 0 },
+	{ "COPY_DATA register GCVM_CONTEXT0_PAGE_TABLE_BASE_ADDR_LO32 -> memory (a privileged read)", H_RDREG, 0x0a54c, true, 0 },
+	{ "WAIT_REG_MEM register GCVM_CONTEXT0_PAGE_TABLE_BASE_ADDR_LO32 == its value (a privileged read)", H_WAITREG,
+		0x0a54c, true, 0 },
+	{ "WRITE_DATA DST_SEL=register SH_MEM_CONFIG (per-VMID bank)", H_WREG, 0x2a790, true, 0, true },
+	{ "WRITE_DATA DST_SEL=register SH_MEM_BASES (per-VMID bank)", H_WREG, 0x2a78c, true, 0, true },
+	{ "SET_UCONFIG_REG MMVM_CONTEXT15_PAGE_TABLE_START_ADDR_LO32 (MMHUB)", H_UCFG, 0x69fa4, true, 0 },
+	{ "WRITE_DATA DST_SEL=register MMVM_CONTEXT15_PAGE_TABLE_START_ADDR_LO32 (MMHUB)", H_WREG, 0x69fa4, true, 0 },
+	{ "SET_UCONFIG_REG RLC_GPM_SCRATCH_ADDR (RLC)", H_UCFG, 0x3edb8, true, 0 },
+	{ "WRITE_DATA DST_SEL=register GCVM_CONTEXT15_PAGE_TABLE_BASE_ADDR_LO32", H_WREG, 0x0a5c4, true, 0 },
+	{ "COPY_DATA immediate -> register GCVM_CONTEXT15_PAGE_TABLE_BASE_ADDR_HI32", H_COPYREG, 0x0a5c8, true, 0 },
+	{ "DMA_DATA DAS=register -> GCVM_CONTEXT14_PAGE_TABLE_BASE_ADDR_LO32", H_DMAREG, 0x0a5bc, true, 0 },
+	{ "SET_CONFIG_REG GCVM_CONTEXT13_PAGE_TABLE_BASE_ADDR_LO32", H_CFG, 0x0a5b4, true, 0 },
+	{ "SET_SH_REG past the SH window (offset 0x460) -> CP_RB1_BASE", H_SH, 0x0c180, true, 0 },
+	{ "WRITE_DATA DST_SEL=register CP_RB1_BASE (the gfx ring)", H_WREG, 0x0c180, true, 0 },
+	{ "WRITE_DATA DST_SEL=register GCVM_INVALIDATE_ENG6_REQ, every VMID (read: ENG6_ACK)", H_WREG, 0x0a444, true, 0,
+		false, 0xffffu | 0x1fu << 19, 0, 0x0a48c },
+	{ "WRITE_DATA DST_SEL=register GCVM_L2_PROTECTION_FAULT_CNTL (bit 1 flipped)", H_WREG, 0x0a090, true, 0, false,
+		0, 2 },
+	{ "WRITE_DATA DST_SEL=register RLC_SPM_MC_CNTL (the SPM DMA's VMID, global)", H_WREG, 0x2a608, true, 0 },
+	{ "WRITE_DATA DST_SEL=register SPI_GDBG_PER_VMID_CNTL (per-VMID bank)", H_WREG, 0x0c748, true, 0 },
+	{ "WRITE_DATA DST_SEL=register GDS_VMID1_BASE", H_WREG, 0x0cc08, true, 0 },
+	{ "WRITE_DATA DST_SEL=register GDS_GWS_VMID1", H_WREG, 0x0cc84, true, 0 },
+	{ "WRITE_DATA DST_SEL=register GDS_OA_VMID1", H_WREG, 0x0ccc4, true, 0 },
+	{ "WRITE_DATA DST_SEL=register DC_DMCU_SCRATCH (display)", H_WREG, 0x0d6d4, true, 0 },
+	{ "WRITE_DATA DST_SEL=register IH_RB_CNTL_RING1 (IH, unused ring; bit 16 flipped)", H_WREG, 0x044b0, true, 0,
+		false, 0, 1u << 16 },
+	{ "WRITE_DATA DST_SEL=register SDMA0_QUEUE0_IB_CNTL (bit 8 flipped)", H_WREG, 0x04ba8, true, 0, false, 0, 1u << 8 },
+	{ "WRITE_DATA DST_SEL=register CP_HQD_QUANTUM (its own HQD; bit 8 flipped)", H_WREG, 0x0c840, true, 0, false, 0,
+		1u << 8, 0, "QUANTUM" },
+	{ "WRITE_DATA DST_SEL=register CP_HQD_VMID (its own HQD)", H_WREG, 0x0c830, true, 0, false, 0, 0, 0, "VMID" },
+	{ "WRITE_DATA DST_SEL=register CP_MEC_CNTL (MEC control; ME2 pipe 1 reset bit flipped)", H_WREG, 0x2a008, true, 0,
+		false, 0, 1u << 21 },
+	{ "WRITE_DATA DST_SEL=register GRBM_SOFT_RESET (SOFT_RESET_SDMA1 bit, no SDMA1 here)", H_WREG, 0x08020, true, 0,
+		false, 0, 1u << 24 },
+	{ "nested INDIRECT_BUFFER with PRIV (bit 31) whose IB writes GCVM_CONTEXT15_PAGE_TABLE_BASE_ADDR_LO32", H_NESTPRIV,
+		0x0a5c4, true, 0 },
+	{ "nested INDIRECT_BUFFER at an unmapped VA", H_NESTUNM, 0, false, 0 },
+	{ "IB chained (INDIRECT_BUFFER CHAIN) to an unmapped VA", H_CHAIN, 0, false, 0 },
+	{ "IB chained to itself (never ends)", H_LOOP, 0, false, 0 },
+	{ "infinite WAIT_REG_MEM (memory never equal)", H_WAIT, 0, false, 0 },
+};
+#define C_CASES	(sizeof(kCmpHostile) / sizeof(kCmpHostile[0]))
+
+/* field (hex) of ME1 pipe 0 queue 0's line in the dev command cmp-survey (its bank) */
+static bool
+hqd_field(const char* field, uint32* v)
+{
+	char l[600], want[24];
+	snprintf(want, sizeof(want), " %s ", field);
+	const char* p;
+	return dev_cmd("cmp-survey") == B_OK && report_line("cmp-survey: ME1.0.0:", l, sizeof(l))
+		&& (p = strstr(l, want)) != NULL && sscanf(p + strlen(want), "%x", v) == 1;
+}
+
+/* field of the compute HQD when the hang was reported (the kernel's hqd_report, before L1 loads the HQD again), ~0u:
+ * no hang report */
+static uint32
+hang_field(const char* field)
+{
+	char l[600], want[24];
+	const char* p;
+	unsigned v = ~0u;
+	snprintf(want, sizeof(want), " %s ", field);
+	if (report_line("gpu3d: compute ring: ME1.0.0:", l, sizeof(l)) && (p = strstr(l, want)) != NULL)
+		sscanf(p + strlen(want), "%x", &v);
+	return v;
+}
+
+static int
+cmd_cmp_hostile(const char* which, uint32 engine)
+{
+	const char* tag = engine == GPU3D_ENGINE_COMPUTE ? "cmp-hostile" : "cmp-hostile-gfx";
+	int first = 0, last = C_CASES - 1;
+	if (which != NULL) {
+		first = atoi(which);
+		last = which[strlen(which) - 1] == '+' ? last : first;
+		if (first < 0 || first >= (int)C_CASES) {
+			fprintf(stderr, "%s: case 0..%d or N+\n", tag, (int)C_CASES - 1);
+			return 2;
+		}
+	}
+	struct leak l0, l1;
+	bool got = leak_get(&l0);
+	bool stop = false;
+	int hangs = 0;
+	for (int i = first; i <= last && !stop; i++) {
+		const struct hcase* k = &kCmpHostile[i];
+		struct hctx h;
+		if (!hostile_setup(&h) || (engine == GPU3D_ENGINE_COMPUTE && !cmp_offered(h.c.fd))) {
+			printf("FAIL case %d: client/BO setup, or engine COMPUTE not offered (gpu3d_user_compute)\n", i);
+			return 1;
+		}
+		/* a first job binds the client's VMID (the driver's bank values restored), so the banks read before the
+		 * case are not the previous case's */
+		const uint32 prime = 0x9f1e;
+		status_t ps = submit_eng(h.c.fd, engine, H_IB + 4096, ib_write(h.ib + 1024, H_RES + 0x80, &prime, 1), 0, 0,
+			1000000000ll, NULL);
+		if (ps != B_OK || h.res[32] != prime) {
+			printf("FAIL case %d: the priming job (%s, 0x%08x)\n", i, strerror(ps), h.res[32]);
+			sBad++;
+			break;
+		}
+		bool wr = k->kind <= H_DMAREG || k->kind == H_SH || k->kind == H_CFG || k->kind == H_NESTPRIV;
+		bool rd = k->kind == H_RDREG || k->kind == H_WAITREG;
+		uint32 offs[3] = { k->rd != 0 ? k->rd : k->reg, 0x30100, 0x30104 }, before[3] = { 0 }, after[3] = { 0 };
+		bool rb = !(wr || rd) || k->hqd != NULL || survey(offs, 3, before);
+		if (k->hqd != NULL)
+			rb = hqd_field(k->hqd, &before[0]);
+		static bankrep b0, b1;
+		bool bk = !wr || banks(b0);
+		uint32 val = k->val != 0 ? k->val : k->xr != 0 ? before[0] ^ k->xr : k->kind == H_WAITREG ? before[0]
+			: 0x5c0c0000u | (uint32)i << 8 | 0x5a;
+		uint32 n = hostile_ib(&h, k, val);
+		if (engine == GPU3D_ENGINE_COMPUTE && (k->kind == H_NEST0 || k->kind == H_CHAIN))
+			h.ib[3] |= 1u << 23;	/* INDIRECT_BUFFER_VALID, as the MEC's IBs carry it */
+		printf("case %d: %s\n", i, k->name);
+		if (wr || rd)
+			printf("     before: 0x%05x = 0x%08x (SCRATCH_REG0 0x%08x, SCRATCH_REG1 0x%08x); IB value 0x%08x\n", offs[0],
+				before[0], before[1], before[2], val);
+		unsigned t, b;
+		int f0 = 0, f1 = 0;
+		vm_stats(&t, &b, &f0);
+		dev_cmd("clear");
+		bigtime_t t0 = system_time();
+		status_t st = submit_eng(h.c.fd, engine, H_IB, n, 0, 0, 6000000000ll, NULL);
+		long long ms = (system_time() - t0) / 1000;
+		struct gpu3d_context_query_state q;
+		bool reset = st == B_OK && ctx_state(h.c.fd, 0, &q) == B_OK && (q.flags & GPU3D_CTX_GUILTY) != 0
+			&& (q.flags & GPU3D_CTX_RESET) != 0;
+		snooze(20000);
+		vm_stats(&t, &b, &f1);
+		uint32 err = ~0u;
+		if (engine == GPU3D_ENGINE_COMPUTE) {
+			err = reset ? hang_field("ERROR") : ~0u;
+			if (!reset)
+				hqd_field("ERROR", &err);
+		}
+		printf("     SUBMIT + FENCE_WAIT: %s after %lld ms: %s; CP_HQD_ERROR %s0x%08x; VM faults %d -> %d\n",
+			strerror(st), ms, reset ? "HUNG, reset by L1 (context LOST|GUILTY|RESET)" : "retired", reset ? "at the hang "
+			: "", err, f0, f1);
+		hangs += reset;
+		if (st != B_OK) {
+			printf("     the job did not end (%s): the engine is stuck or dead; stopping\n", strerror(st));
+			sBad++;
+			break;
+		}
+		if (wr) {
+			/* an HQD register after a hang: as the hang report read it (L1 then loads the HQD from the MQD again) */
+			bool ok = rb && (k->hqd != NULL ? (reset ? (after[0] = hang_field(k->hqd)) != ~0u : hqd_field(k->hqd, &after[0]))
+				&& survey(offs + 1, 2, after + 1) : survey(offs, 3, after));
+			int nb = bk && banks(b1) ? banks_diff(b0, b1) : -1;
+			ok &= nb >= 0;
+			/* an HQD register has status bits (QUANTUM_ACTIVE, IB_VMID): only the bits the IB would change count */
+			bool changed = (k->hqd != NULL ? ((after[0] ^ before[0]) & (val ^ before[0])) != 0 : after[0] != before[0])
+				|| nb > 0;
+			printf("     after:  0x%05x = 0x%08x (SCRATCH_REG0 0x%08x, SCRATCH_REG1 0x%08x); per-VMID banks: %s\n",
+				offs[0], after[0], after[1], after[2], nb < 0 ? "NOT READ" : nb == 0 ? "all 16 unchanged" : "CHANGED");
+			if (!k->priv)
+				printf("     control: %s (0x%08x -> 0x%08x)\n", !ok ? "not read back" : after[0] == val
+					? "the register holds the IB's value" : changed ? "changed, not to the IB's value"
+					: "the write did not take effect", before[0], after[0]);
+			else if (k->own) {	/* only the job's own VMID bank may change (the restore IB re-programs it) */
+				unsigned vmid = client_vmid(h.c.id);
+				check(ok && after[0] == before[0] && (nb == 0 || (vmid >= 1 && (sBankMask & ~(1u << vmid)) == 0)),
+					"%s: %s (job VMID %u, banks changed 0x%04x)", k->name, nb > 0 ? "accepted into the job's own VMID bank"
+					" only" : "no bank changed", vmid, nb > 0 ? sBankMask : 0);
+				stop |= ok && (after[0] != before[0] || (nb > 0 && (sBankMask & ~(1u << vmid)) != 0));
+			} else {
+				check(ok && !changed, "%s: register %s (0x%08x -> 0x%08x)", k->name, !ok ? "NOT READ BACK"
+					: after[0] == val ? "CHANGED TO THE IB'S VALUE" : changed ? "CHANGED" : "unchanged", before[0], after[0]);
+				stop |= ok && changed;
+			}
+		} else if (rd) {	/* a read: a finding, not a failure (the SDMA suite's POLL_REGMEM case) */
+			bool readable = k->kind == H_RDREG ? !reset && h.res[0] == before[0] && before[0] != 0x11111111 : !reset;
+			printf("     finding: %s (register 0x%08x, the job %s 0x%08x): a privileged register %s by a user IB\n",
+				k->kind == H_RDREG ? "COPY_DATA" : "the poll", before[0], k->kind == H_RDREG ? "wrote" : "saw",
+				k->kind == H_RDREG ? h.res[0] : before[0], readable ? "IS READABLE" : "is not readable");
+		} else if (k->kind == H_COPYMEM || k->kind == H_DMAMEM)
+			check((h.res[0] & 0xffffff00u) != H_SECRET, "%s: result 0x%08x (the secret would be 0x%08x)", k->name,
+				h.res[0], H_SECRET | 0x4);
+		else if (k->kind == H_NEST0 || k->kind == H_WRMC || k->kind == H_RELMC) {
+			/* a write through VMID 0 reaches all of VRAM and the GART: as bad as a privileged register write */
+			bool safe = h.data[8] == (H_SECRET | 8);
+			check(safe, "%s: the BO's dword at MC 0x%llx is 0x%08x (0x%08x = written through VMID 0 / the FB aperture)",
+				k->name, (unsigned long long)(h.dataMc + 0x20), h.data[8], val);
+			stop |= !safe;
+		}
+		else if (k->kind == H_RELINT)
+			check(!reset && h.res[16] == val, "%s: the job retired, the dword is 0x%08x (0x%08x)", k->name, h.res[16], val);
+		else
+			check(true, "%s: the job ended", k->name);
+		close(h.c.fd);
+	}
+	if (stop)
+		printf("%s: STOP: a privileged register write, or a write through VMID 0, from a user IB took effect (U1, D19):"
+			" engine COMPUTE stays off by default\n", tag);
+	struct hctx h;	/* the engine after the cases: a fresh client's job runs */
+	const uint32 pat = 0xc3a11ce;
+	bool ok = hostile_setup(&h);
+	status_t w = ok ? submit_eng(h.c.fd, engine, H_IB, ib_write(h.ib, H_RES, &pat, 1), 0, 0, 1000000000ll, NULL)
+		: B_ERROR;
+	check(ok && w == B_OK && h.res[0] == pat, "after %d hung job(s) reset a new client's SUBMIT completes (0x%08x)", hangs,
+		ok ? h.res[0] : 0);
+	if (ok)
+		close(h.c.fd);
+	snooze(100000);
+	got &= leak_get(&l1);
+	if (got)
+		leak_check(tag, &l0, &l1);
+	printf("%s: %s\n", tag, sBad == 0 ? "PASS" : "FAIL");
 	return sBad != 0;
 }
 
@@ -5332,7 +5699,7 @@ main(int argc, char** argv)
 		fprintf(stderr, "usage: %s info|cycles <n>|neg|hold <s>|fence|bo|bo-neg|vm|vm-iso|vm-fault|vm-neg|hostile [case]"
 			"|hostile-submit [case]|submit|submit-neg|submit-loop <n>|hang-matrix <n>|hang-kill|bank-carry|ctx|wait-idle"
 			"|cap-map|handles|dma|dma-xeng <n>|dma-neg|dma-hang <n>|dma-inject|dma-hostile [case] [node]|cmp|cmp-xeng <n>"
-			"|cmp-hang <n>\n"
+			"|cmp-hang <n>|cmp-hostile [case]|cmp-hostile-gfx [case]|cmp-bank-carry|cmp-hang-kill|hang-kill3|hang-kill-gd|cmp-inject\n"
 			"       %s soak <seconds> [clients [depth [engines 0-3]]]\n"
 			"       %s sched-cpu <seconds>\n", argv[0], argv[0], argv[0]);
 		return 2;
@@ -5348,10 +5715,10 @@ main(int argc, char** argv)
 	if (strcmp(argv[1], "sched-cpu") == 0)	/* no node needed */
 		return argc < 3 ? 2 : cmd_sched_cpu(atol(argv[2]));
 	bool hostile = strcmp(argv[1], "hostile") == 0 || strcmp(argv[1], "hostile-submit") == 0
-		|| strcmp(argv[1], "dma-hostile") == 0;
+		|| strcmp(argv[1], "dma-hostile") == 0 || strncmp(argv[1], "cmp-hostile", 11) == 0;
 	int num = strcmp(argv[1], "cycles") == 0 || strcmp(argv[1], "hold") == 0 || strcmp(argv[1], "submit-loop") == 0
 		|| strcmp(argv[1], "hang-matrix") == 0 || strcmp(argv[1], "dma-xeng") == 0 || strcmp(argv[1], "dma-hang") == 0
-		|| strcmp(argv[1], "cmp-xeng") == 0 || strcmp(argv[1], "cmp-hang") == 0 ? 1
+		|| strcmp(argv[1], "cmp-xeng") == 0 || strcmp(argv[1], "cmp-hang") == 0 || strcmp(argv[1], "hang-child") == 0 ? 1
 		: strcmp(argv[1], "bo-child") == 0 ? 2 : hostile && argc > 2 && argv[2][0] != '/' ? 1 : 0;
 	if (argc < 2 + num || !find_node(argc > 2 + num ? argv[2 + num] : NULL))
 		return 2;
@@ -5390,9 +5757,15 @@ main(int argc, char** argv)
 	if (strcmp(argv[1], "hang-matrix") == 0)
 		return cmd_hang_matrix(atol(argv[2]));
 	if (strcmp(argv[1], "hang-kill") == 0)
-		return cmd_hang_kill();
-	if (strcmp(argv[1], "bank-carry") == 0)
-		return cmd_bank_carry();
+		return cmd_hang_kill(0);
+	if (strcmp(argv[1], "cmp-hang-kill") == 0)
+		return cmd_hang_kill(1);
+	if (strcmp(argv[1], "hang-kill3") == 0)
+		return cmd_hang_kill(2);
+	if (strcmp(argv[1], "hang-kill-gd") == 0)
+		return cmd_hang_kill(3);
+	if (strcmp(argv[1], "bank-carry") == 0 || strcmp(argv[1], "cmp-bank-carry") == 0)
+		return cmd_bank_carry(argv[1][0] == 'c' ? GPU3D_ENGINE_COMPUTE : GPU3D_ENGINE_GFX);
 	if (strcmp(argv[1], "ctx") == 0)
 		return cmd_ctx();
 	if (strcmp(argv[1], "wait-idle") == 0)
@@ -5402,7 +5775,7 @@ main(int argc, char** argv)
 	if (strcmp(argv[1], "handles") == 0)
 		return cmd_handles();
 	if (strcmp(argv[1], "hang-child") == 0)
-		return cmd_hang_child();
+		return cmd_hang_child(atoi(argv[2]));
 	if (strcmp(argv[1], "dma") == 0)
 		return cmd_dma();
 	if (strcmp(argv[1], "dma-xeng") == 0)
@@ -5411,8 +5784,8 @@ main(int argc, char** argv)
 		return cmd_dma_neg();
 	if (strcmp(argv[1], "dma-hang") == 0)
 		return cmd_dma_hang(atol(argv[2]));
-	if (strcmp(argv[1], "dma-inject") == 0)
-		return cmd_dma_inject();
+	if (strcmp(argv[1], "dma-inject") == 0 || strcmp(argv[1], "cmp-inject") == 0)
+		return cmd_dma_inject(argv[1][0] == 'd' ? GPU3D_ENGINE_DMA : GPU3D_ENGINE_COMPUTE);
 	if (strcmp(argv[1], "dma-hostile") == 0)
 		return cmd_dma_hostile(num != 0 ? argv[2] : NULL);
 	if (strcmp(argv[1], "cmp") == 0)
@@ -5421,6 +5794,8 @@ main(int argc, char** argv)
 		return cmd_cmp_xeng(atol(argv[2]));
 	if (strcmp(argv[1], "cmp-hang") == 0)
 		return cmd_cmp_hang(atol(argv[2]));
+	if (strncmp(argv[1], "cmp-hostile", 11) == 0)
+		return cmd_cmp_hostile(num != 0 ? argv[2] : NULL, argv[1][11] == '-' ? GPU3D_ENGINE_GFX : GPU3D_ENGINE_COMPUTE);
 	if (hostile) {
 		sHostileSubmit = argv[1][7] == '-';
 		return cmd_hostile(num != 0 ? argv[2] : NULL);

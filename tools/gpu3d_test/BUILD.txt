@@ -10,6 +10,8 @@ submit* and hang* also write the dev commands gpu3d, gpu3d-fence, gpu3d-bo, gpu3
                | hang-matrix <n> | hang-kill | bank-carry | ctx | wait-idle | cap-map | handles
                | dma | dma-xeng <n> | dma-neg | dma-hang <n> | dma-inject | dma-hostile [N|N+] [node]
                | cmp | cmp-xeng <n> | cmp-hang <n>   (step 13: need the driver setting gpu3d_user_compute true)
+               | cmp-hostile [N|N+] | cmp-hostile-gfx [N|N+] | cmp-bank-carry | cmp-hang-kill | hang-kill3
+               | hang-kill-gd | cmp-inject   (step 13 C5)
   ./gpu3d_test soak <seconds> [clients [depth [engines]]]   (step 8 exit test; children are soak-child teams;
                engines bit 0 (default 1, step 10) adds a DMA copy per batch, bit 1 (step 13) a COMPUTE copy)
   ./gpu3d_test sched-cpu <seconds>   (the gpu3d scheduler thread's CPU, beside a load)

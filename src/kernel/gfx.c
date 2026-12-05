@@ -2005,7 +2005,7 @@ hqd_report(const char* s, uint32 pipe, uint32 queue, uint32* active)
 		{ "RPTR", CP_HQD_PQ_RPTR }, { "WPTR", CP_HQD_PQ_WPTR_LO }, { "DOORBELL", CP_HQD_PQ_DOORBELL_CONTROL },
 		{ "DEQ_REQ", CP_HQD_DEQUEUE_REQUEST }, { "DEQ_ST", CP_HQD_DEQUEUE_STATUS }, { "EOP", CP_HQD_EOP_BASE_ADDR },
 		{ "EOP_CNTL", CP_HQD_EOP_CONTROL }, { "EOP_RPTR", CP_HQD_EOP_RPTR }, { "CTX_SAVE", CP_HQD_CTX_SAVE_BASE_ADDR_LO },
-		{ "ERROR", CP_HQD_ERROR },
+		{ "ERROR", CP_HQD_ERROR }, { "QUANTUM", CP_HQD_QUANTUM },	/* step 13 C5: cmp-hostile reads both */
 	};
 	enum { N = sizeof(kHqd) / sizeof(kHqd[0]) };
 	struct host_bank_op op[N];

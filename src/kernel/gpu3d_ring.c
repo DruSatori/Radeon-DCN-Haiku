@@ -102,6 +102,15 @@ gpu3d_vmid_restore_ib(uint32* p)
 	return n;
 }
 
+/* step 13 C5: the MEC, like SDMA 6.0 (sdma_ib), takes an IB VA at or above 0x800000000000 only sign-extended from
+ * bit 47 (amdgpu_gmc_sign_extend); the bare 48-bit form stops the HQD with CP_HQD_ERROR SUA_ERROR (haiku780: the
+ * restore IB at GPU3D_RESTORE_VA). gfx takes either and is left as it was */
+static uint64
+cmp_va(uint64 va, bool pfp)
+{
+	return !pfp && (va & 1ull << 47) != 0 ? va | 0xffff000000000000ull : va;
+}
+
 /* gfx (pfp) or compute (step 13): the compute flavour as gfx_v11_0_ring_funcs_compute emits it: engine ME in
  * WAIT_REG_MEM and WRITE_DATA, no PFP_SYNC_ME, its own invalidate engine, INDIRECT_BUFFER_VALID in each IB */
 static uint32
@@ -137,11 +146,11 @@ vmjob(uint32* p, uint64 wptr, const struct gpu3d_vmjob* j, uint64 fence_mc, uint
 	n += wreg(p + n, RLC_SPM_MC_CNTL / 4, j->vmid, pfp);
 	uint32 valid = pfp ? 0 : 1u << 23;	/* gfx_v11_0_ring_emit_ib_compute: INDIRECT_BUFFER_VALID */
 	if (j->restore_va != 0) {	/* gpu3d_vmid_restore_ib, at the job's VMID */
-		n += pm4_ib(p + n, j->restore_va, GPU3D_RESTORE_DW);
+		n += pm4_ib(p + n, cmp_va(j->restore_va, pfp), GPU3D_RESTORE_DW);
 		p[n - 1] |= j->vmid << 24 | valid;
 	}
 	for (uint32 i = 0; i < j->nib; i++) {
-		n += pm4_ib(p + n, j->ib_va[i], j->ib_dw[i]);
+		n += pm4_ib(p + n, cmp_va(j->ib_va[i], pfp), j->ib_dw[i]);
 		p[n - 1] |= j->vmid << 24 | valid;
 	}
 	n += pm4_release_mem64(p + n, fence_mc, seq, true);

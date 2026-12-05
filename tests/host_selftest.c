@@ -2742,8 +2742,13 @@ gpu3d_vm_cases(void)
 	j.pt_base = 0;
 	n = gpu3d_cmp_vmjob(p, 0, &j, 0x8004a03070ull, 1, 2);
 	ok &= p[0] == 0xc0065800 && p[8] == 0xc0033700 && p[9] == 0x00100000 && p[13] == 0xc0023f00
-		&& p[16] == (10 | 3u << 24 | 1u << 23) && p[17] == 0xc0023f00 && p[20] == (6 | 3u << 24 | 1u << 23)
-		&& p[21] == 0xc0064900 && n == 256;
+		&& p[14] == 0xffbf0000 && p[15] == 0xffffffff	/* step 13 C5: sign-extended from bit 47 */
+		&& p[16] == (10 | 3u << 24 | 1u << 23) && p[17] == 0xc0023f00 && p[19] == 0x1234
+		&& p[20] == (6 | 3u << 24 | 1u << 23) && p[21] == 0xc0064900 && n == 256;
+	j.ib_va[0] = 0x800000001000ull;	/* a user IB in the high half: 0xffff800000001000 */
+	n = gpu3d_cmp_vmjob(p, 0, &j, 0x8004a03070ull, 1, 2);
+	ok &= p[18] == 0x00001000 && p[19] == 0xffff8000;
+	j.ib_va[0] = 0x123456789000ull;
 	n = gpu3d_cmp_vmjob(p, 0x10, NULL, 0x8004a03070ull, 1, 0x100000002ull);	/* a dependency job */
 	ok &= n == 256 - 0x10 && p[0] == 0xc0064900 && p[5] == 2 && p[6] == 1;
 	j.pt_base = 0x770000001ull;	/* the largest: bind, SPM, restore IB, 16 IBs: one 256-dword frame */
@@ -2757,7 +2762,8 @@ gpu3d_vm_cases(void)
 	check(ok, "gpu3d compute job frame (step 13 C2): WAIT_REG_MEM engine ME on the compute fence, WRITE_DATA ENGINE_SEL"
 		" ME of the PT base, write-and-wait of invalidate engine 2 (0x290d/0x291f), no PFP_SYNC_ME, ACQUIRE_MEM, the"
 		" SPM VMID, IBs with VMID << 24 | INDIRECT_BUFFER_VALID, RELEASE_MEM64 INT_SEL 2, padded to 256; the restore"
-		" IB at the VMID; a dependency job: the fence only; the largest frame in 256 dwords");
+		" IB at the VMID; IB VAs at or above bit 47 sign-extended (step 13 C5); a dependency job: the fence only; the"
+		" largest frame in 256 dwords");
 
 	/* step 10: the SDMA frame (sdma_v6_0.c emit_pipeline_sync / vm_flush / mem_sync / ib / fence) */
 	j = (struct gpu3d_vmjob){ .vmid = 3, .pt_base = 0x770000001ull, .nib = 1, .ib_va = { 0x123456789000ull },

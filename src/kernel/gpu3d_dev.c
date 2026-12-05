@@ -1720,9 +1720,9 @@ emit_one(int e)
 			memset(&vj, 0, sizeof(vj));
 			vj.vmid = vmid;
 			vj.pt_base = flush ? gpu3d_pde(c->vm.root) : 0;
-			/* every SUBMIT client has it (submit). Step 13: not on the compute ring: haiku780, its SH_MEM writes from
-			 * an IB at a client VMID stop the HQD (CP_HQD_ERROR 0x10, the frame consumed, no fence) */
-			vj.restore_va = e == E_GFX ? GPU3D_RESTORE_VA : 0;
+			/* every SUBMIT client has it (submit); on the compute ring too (step 13 C5: the SH_MEM_* bank is per
+			 * VMID, not per ring, and a compute-only client must not inherit a gfx client's values) */
+			vj.restore_va = e != E_DMA ? GPU3D_RESTORE_VA : 0;
 			vj.nib = j->nib;
 			memcpy(vj.ib_va, j->ib_va, sizeof(vj.ib_va));
 			memcpy(vj.ib_dw, j->ib_dw, sizeof(vj.ib_dw));

@@ -1888,7 +1888,10 @@ gfx_ring_cases(void)
 		ib &= (w + n) % 8 == 0 && n >= 6 && n <= 13 && p[n - 6] == 4 && p[n - 5] == 0x04a09000
 			&& p[n - 3] == 8 && p[n - 2] == 0 && p[n - 1] == 0;
 	}
-	check(ib, "SDMA INDIRECT: NOPs so the 6-dword packet ends on 8 dwords, base 32-byte, length");
+	n = sdma_ib(p, 2, 0x800100001000ull, 16);	/* a high client VA, 48-bit as ib_range gives it */
+	ib &= n == 6 && p[1] == 0x00001000 && p[2] == 0xffff8001;
+	check(ib, "SDMA INDIRECT: NOPs so the 6-dword packet ends on 8 dwords, base 32-byte and sign-extended from"
+		" bit 47, length");
 	pad = true;
 	for (uint32 w = 0; w < 64; w++) {
 		n = sdma_pad(p, w);

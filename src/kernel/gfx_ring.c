@@ -390,6 +390,10 @@ sdma_ib(uint32* p, uint32 wptr, uint64 mc, uint32 len_dw)
 	for (uint32 i = 0; i < n; i++)
 		p[i] = 0;
 	p[n + 0] = 4;	/* SDMA_OP_INDIRECT, VMID 0 */
+	/* sign-extended from bit 47 (amdgpu_gmc_sign_extend): SDMA 6.0 takes a 48-bit VA at or above
+	 * 0x800000000000 as a hole address and stalls inside the IB (INSIDE_IB, idle, no VM fault) */
+	if ((mc & 1ull << 47) != 0)
+		mc |= 0xffff000000000000ull;
 	p[n + 1] = (uint32)mc & ~0x1fu;
 	p[n + 2] = (uint32)(mc >> 32);
 	p[n + 3] = len_dw;

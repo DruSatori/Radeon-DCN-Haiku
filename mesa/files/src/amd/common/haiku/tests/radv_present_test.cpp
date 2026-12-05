@@ -17,9 +17,9 @@
  * vulkan_loader does not know VK_RENKU_surface (it neither lists it nor returns vkCreateSurfaceRENKU),
  * RenkuOS's loader has it as a patch.
  *
- * Run it with RADV_DEBUG=nodma for now: by default RADV gives the WSI's image -> host buffer blit to a
- * private SDMA queue, and that job hangs (gpu3d: SDMA0 queue 0 HUNG, context LOST, the present fails
- * with VK_ERROR_DEVICE_LOST); nodma keeps the blit on the graphics queue.
+ * By default RADV gives the WSI's image -> host buffer blit to a private SDMA queue (its IB at a high VA
+ * needs radeon_dcn 0.3.0-17 or later, which sign-extends the SDMA INDIRECT base); RADV_DEBUG=nodma keeps
+ * the blit on the graphics queue.
  *
  * The shaders, compiled with glslangValidator -V --vn <name> (glslang 1116.0.0):
  *

@@ -29,6 +29,7 @@ static const uint32 kHub[] = {	/* S5: gfxhub_v3_0_gart_enable + set_fault_enable
 #undef CTX
 	GCVM_INVALIDATE_ENG0_ADDR_RANGE_LO32, GCVM_INVALIDATE_ENG0_ADDR_RANGE_HI32,
 	GCVM_INVALIDATE_ENG1_ADDR_RANGE_LO32, GCVM_INVALIDATE_ENG1_ADDR_RANGE_HI32,	/* step 10: the SDMA ring's */
+	GCVM_INVALIDATE_ENG2_ADDR_RANGE_LO32, GCVM_INVALIDATE_ENG2_ADDR_RANGE_HI32,	/* step 13: the compute ring's */
 };
 static const uint32 kGc[] = {	/* S6: golden settings (11.0.1 list, then 11.0), GRBM_CNTL, SH_MEM_CONFIG, RLC SRM */
 	CGTT_GS_NGG_CLK_CTRL, CGTT_WD_CLK_CTRL, CPF_GCR_CNTL, GL2C_CTRL3, PA_CL_ENHANCE,
@@ -45,6 +46,7 @@ static const uint32 kRing[] = {	/* S7: cp_set_doorbell_range, cp_gfx_resume/star
 	CP_MEC_DOORBELL_RANGE_LOWER, CP_MEC_DOORBELL_RANGE_UPPER, CP_MEC_CNTL,
 	CP_RB1_CNTL, CP_RB1_WPTR, CP_RB1_WPTR_HI, CP_RB1_RPTR_ADDR, CP_RB1_RPTR_ADDR_HI, CP_RB1_BASE,
 	CP_RB1_BASE_HI, CP_RB1_ACTIVE, CP_GFX_MQD_BASE_ADDR, CP_GFX_MQD_BASE_ADDR_HI, CP_INT_CNTL_RING0,
+	CP_ME1_PIPE0_INT_CNTL,	/* step 13 C3: the compute ring's EOP interrupt (set by its bring-up, cleared by cp_halt) */
 };
 static const uint32 kSdma[] = {	/* S8: sdma_v6_0_start / gfx_resume_instance / enable(false) */
 	SDMA0_F32_CNTL, SDMA0_CNTL, SDMA0_SEM_WAIT_FAIL_TIMER_CNTL, SDMA0_QUEUE0_RB_CNTL,

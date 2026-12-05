@@ -60,6 +60,12 @@ struct gpu3d_vmjob {
 };
 uint32 gpu3d_gfx_vmjob(uint32* p, uint64 wptr, const struct gpu3d_vmjob* j, uint64 fence_mc, uint64 prev_seq,
 	uint64 seq);
+/* step 13 C2: the same job on the MEC compute ring (ME1 pipe 0 queue 0) as gfx_v11_0_ring_funcs_compute emits it:
+ * WAIT_REG_MEM and WRITE_DATA on engine ME (no PFP), no PFP_SYNC_ME, the flush on invalidate engine
+ * GPU3D_CMP_INV_ENG, INDIRECT_BUFFER_VALID (bit 23) in every IB (gfx_v11_0_ring_emit_ib_compute); j NULL: a
+ * dependency job (the fence only). Returns the dwords (<= 256) */
+uint32 gpu3d_cmp_vmjob(uint32* p, uint64 wptr, const struct gpu3d_vmjob* j, uint64 fence_mc, uint64 prev_seq,
+	uint64 seq);
 /* step 10 (Linux's sdma_v6_0_ring_emit_pipeline_sync / _vm_flush / _mem_sync / _ib / _fence, sdma_v6_0.c:
  * 270-394, 1130-1215): a job of j on SDMA0 queue 0 at ring position wptr. With pt_base: POLL_REGMEM until the
  * 32-bit fence at fence_mc equals prev_seq (the job before), SRBM_WRITE of GCVM_CONTEXTn_PAGE_TABLE_BASE_ADDR_LO32/

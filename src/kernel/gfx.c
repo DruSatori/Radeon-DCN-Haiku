@@ -47,10 +47,14 @@ static bool sFault;
 static bool sReset;
 static int sResetCls = RUN_RESET;	/* step 10: RUN_SDMA_RESET while sdma_reset runs S8 */
 /* step 3: the rings after S7/S8 passed (live: running, not halted) */
-static struct gpu3d_ring sGfx, sSdma;
+static struct gpu3d_ring sGfx, sSdma, sCmp;	/* sCmp: step 13, MEC ME1 pipe 0 queue 0 (C1 dev ring, C2 compute ring) */
 static bool sCpLive, sSdmaLive;
 static uint32 sPkt[GFX_CSB_DWORDS + 256];	/* packet staging: the clear state + its pad */
 static volatile bool sCmpUp;	/* step 13 C1: the compute HQD is active (gfx_reset clears it) */
+/* step 13 C2: the compute ring is live (gpu3d_user_compute: brought up after S8 and again by every L1, cmp_up);
+ * a failed bring-up after an L1 leaves it off for good (engine COMPUTE dead) */
+static bool sCmpLive;
+static bool cmp_up(const char* s);
 
 static uint32
 rd(uint32 off)
@@ -333,6 +337,8 @@ gfx_hub(void)
 	SET(s, GCVM_INVALIDATE_ENG0_ADDR_RANGE_HI32, ~0u, 0x1f);
 	SET(s, GCVM_INVALIDATE_ENG1_ADDR_RANGE_LO32, ~0u, 0xffffffff);	/* step 10: the SDMA ring's engine */
 	SET(s, GCVM_INVALIDATE_ENG1_ADDR_RANGE_HI32, ~0u, 0x1f);
+	SET(s, GCVM_INVALIDATE_ENG2_ADDR_RANGE_LO32, ~0u, 0xffffffff);	/* step 13: the compute ring's engine */
+	SET(s, GCVM_INVALIDATE_ENG2_ADDR_RANGE_HI32, ~0u, 0x1f);
 	/* set_fault_enable_default(true) (414-450): CP_DEBUG.CPG_UTCL1_ERROR_HALT_DISABLE; the eleven
 	 * *_FAULT_ENABLE_DEFAULT bits (2-12) on, CRASH_ON_(NO_)RETRY_FAULT (30, 31) off */
 	SET(s, CP_DEBUG, 1u << 15, 1u << 15);
@@ -526,6 +532,7 @@ cp_halt(const char* s)	/* gfx_v11_0_cp_gfx_enable(false), gfx_v11_0.c:3234-3253 
 	SET(s, CP_ME_CNTL, 1u << 26 | 1u << 28, 1u << 26 | 1u << 28);
 	SET(s, CP_MEC_CNTL, 1u << 30, 1u << 30);	/* MEC_ME1 halted again, as the firmware left it */
 	SET(s, CP_INT_CNTL_RING0, CP_INT_EOP, 0);	/* set_gfx_eop_interrupt_state(DISABLE) */
+	SET(s, CP_ME1_PIPE0_INT_CNTL, CP_ME1_INT_EOP, 0);	/* step 13: set_compute_eop_interrupt_state(DISABLE) */
 	bool idle = poll(CP_STAT_REG, ~0u, 0, &v, &dt);
 	report("%s: CP PFP/ME halted: CP_ME_CNTL 0x%08x, CP_STAT %s 0x%08x after %lld us\n", s,
 		rd(CP_ME_CNTL), idle ? "idle" : "BUSY", v, (long long)dt);
@@ -585,6 +592,7 @@ static struct {
 	int32 stop, irqs, spurious;
 	volatile uint32 rptr;	/* bytes; the bottom half's */
 	uint32 entries, overflows, rptr_writes, refused, other;
+	uint32 cmp_eop;		/* step 13 C3: CP EOP IVs of MEC ME1 (ring_id me_id 1), the compute ring */
 	struct { uint8 client, src; uint32 n; } src[IH_SRCS];
 	bigtime_t t0;
 } sIh = { .irq = -1, .sem = -1, .thread = -1 };
@@ -713,7 +721,8 @@ gfx_vm_fault_poll(void)
 		false);
 }
 
-/* bit 0: a CP EOP IV was among the entries; bit 1 (step 10): an SDMA trap IV */
+/* bit 0: a CP EOP IV of gfx (ME0) was among the entries; bit 1 (step 10): an SDMA trap IV; bit 2 (step 13 C3): a
+ * CP EOP IV of MEC ME1, the compute ring (gfx_v11_0_eop_irq: me_id = ring_id bits 3:2, pipe 1:0, queue 6:4) */
 static uint32
 ih_process(void)
 {
@@ -728,7 +737,11 @@ ih_process(void)
 				dw[i] = ring[sIh.rptr / 4 + i];
 			ih_decode(dw, &e);
 			ih_count(&e);
-			eop |= (e.client == IH_CLIENT_GRBM_CP && e.src == IH_SRC_CP_EOP) ? 1 : 0;
+			if (e.client == IH_CLIENT_GRBM_CP && e.src == IH_SRC_CP_EOP) {
+				bool me1 = (e.ring & 0x0c) >> 2 == 1;
+				eop |= me1 ? 4 : 1;
+				sIh.cmp_eop += me1;
+			}
 			eop |= (e.client == IH_CLIENT_GFX && e.src == IH_SRC_SDMA_TRAP) ? 2 : 0;
 			if (e.client == IH_CLIENT_GFX && e.src == IH_SRC_VM_FAULT)
 				vm_fault_iv(&e);
@@ -749,7 +762,8 @@ struct kq {
 	int32 n;
 	spinlock lock;
 };
-static struct kq sKq[2] = { { .lock = B_SPINLOCK_INITIALIZER }, { .lock = B_SPINLOCK_INITIALIZER } };
+static struct kq sKq[3] = { { .lock = B_SPINLOCK_INITIALIZER }, { .lock = B_SPINLOCK_INITIALIZER },
+	{ .lock = B_SPINLOCK_INITIALIZER } };	/* gfx ring 0, SDMA0 queue 0, step 13: the compute ring */
 static void kq_retire(int r, bool irq, bool all);
 
 /* step 4: the bottom half also retires the kernel jobs, on their EOP (step 10: SDMA trap) IV, and polls
@@ -758,12 +772,12 @@ static int32
 ih_thread(void* unused)
 {
 	for (;;) {
-		status_t st = atomic_get(&sKq[0].n) > 0 || atomic_get(&sKq[1].n) > 0
+		status_t st = atomic_get(&sKq[0].n) > 0 || atomic_get(&sKq[1].n) > 0 || atomic_get(&sKq[2].n) > 0
 			? acquire_sem_etc(sIh.sem, 1, B_RELATIVE_TIMEOUT, 1000) : acquire_sem(sIh.sem);
 		if (atomic_get(&sIh.stop) != 0 || (st != B_OK && st != B_TIMED_OUT))
 			break;
 		uint32 iv = st == B_OK ? ih_process() : 0;
-		for (int r = 0; r < 2; r++)
+		for (int r = 0; r < 3; r++)
 			if ((iv & 1u << r) != 0 || st == B_TIMED_OUT)
 				kq_retire(r, (iv & 1u << r) != 0, false);
 	}
@@ -866,6 +880,7 @@ gfx_ih_report(void)
 		*wb(WB_IH_WPTR));
 	for (int i = 0; i < IH_SRCS && sIh.src[i].n != 0; i++)
 		report("ih:   client 0x%02x src 0x%02x: %u\n", sIh.src[i].client, sIh.src[i].src, sIh.src[i].n);
+	report("ih:   of the CP EOP IVs, MEC ME1 (the compute ring, step 13): %u\n", sIh.cmp_eop);
 	if (sIh.other != 0)
 		report("ih:   other pairs: %u\n", sIh.other);
 }
@@ -1353,8 +1368,13 @@ gfx_rings(const char** why)
 		*why = "S7 CP gfx ring (or its EOP interrupt) failed";
 	else if (!gfx_sdma())
 		*why = "S8 SDMA0 (or its trap interrupt) failed";
-	else
+	else {
+		/* step 13 C2 (D17-D19, D21): the compute ring only with gpu3d_user_compute (default false); a failure
+		 * here leaves engine COMPUTE off, gfx and SDMA as they are */
+		if (gHost.user_compute)
+			sCmpLive = cmp_up("S7.cmp");
 		return true;
+	}
 	gHost.gate = GATE_DMUB;
 	gfx_engines_stop("gfx");	/* the CP, when S7 passed and S8 did not */
 	gfx_ih_stop("gfx");
@@ -1381,6 +1401,7 @@ static volatile uint64 sHungSeq;
  * sdma_reset passed; dead: sdma_reset failed (the queue is halted, no job until reboot; gfx unaffected) */
 static volatile uint64 sSdmaHungSeq;
 static bool sSdmaDead;
+static volatile uint64 sCmpHungSeq;	/* step 13: the compute ring's, as sSdmaHungSeq (its reset is gfx_reset) */
 
 static void
 gfx_kick(void)
@@ -1547,10 +1568,16 @@ gfx_run_test(uint32 n)
  */
 static uint32 sKjobPkt[512];	/* sRunBusy; a VM job frame is up to 46 + 255 dwords */
 
+static uint64
+cmp_fence(void)	/* step 13: the compute ring's RELEASE_MEM64 target */
+{
+	return *(volatile uint64*)wb(WB_CMP_FENCE);
+}
+
 static bool
 ring_seq_done(int r, uint64 seq)
 {
-	return seq_done(r == 1, seq);
+	return r == 2 ? cmp_fence() >= seq : seq_done(r == 1, seq);
 }
 
 /* sRunBusy (the only adder): arg pending on ring r until its fence reaches seq; false: 64 pending */
@@ -1704,12 +1731,12 @@ kq_retire(int r, bool irq, bool all)
 	atomic_set(&q->n, k);
 	release_spinlock(&q->lock);
 	restore_interrupts(cs);
-	volatile uint64* hung = r == 0 ? &sHungSeq : &sSdmaHungSeq;
+	volatile uint64* hung = r == 0 ? &sHungSeq : r == 1 ? &sSdmaHungSeq : &sCmpHungSeq;
 	uint64 h = *hung;
 	if (h != 0 && ring_seq_done(r, h)) {
 		*hung = 0;
 		report("gpu3d: %s: the hung job (seq %llu) retired; the ring takes jobs again\n",
-			r == 0 ? "gfx ring 0" : "SDMA0 queue 0", (unsigned long long)h);
+			r == 0 ? "gfx ring 0" : r == 1 ? "SDMA0 queue 0" : "compute ring", (unsigned long long)h);
 	}
 	for (int i = 0; i < n; i++)
 		gpu3d_kjob_done(done[i], irq);
@@ -1722,6 +1749,19 @@ gfx_engines_stop(const char* s)
 {
 	uint32 v;
 	bigtime_t dt;
+	if (sCmpLive) {	/* step 13: idle (bounded), its kernel jobs completed, the HQD deactivated (no dequeue) */
+		bigtime_t t0 = system_time();
+		while (cmp_fence() < sCmp.seq && system_time() - t0 < JOB_US)
+			snooze(100);
+		bool idle = cmp_fence() >= sCmp.seq;
+		kq_retire(2, false, true);
+		sCmpLive = false;
+		struct host_bank_op off = { CP_HQD_ACTIVE / 4, 0, true };
+		if (idle && host_run_hqd(GFX_HQD_SEL, &off, 1))
+			sCmpUp = false;
+		report("%s: compute ring %s at seq 0x%llx; HQD %s\n", s, idle ? "idle" : "NOT idle",
+			(unsigned long long)sCmp.seq, sCmpUp ? "left active (the CP halt stops the MEC)" : "deactivated");
+	}
 	if (sCpLive) {
 		bool idle = run_wait(false, sGfx.seq, 0) && poll(CP_STAT_REG, ~0u, 0, &v, &dt);
 		report("%s: CP gfx ring 0 %s at seq 0x%llx\n", s, idle ? "idle" : "NOT idle",
@@ -1758,6 +1798,9 @@ gfx_engines_stop(const char* s)
  * write is RUN_RESET (gfx_reset_runtime_allows); waits are bounded. Pass: the fence is set to the last seq
  * emitted and every kernel job pending on the old ring goes to gpu3d_kjob_done (the caller marked the
  * SUBMIT ones lost). Fail: sRunDead (S7's failure path halted the CP); the pending jobs stay pending.
+ * Step 13 C4 (D20): with the compute ring live, its HQD (cleared by CMP_HQD_REG_RESET, never dequeued) is loaded
+ * again after S7 (cmp_up, its timeline continued) and its pending jobs complete as gfx's do; if it does not come
+ * back, gfx still passes and the compute ring stays off (engine COMPUTE dead).
  */
 bool
 gfx_reset(void)
@@ -1813,11 +1856,20 @@ gfx_reset(void)
 	wb(WB_GFX1_RPTR)[0] = wb(WB_GFX1_WPTR)[0] = wb(WB_GFX1_WPTR)[1] = 0;
 	gfx_vm_fault_poll();	/* S7 needs the sticky status 0; a fault the reset caused is logged, not left */
 	bool ok = !sFault && gfx_ring();
+	/* step 13 C4 (D20): the compute HQD went with CMP_HQD_REG_RESET; loaded again, its timeline continued */
+	bool cmp = sCmpLive, cmpOk = cmp && ok && cmp_up("L1.cmp");
 	sReset = false;
 	report("%s: S6 state after the reset (not rewritten): SH_MEM_CONFIG 0x%08x -> 0x%08x, GRBM_CNTL 0x%08x ->"
 		" 0x%08x, TCP_CNTL 0x%08x -> 0x%08x, CPF_GCR_CNTL 0x%08x -> 0x%08x; %d writes\n", s, cfg0, rd(SH_MEM_CONFIG),
 		grbm0, rd(GRBM_CNTL), tcp0, rd(TCP_CNTL), gcr0, rd(CPF_GCR_CNTL), sW);
-	sCmpUp = false;	/* step 13 C1: CMP_HQD_REG_RESET cleared the compute HQD */
+	if (!(cmp && ok))
+		sCmpUp = false;	/* step 13 C1: CMP_HQD_REG_RESET cleared the compute HQD (cmp_up loads it again) */
+	if (cmp && cmpOk)
+		sCmpHungSeq = 0;
+	else if (cmp) {
+		sCmpLive = false;
+		report("%s: the compute ring did not come back: engine COMPUTE is dead until reboot\n", s);
+	}
 	if (ok) {
 		sGfx.seq = seq;	/* the timeline goes on: every job emitted before the reset counts as reached */
 		*(volatile uint64*)wb(WB_GFX_FENCE) = seq;
@@ -1829,6 +1881,11 @@ gfx_reset(void)
 		(long long)(system_time() - t0));
 	if (ok)
 		kq_retire(0, false, true);
+	if (ok && cmp) {	/* the CP reset took every compute job: none can run any more */
+		if (!cmpOk)
+			*(volatile uint64*)wb(WB_CMP_FENCE) = sCmp.seq;
+		kq_retire(2, false, true);
+	}
 	return ok;
 }
 
@@ -1926,7 +1983,6 @@ sdma_reset(void)
 #define HQD_REGS	((CP_HQD_PQ_WPTR_HI - CP_MQD_BASE_ADDR) / 4 + 1)
 #define HQD(reg)	(MQD_HQD + ((reg) - CP_MQD_BASE_ADDR) / 4)
 static int32 sCmpBusy;
-static struct gpu3d_ring sCmp;
 static uint32 sCmpPkt[256];
 
 static bool
@@ -2012,12 +2068,6 @@ cmp_survey(void)
 	return B_OK;
 }
 
-static uint64
-cmp_fence(void)
-{
-	return *(volatile uint64*)wb(WB_CMP_FENCE);
-}
-
 /* the wptr write-back always (the polls read it), then kick 0: the HQD's wptr registers, 1: the one-shot poll */
 static bool
 cmp_kick(int kick)
@@ -2034,36 +2084,21 @@ cmp_kick(int kick)
 	return hqd_batch(GFX_HQD_SEL, op, kick == 1 ? 1 : 2);
 }
 
-static status_t
-cmp_ring(uint32 n, int kick)
+/*
+ * The MQD of ME1 pipe 0 queue 0 as gfx_v11_0_compute_mqd_init fills it (gfx_v11_0.c:4382-4525), in a zeroed
+ * window with the ring, EOP and write-back slots zeroed too; then the hqd_load_v11 batch for it into op
+ * (amdgpu_amdkfd_gfx_v11.c:165-257: the register block, DOORBELL_CONTROL 0, kick 1/2: the one-shot / periodic
+ * wptr poll (C1), INIT_FETCHER, ACTIVE); returns the op count, 0 when the window did not read back zero
+ */
+static int
+cmp_mqd(const char* s, struct host_bank_op* op, int kick, uint32 poll0)
 {
-	const char* s = "cmp-ring";
-	static const char* const kKick[] = { "CPU CP_HQD_PQ_WPTR write", "one-shot wptr poll (CP_PQ_WPTR_POLL_CNTL1)",
-		"periodic wptr poll (CP_PQ_WPTR_POLL_CNTL.EN)" };
-	uint32 active = 0, good = 0, badPat = 0, badFence = 0, k, v;
-	bigtime_t dt, worst = 0;
-	if (!sCpLive || sRunDead || sHungSeq != 0 || (rd(CP_MEC_CNTL) & 1u << 30) != 0) {
-		report("%s: gfx ring 0 or MEC ME1 not running (CP_MEC_CNTL 0x%08x)\n", s, rd(CP_MEC_CNTL));
-		return B_NO_INIT;
-	}
-	if (sCmpUp) {
-		report("%s: the HQD is still active from a run that did not finish: cmp-reset first\n", s);
-		return B_BUSY;
-	}
-	if (!hqd_report(s, 0, 0, &active))
-		return B_NOT_ALLOWED;
-	if ((active & 1) != 0) {
-		report("%s: ME1 pipe 0 queue 0 is active and not ours: not touched\n", s);
-		return B_BUSY;
-	}
 	uint32 ringOff = gfx_layout[GFX_SLOT_CMP_RING].off, mqdOff = gfx_layout[GFX_SLOT_CMP_MQD].off;
 	uint32 eopOff = gfx_layout[GFX_SLOT_CMP_EOP].off;
 	uint64 ring = win_mc(ringOff), mqd = win_mc(mqdOff), eop = win_mc(eopOff);
 	if (!zero(s, ringOff, GFX_RING_BYTES) || !zero(s, mqdOff, 0x1000) || !zero(s, eopOff, 0x1000))
-		return B_ERROR;
+		return 0;
 	wb(WB_CMP_RPTR)[0] = wb(WB_CMP_WPTR)[0] = wb(WB_CMP_WPTR)[1] = 0;
-	wb(WB_CMP_FENCE)[0] = wb(WB_CMP_FENCE)[1] = 0;
-	/* gfx_v11_0_compute_mqd_init */
 	volatile uint32* m = win(mqdOff);
 	m[0] = 0xc0310800;	/* header */
 	m[11] = 1;		/* compute_pipelinestat_enable */
@@ -2088,10 +2123,6 @@ cmp_ring(uint32 n, int kick)
 	m[HQD(CP_HQD_PERSISTENT_STATE)] = 0x0be05501;	/* default, PRELOAD_SIZE 0x55 */
 	m[HQD(CP_HQD_IB_CONTROL)] = 0x00300000;	/* default, MIN_IB_AVAIL_SIZE 3 */
 	m[HQD(CP_HQD_QUANTUM)] = 1u | 1u << 4 | 1u << 8;	/* QUANTUM_EN, SCALE 1, DURATION 1 */
-	/* hqd_load_v11 */
-	uint32 poll0 = rd(CP_PQ_WPTR_POLL_CNTL), poll1 = rd(CP_PQ_WPTR_POLL_CNTL1);
-	uint32 vmf0 = ih_seen(IH_CLIENT_GFX, IH_SRC_VM_FAULT), eop0 = ih_seen(IH_CLIENT_GRBM_CP, IH_SRC_CP_EOP);
-	static struct host_bank_op op[HQD_REGS + 6];
 	int no = 0;
 	for (uint32 i = 0; i < HQD_REGS; i++)
 		op[no++] = (struct host_bank_op){ CP_MQD_BASE_ADDR / 4 + i, m[MQD_HQD + i], true };
@@ -2102,6 +2133,45 @@ cmp_ring(uint32 n, int kick)
 		op[no++] = (struct host_bank_op){ CP_PQ_WPTR_POLL_CNTL / 4, poll0 | 1u << 31, true };
 	op[no++] = (struct host_bank_op){ CP_HQD_EOP_RPTR / 4, m[HQD(CP_HQD_EOP_RPTR)] | 1u << 31, true };	/* INIT_FETCHER */
 	op[no++] = (struct host_bank_op){ CP_HQD_ACTIVE / 4, 1, true };
+	return no;
+}
+
+static status_t
+cmp_ring(uint32 n, int kick)
+{
+	const char* s = "cmp-ring";
+	static const char* const kKick[] = { "CPU CP_HQD_PQ_WPTR write", "one-shot wptr poll (CP_PQ_WPTR_POLL_CNTL1)",
+		"periodic wptr poll (CP_PQ_WPTR_POLL_CNTL.EN)" };
+	uint32 active = 0, good = 0, badPat = 0, badFence = 0, k, v;
+	bigtime_t dt, worst = 0;
+	if (!sCpLive || sRunDead || sHungSeq != 0 || (rd(CP_MEC_CNTL) & 1u << 30) != 0) {
+		report("%s: gfx ring 0 or MEC ME1 not running (CP_MEC_CNTL 0x%08x)\n", s, rd(CP_MEC_CNTL));
+		return B_NO_INIT;
+	}
+	if (sCmpLive) {
+		report("%s: the compute ring (gpu3d_user_compute, step 13 C2) owns the HQD: use gpu3d-cmp\n", s);
+		return B_BUSY;
+	}
+	if (sCmpUp) {
+		report("%s: the HQD is still active from a run that did not finish: cmp-reset first\n", s);
+		return B_BUSY;
+	}
+	if (!hqd_report(s, 0, 0, &active))
+		return B_NOT_ALLOWED;
+	if ((active & 1) != 0) {
+		report("%s: ME1 pipe 0 queue 0 is active and not ours: not touched\n", s);
+		return B_BUSY;
+	}
+	uint32 ringOff = gfx_layout[GFX_SLOT_CMP_RING].off, mqdOff = gfx_layout[GFX_SLOT_CMP_MQD].off;
+	uint64 ring = win_mc(ringOff), mqd = win_mc(mqdOff), eop = win_mc(gfx_layout[GFX_SLOT_CMP_EOP].off);
+	wb(WB_CMP_FENCE)[0] = wb(WB_CMP_FENCE)[1] = 0;
+	volatile uint32* m = win(mqdOff);
+	uint32 poll0 = rd(CP_PQ_WPTR_POLL_CNTL), poll1 = rd(CP_PQ_WPTR_POLL_CNTL1);
+	uint32 vmf0 = ih_seen(IH_CLIENT_GFX, IH_SRC_VM_FAULT), eop0 = ih_seen(IH_CLIENT_GRBM_CP, IH_SRC_CP_EOP);
+	static struct host_bank_op op[HQD_REGS + 6];
+	int no = cmp_mqd(s, op, kick, poll0);
+	if (no == 0)
+		return B_ERROR;
 	report("%s: MQD at MC 0x%llx, ring 0x%llx (8 KiB), EOP 0x%llx; PQ_CONTROL 0x%08x; kick: %s; poll CNTL 0x%08x"
 		" CNTL1 0x%08x as found\n", s, (unsigned long long)mqd, (unsigned long long)ring, (unsigned long long)eop,
 		m[HQD(CP_HQD_PQ_CONTROL)], kKick[kick], poll0, poll1);
@@ -2205,4 +2275,151 @@ gfx_cmp_command(const char* cmd)
 	}
 	atomic_set(&sCmpBusy, 0);
 	return st;
+}
+
+/*
+ * Step 13 C2-C4 (docs/3D-STEP13-PLAN.md 5, 6; D17 (a), D20-D22): the compute ring, MEC ME1 pipe 0 queue 0 as the
+ * third run-time ring, only with the setting gpu3d_user_compute (default false, D19). Brought up after S8 (and
+ * by every L1, from gfx_reset) rather than on first use: the load is then the same call in both places, never
+ * inside an emission, and with the setting off nothing touches the MEC. The HQD as C1 proved it (cmp_mqd: PRIV_STATE
+ * | KMD_QUEUE kernel queue at VMID 0, no doorbell, D22), kicked by a CPU write of CP_HQD_PQ_WPTR_LO/HI in its bank
+ * (host_run_hqd, RUN_HQD; every caller holds gpu3d_emit_lock or runs where nothing else does: S7 at boot, L1 under
+ * the scheduler's emit lock). The EOP interrupt: CP_ME1_PIPE0_INT_CNTL.TIME_STAMP_INT_ENABLE, the IV routed by
+ * ring_id (ih_process bit 2, sKq[2]) with the 1 ms poll as fallback. Its jobs: gpu3d_cmp_vmjob frames (C2) or a
+ * kernel WRITE_DATA job (the gpu3d-cmp loop); never a dequeue request.
+ */
+static bool
+cmp_wptr(void)
+{
+	volatile uint32* pw = wb(WB_CMP_WPTR);
+	pw[0] = (uint32)sCmp.wptr;
+	pw[1] = (uint32)(sCmp.wptr >> 32);
+	struct host_bank_op op[2] = { { CP_HQD_PQ_WPTR_LO / 4, (uint32)sCmp.wptr, true },
+		{ CP_HQD_PQ_WPTR_HI / 4, (uint32)(sCmp.wptr >> 32), true } };
+	return host_run_hqd(GFX_HQD_SEL, op, 2);
+}
+
+/* the HQD loaded, its EOP interrupt on, and its test: WRITE_DATA + RELEASE_MEM64 (INT_SEL 2) of the next seq
+ * (the timeline goes on across resets), the fence and the ME1 EOP IV waited for (100 ms each) */
+static bool
+cmp_up(const char* s)
+{
+	static struct host_bank_op op[HQD_REGS + 6];
+	uint32 v = 0, active = 0;
+	bigtime_t dt = 0;
+	sCmpUp = false;
+	int no = cmp_mqd(s, op, 0, 0);
+	if (no == 0 || !host_run_hqd(GFX_HQD_SEL, op, no)) {
+		report("%s: compute ring: %s\n", s, no == 0 ? "the window did not read back zero" : "the HQD load was refused");
+		return false;
+	}
+	sCmpUp = true;
+	sCmp = (struct gpu3d_ring){ .buf = win(gfx_layout[GFX_SLOT_CMP_RING].off), .dwords = GFX_RING_BYTES / 4,
+		.seq = sCmp.seq };
+	sFault = false;
+	gate(GATE_GC_RING);
+	SET(s, CP_ME1_PIPE0_INT_CNTL, CP_ME1_INT_EOP, CP_ME1_INT_EOP);
+	gate(GATE_DMUB);
+	*wb(WB_CMP_DST) = 0xcafedead;
+	uint32 eop0 = sIh.cmp_eop;
+	uint32 n = gpu3d_gfx_kjob(sPkt, sCmp.wptr, wb_mc(WB_CMP_DST), 0xdeadbeef, wb_mc(WB_CMP_FENCE), sCmp.seq + 1, true);
+	gpu3d_ring_emit(&sCmp, sPkt, n);
+	sCmp.seq++;
+	bool kick = !sFault && cmp_wptr();
+	bool fence = kick && poll_mem(wb(WB_CMP_FENCE), (uint32)sCmp.seq, &v, &dt);
+	bigtime_t t0 = system_time();
+	while (fence && sIh.cmp_eop == eop0 && system_time() - t0 < WAIT_US)
+		snooze(10);
+	bool irq = sIh.cmp_eop != eop0;
+	bool ok = fence && irq && *wb(WB_CMP_DST) == 0xdeadbeef && fault_ok(s, "the compute ring test");
+	struct host_bank_op rd1 = { CP_HQD_ACTIVE / 4, 0, false };
+	if (host_run_hqd(GFX_HQD_SEL, &rd1, 1))
+		active = rd1.v;
+	report("%s: compute ring (MEC ME1 pipe 0 queue 0, gpu3d_user_compute): HQD ACTIVE 0x%x, test seq %llu: fence %s"
+		" after %lld us, target 0x%08x, ME1 EOP IV %s; CP_ME1_PIPE0_INT_CNTL 0x%08x: %s\n", s, active,
+		(unsigned long long)sCmp.seq, fence ? "reached" : "NOT REACHED", (long long)dt, *wb(WB_CMP_DST),
+		irq ? "decoded" : "NOT RECEIVED", rd(CP_ME1_PIPE0_INT_CNTL), ok ? "PASS" : "FAIL (engine COMPUTE off)");
+	if (!ok && fence) {	/* idle: deactivate (never a dequeue request); a hung HQD stays for the next L1 */
+		struct host_bank_op off = { CP_HQD_ACTIVE / 4, 0, true };
+		if (host_run_hqd(GFX_HQD_SEL, &off, 1))
+			sCmpUp = false;
+	}
+	return ok;
+}
+
+/* one job on the compute ring: vm (a SUBMIT frame), else WRITE_DATA v at mc (mc 0: a dependency job, the fence
+ * only); never waits for space. The caller holds gpu3d_emit_lock (the kick's bank select) */
+static status_t
+cmp_job(const struct gpu3d_vmjob* vm, uint64 mc, uint32 v, void* arg, uint64* seq)
+{
+	if (!sCmpLive || sRunDead)
+		return B_NO_INIT;
+	if (sCmpHungSeq != 0)
+		return B_NOT_ALLOWED;
+	if (atomic_test_and_set(&sRunBusy, 1, 0) != 0)
+		return B_BUSY;
+	status_t st = B_OK;
+	uint32 n = mc != 0 ? gpu3d_gfx_kjob(sKjobPkt, sCmp.wptr, mc, v, wb_mc(WB_CMP_FENCE), sCmp.seq + 1, true)
+		: gpu3d_cmp_vmjob(sKjobPkt, sCmp.wptr, vm, wb_mc(WB_CMP_FENCE), sCmp.seq, sCmp.seq + 1);
+	if (atomic_get(&sKq[2].n) == KJOB_MAX)
+		st = B_BUSY;
+	else if (gpu3d_ring_space(&sCmp, *wb(WB_CMP_RPTR)) < n)
+		st = B_WOULD_BLOCK;
+	if (st == B_OK) {
+		gpu3d_ring_emit(&sCmp, sKjobPkt, n);
+		*seq = ++sCmp.seq;
+		kq_push(2, sCmp.seq, arg);
+		if (!cmp_wptr())	/* never (RUN_HQD allows it); the job then times out and L1 runs */
+			report("gpu3d: compute ring: the wptr kick of seq %llu was refused\n", (unsigned long long)sCmp.seq);
+	}
+	atomic_set(&sRunBusy, 0);
+	if (st == B_OK && sIh.sem >= 0)
+		release_sem_etc(sIh.sem, 1, B_DO_NOT_RESCHEDULE);
+	return st;
+}
+
+status_t
+cmp_vmjob(const struct gpu3d_vmjob* j, void* arg, uint64* seq)
+{
+	if (j != NULL && (j->vmid == 0 || j->vmid > 15 || j->nib == 0 || j->nib > GPU3D_VMJOB_IBS))
+		return B_BAD_VALUE;	/* never VMID 0 (spec 7.2 item 5) */
+	for (uint32 i = 0; j != NULL && i < j->nib; i++)
+		if (j->ib_dw[i] == 0 || (j->ib_va[i] & 3) != 0)
+			return B_BAD_VALUE;
+	return cmp_job(j, 0, 0, arg, seq);
+}
+
+status_t
+cmp_kjob(uint32 v, void* arg, uint64* seq)
+{
+	return cmp_job(NULL, wb_mc(WB_CMP_DST), v, arg, seq);
+}
+
+uint32
+cmp_scratch(void)
+{
+	return *wb(WB_CMP_DST);
+}
+
+void
+cmp_ring_hang(uint64 seq)
+{
+	sCmpHungSeq = seq;
+	report("gpu3d: compute ring HUNG at seq %llu (fence %llu, rptr wb 0x%x, wptr 0x%llx, CP_STAT 0x%08x, CPC_STATUS"
+		" 0x%08x CPC_BUSY 0x%08x CPC_STALLED1 0x%08x CP_MEC1_INSTR_PNTR 0x%08x): no job is emitted until it retires\n",
+		(unsigned long long)seq, (unsigned long long)cmp_fence(), *wb(WB_CMP_RPTR), (unsigned long long)sCmp.wptr,
+		rd(CP_STAT_REG), rd(CP_CPC_STATUS), rd(CP_CPC_STATUS + 4), rd(CP_CPC_STATUS + 8), rd(CP_MEC1_INSTR_PNTR));
+	hqd_report("gpu3d: compute ring", 0, 0, NULL);
+}
+
+bool
+cmp_seq_done(uint64 seq)
+{
+	return cmp_fence() >= seq;
+}
+
+bool
+cmp_live(void)
+{
+	return sCmpLive;
 }

@@ -56,7 +56,14 @@
  *   amdgpu-info   step 11: every GPU3D_AMDGPU_INFO query decoded as ac_gpu_info.c does, checked against GET_INFO,
  *                 gfx_survey -r (GB_ADDR_CONFIG), the firmware files (FW_VERSION) and system_time (TIMESTAMP)
  *   sched-cpu <s> step 10: the gpu3d scheduler thread's CPU over s seconds
- *   soak <s> [clients [depth [dma]]]: with dma (default 1) each batch adds a DMA copy waiting on its GFX jobs
+ *   soak <s> [clients [depth [engines]]]: engines bit 0 (default 1): each batch adds a DMA copy waiting on its GFX
+ *                 jobs; bit 1 (step 13): a COMPUTE COPY_DATA of them after that (engines 3: both)
+ *   cmp           step 13 C4 (gpu3d_user_compute true): WRITE_DATA and COPY_DATA IBs through SUBMIT on engine COMPUTE,
+ *                 the (context, COMPUTE) timeline, user fence, 256 jobs back to back, a dependency job; no leak
+ *   cmp-xeng <n>  step 13: n rounds of GFX write -> COMPUTE copy -> GFX copy (-> DMA copy) ordered by wait points
+ *   cmp-hang <n>  step 13: n x (A's infinite WAIT_REG_MEM on COMPUTE: LOST|GUILTY|RESET; B's COMPUTE job and D's GFX
+ *                 job on the ring at the whole-CP reset LOST|INNOCENT (D20); C's GFX job runs during the hang, its
+ *                 queued and new COMPUTE jobs after it); no leak
  * fence, bo, vm*, hostile, submit* and hang* use the dev commands gpu3d, gpu3d-fence, gpu3d-bo, gpu3d-vm
  * and gpu3d-client of /dev/misc/radeon_dcn (root).
  * Exit status 0: every check passed.
@@ -317,6 +324,14 @@ cmd_neg(void)
 	printf("     engine_mask 0x%x: user DMA %s\n", i.engine_mask, dma ? "ON (default)" : "off (gpu3d_user_dma false)");
 	expect("SUBMIT on engine DMA", io(fd, GPU3D_SUBMIT, &sd, sizeof(sd)), dma ? B_OK : B_UNSUPPORTED);
 	expect("CONTEXT_GET_FENCE engine DMA", io(fd, GPU3D_CONTEXT_GET_FENCE, &gf, sizeof(gf)), dma ? B_OK : B_UNSUPPORTED);
+	/* step 13: engine COMPUTE only with gpu3d_user_compute true (default false until the C5 hostile suite, D19) */
+	bool cmp = (i.engine_mask & 1u << GPU3D_ENGINE_COMPUTE) != 0;
+	sd.engine = GPU3D_ENGINE_COMPUTE;
+	gf.engine = GPU3D_ENGINE_COMPUTE;
+	printf("     user COMPUTE %s\n", cmp ? "ON (gpu3d_user_compute true)" : "off (gpu3d_user_compute false, the default)");
+	expect("SUBMIT on engine COMPUTE", io(fd, GPU3D_SUBMIT, &sd, sizeof(sd)), cmp ? B_OK : B_UNSUPPORTED);
+	expect("CONTEXT_GET_FENCE engine COMPUTE", io(fd, GPU3D_CONTEXT_GET_FENCE, &gf, sizeof(gf)),
+		cmp ? B_OK : B_UNSUPPORTED);
 	expect("GET_INFO after CLIENT_INIT", io(fd2, GPU3D_GET_INFO, &i, sizeof(i)), B_OK);
 	char c;
 	expect("read()", read(fd, &c, 1) < 0 ? errno : B_OK, B_NOT_ALLOWED);
@@ -1829,6 +1844,7 @@ static const struct hcase kHostile[] = {
 static int sHostileSubmit;
 static status_t submit_ib(int fd, uint64 va, uint32 n, int32 sig, uint64 point, int64 wait_ns);
 static status_t ctx_state(int fd, int32 h, struct gpu3d_context_query_state* q);
+static bool cmp_offered(int fd);
 
 struct hctx {
 	struct cl c;
@@ -2381,7 +2397,11 @@ cmd_submit_neg(void)
 	NEG("row 1: reserved", u.s.reserved = 1, B_BAD_VALUE);
 	NEG("row 1: flag 2", u.s.flags = 2, B_BAD_VALUE);
 	NEG("row 1: ring 1", u.s.ring = 1, B_BAD_VALUE);
-	NEG("row 1: engine COMPUTE (not up)", u.s.engine = GPU3D_ENGINE_COMPUTE, B_UNSUPPORTED);
+	if (cmp_offered(fd))	/* step 13: gpu3d_user_compute true */
+		NEG("row 1: engine COMPUTE ring 1", (u.s.engine = GPU3D_ENGINE_COMPUTE, u.s.ring = 1), B_BAD_VALUE);
+	else
+		NEG("row 1: engine COMPUTE (not offered: gpu3d_user_compute false)", u.s.engine = GPU3D_ENGINE_COMPUTE,
+			B_UNSUPPORTED);
 	NEG("row 1: engine DMA ring 1", (u.s.engine = GPU3D_ENGINE_DMA, u.s.ring = 1), B_BAD_VALUE);	/* step 10 */
 	NEG("row 1: engine 9", u.s.engine = 9, B_BAD_VALUE);
 	NEG("row 1/9: context 1 (none but the default)", u.s.context = 1, B_BAD_VALUE);
@@ -2877,8 +2897,11 @@ cmd_ctx(void)
 	check(st == B_OK && st2 == B_OK && fd1 > 0 && fd2 == fd1 && fd1 != fa && dl == 0, "CONTEXT_GET_FENCE engine DMA:"
 		" context %d's DMA timeline is fence %d (again %d), not its GFX one (%d), last point %llu", a, fd1, fd2, fa,
 		(unsigned long long)dl);
-	expect("CONTEXT_GET_FENCE engine COMPUTE (not up)", ctx_fence(fd, a, GPU3D_ENGINE_COMPUTE, 0, &h, NULL),
-		B_UNSUPPORTED);
+	bool cmp = (inf.engine_mask & 1u << GPU3D_ENGINE_COMPUTE) != 0;	/* step 13: gpu3d_user_compute */
+	int32 fc = 0;
+	st = ctx_fence(fd, a, GPU3D_ENGINE_COMPUTE, 0, &fc, NULL);
+	check(cmp ? st == B_OK && fc > 0 && fc != fa && fc != fd1 : st == B_UNSUPPORTED, "CONTEXT_GET_FENCE engine COMPUTE"
+		" (%s): %s, fence %d", cmp ? "offered" : "not offered", strerror(st), fc);
 	expect("CONTEXT_GET_FENCE engine DMA ring 1", ctx_fence(fd, a, GPU3D_ENGINE_DMA, 1, &h, NULL), B_BAD_VALUE);
 	expect("CONTEXT_GET_FENCE engine 9", ctx_fence(fd, a, 9, 0, &h, NULL), B_BAD_VALUE);
 	expect("CONTEXT_GET_FENCE ring 1", ctx_fence(fd, a, GPU3D_ENGINE_GFX, 1, &h, NULL), B_BAD_VALUE);
@@ -3763,14 +3786,17 @@ cmd_dma_neg(void)
 	NEG("DMA IB in a read-only (not executable) mapping", u.ib[0].va = SZ, B_BAD_VALUE);
 	NEG("DMA IB in the reserved bottom", u.ib[0].va = 0x1000 & ~0xffull, B_NOT_ALLOWED);
 	NEG("DMA unknown chunk type", u.ch[0].type = 0x102, B_BAD_VALUE);
-	NEG("engine COMPUTE (not up)", u.s.engine = GPU3D_ENGINE_COMPUTE, B_UNSUPPORTED);
+	bool cmpOn = cmp_offered(fd);	/* step 13: gpu3d_user_compute */
+	NEG(cmpOn ? "engine COMPUTE ring 1" : "engine COMPUTE (not offered)", (u.s.engine = GPU3D_ENGINE_COMPUTE,
+		u.s.ring = cmpOn), cmpOn ? B_BAD_VALUE : B_UNSUPPORTED);
 	NEG("DMA context 9 (none)", u.s.context = 9, B_BAD_VALUE);
 	NEG("DMA, a good job after the failures", (void)0, B_OK);
 	status_t w = fwait(fd, u.s.queue_fence, u.s.point, 0, now_ns() + 1000000000ll);
 	check(w == B_OK && s.t[0] == pat && u.s.point == 1, "no failed SUBMIT queued a DMA point; the good job ran (point"
 		" %llu, 0x%08x)", (unsigned long long)u.s.point, s.t[0]);
 	expect("CONTEXT_GET_FENCE engine DMA ring 1", ctx_fence(fd, 0, GPU3D_ENGINE_DMA, 1, &h, NULL), B_BAD_VALUE);
-	expect("CONTEXT_GET_FENCE engine COMPUTE", ctx_fence(fd, 0, GPU3D_ENGINE_COMPUTE, 0, &h, NULL), B_UNSUPPORTED);
+	expect("CONTEXT_GET_FENCE engine COMPUTE", ctx_fence(fd, 0, GPU3D_ENGINE_COMPUTE, 0, &h, NULL),
+		cmpOn ? B_OK : B_UNSUPPORTED);
 	/* row 10: 64 unfinished jobs per client, here all on the DMA queue behind a gate; the 65th NONBLOCK */
 	int32 gate = fcreate(fd, GPU3D_FENCE_TIMELINE, 0);
 	int k = 0;
@@ -4160,6 +4186,397 @@ cmd_dma_hostile(const char* which)
 	return sBad != 0;
 }
 
+/* ---- step 13 C4: engine COMPUTE (the MEC compute ring) through SUBMIT, with the setting gpu3d_user_compute ---- */
+
+/* engine COMPUTE's line of the gpu3d counters */
+struct cstats {
+	unsigned queued, emitted, timeouts, resets, failed, full, irq, poll;
+	char offered[8], state[8];
+};
+
+static bool
+cmp_stats(struct cstats* d)
+{
+	char l[900];
+	for (int i = 0; i < 5; i++)	/* as leak_get */
+		if (dev_cmd("gpu3d") == B_OK && report_line("gpu3d: engine COMPUTE: ", l, sizeof(l))
+			&& sscanf(l, "gpu3d: engine COMPUTE: %7[a-z], queued %u, emitted %u, timeouts %u, ring %7[A-Za-z], resets %u"
+				" (failed %u), ring full %u, kernel-job slots %*u; retired on the EOP IV %u, by the 1 ms poll %u",
+				d->offered, &d->queued, &d->emitted, &d->timeouts, d->state, &d->resets, &d->failed, &d->full, &d->irq,
+				&d->poll) == 10)
+			return true;
+	return false;
+}
+
+/* GET_INFO offers engine COMPUTE (gpu3d_user_compute true and the compute ring up) */
+static bool
+cmp_offered(int fd)
+{
+	struct gpu3d_info i;
+	return io(fd, GPU3D_GET_INFO, &i, sizeof(i)) == B_OK && (i.engine_mask & 1u << GPU3D_ENGINE_COMPUTE) != 0;
+}
+
+/* the compute ring's emitted-job count reached n (bounded 1 s) */
+static bool
+cmp_emitted(unsigned n)
+{
+	struct cstats c;
+	for (int i = 0; i < 100; i++) {
+		if (cmp_stats(&c) && c.emitted >= n)
+			return true;
+		snooze(10000);
+	}
+	return false;
+}
+
+/*
+ * cmp: the step 13 C4 exit test, part 1 (D18: through engine_mask only): 64 dwords written by a WRITE_DATA IB through
+ * SUBMIT on engine COMPUTE with a signal point and a user fence; the job's queue timeline is the (context, COMPUTE)
+ * one CONTEXT_GET_FENCE names; 16 COPY_DATA from a device BO (reads through the client's VM); 256 jobs back to back;
+ * a COMPUTE dependency job waits for a CPU point; the context clean, no timeout, the jobs retired on the ME1 EOP IV,
+ * no VM fault, no leak. PM4 only: a shader dispatch on the compute queue is C6 (RADV).
+ */
+static int
+cmd_cmp(void)
+{
+	struct leak l0, l1;
+	struct cstats c0, c1;
+	bool got = leak_get(&l0) && cmp_stats(&c0);
+	struct sc s;
+	int32 hs;
+	volatile uint32* src = NULL;
+	if (!sc_open(&s) || (src = vm_bo(s.c.fd, GPU3D_DOMAIN_DEVICE, 65536, &hs)) == NULL
+		|| va_op(s.c.fd, GPU3D_AMDGPU_VA_MAP, hs, SZ, 0, 65536, RW) != B_OK) {
+		printf("FAIL open/CLIENT_INIT/BO/VA_OP\n");
+		return 1;
+	}
+	if (!cmp_offered(s.c.fd)) {
+		printf("FAIL engine COMPUTE is not offered (GET_INFO engine_mask): the setting gpu3d_user_compute is false"
+			" (the default, D19) or the compute ring did not come up (syslog S7.cmp)\n");
+		return 1;
+	}
+	uint32 v[64];
+	for (int i = 0; i < 64; i++) {
+		v[i] = 0xc0de0000u ^ (uint32)i * 2654435761u;
+		s.t[i] = 0;
+	}
+	int32 f = fcreate(s.c.fd, GPU3D_FENCE_TIMELINE, 0), qg = 0, qc = 0;
+	ctx_fence(s.c.fd, 0, GPU3D_ENGINE_GFX, 0, &qg, NULL);
+	ctx_fence(s.c.fd, 0, GPU3D_ENGINE_COMPUTE, 0, &qc, NULL);
+	int32 bos[3] = { s.hib, s.ht, hs };
+	struct sub u;
+	sub_init(&u, SX, ib_write(s.ib, SY, v, 64), bos, 3);
+	u.s.engine = GPU3D_ENGINE_COMPUTE;
+	sub_uf(&u, s.hu, 0);
+	sub_signal(&u, f, 1);
+	bigtime_t t = system_time();
+	status_t st = sub_go(s.c.fd, &u);
+	status_t w = st == B_OK ? fwait(s.c.fd, f, 1, 0, now_ns() + 2000000000ll) : st;
+	t = system_time() - t;
+	int bad = 0;
+	for (int i = 0; i < 64; i++)
+		bad += s.t[i] != v[i];
+	uint64 uf = s.u[0] | (uint64)s.u[1] << 32;
+	check(st == B_OK && w == B_OK && bad == 0, "milestone (step 13 C4): SUBMIT on engine COMPUTE wrote 64 dwords"
+		" through a WRITE_DATA IB at VA 0x%llx in %lld us: %d wrong (%s)", (unsigned long long)SX, (long long)t, bad,
+		strerror(w));
+	check(u.s.queue_fence == qc && qc != qg && qc > 0 && u.s.point == 1 && uf == 1, "the COMPUTE job's queue timeline"
+		" is fence %d = CONTEXT_GET_FENCE(COMPUTE) %d (GFX: %d), point %llu, user fence %llu", u.s.queue_fence, qc, qg,
+		(unsigned long long)u.s.point, (unsigned long long)uf);
+	/* COPY_DATA of 16 dwords from the device BO (VA SZ) to t[64..80) */
+	uint32 n = 0;
+	volatile uint32* cib = s.ib + 1024;
+	for (int i = 0; i < 16; i++) {
+		src[i] = 0x5eed0000u | (uint32)i;
+		s.t[64 + i] = 0;
+		n += ib_copy(cib + n, SZ + 4 * i, SY + 256 + 4 * i);
+	}
+	sub_init(&u, SX + 4096, n, bos, 3);
+	u.s.engine = GPU3D_ENGINE_COMPUTE;
+	st = sub_go(s.c.fd, &u);
+	w = st == B_OK ? fwait(s.c.fd, qc, u.s.point, 0, now_ns() + 2000000000ll) : st;
+	bad = 0;
+	for (int i = 0; i < 16; i++)
+		bad += s.t[64 + i] != (0x5eed0000u | (uint32)i);
+	check(st == B_OK && w == B_OK && bad == 0 && u.s.point == 2, "COPY_DATA on COMPUTE: 16 dwords from a device BO"
+		" (VA 0x%llx) to a system BO, %d wrong (%s), point %llu", (unsigned long long)SZ, bad, strerror(w),
+		(unsigned long long)u.s.point);
+	/* 256 jobs back to back, job k writes k to t[256 + k]; IBs 64 bytes apart */
+	for (int i = 256; i < 512; i++)
+		s.t[i] = 0;
+	uint64 last = 0;
+	t = system_time();
+	for (int k = 0; k < 256 && st == B_OK; k++) {
+		uint32 kv = 0xc0000000u | (uint32)k;
+		sub_init(&u, SX + 8192 + k * 64, ib_write(s.ib + 2048 + k * 16, SY + 1024 + 4 * k, &kv, 1), bos, 3);
+		u.s.engine = GPU3D_ENGINE_COMPUTE;
+		st = sub_go(s.c.fd, &u);
+		last = u.s.point;
+	}
+	w = st == B_OK ? fwait(s.c.fd, qc, last, 0, now_ns() + 2000000000ll) : st;
+	t = system_time() - t;
+	bad = 0;
+	for (int k = 0; k < 256; k++)
+		bad += s.t[256 + k] != (0xc0000000u | (uint32)k);
+	check(st == B_OK && w == B_OK && bad == 0 && last == 258, "256 COMPUTE jobs back to back in %lld us (%lld us/job):"
+		" every target written (wrong %d), last point %llu", (long long)t, (long long)t / 256, bad,
+		(unsigned long long)last);
+	/* a COMPUTE dependency job: no chunk, it waits on f at 2 (not submitted) and signals a binary fence */
+	int32 bin = fcreate(s.c.fd, 0, 0);
+	sub_init(&u, 0, 0, NULL, 0);
+	u.s.engine = GPU3D_ENGINE_COMPUTE;
+	u.s.chunk_count = 0;
+	sub_wait(&u, f, 2, GPU3D_SYNC_WAIT_FOR_SUBMIT);
+	sub_signal(&u, bin, 0);
+	st = sub_go(s.c.fd, &u);
+	status_t early = fwait(s.c.fd, bin, 0, GPU3D_WAIT_FOR_SUBMIT, now_ns() + 50000000ll);
+	fsignal(s.c.fd, f, 2);
+	w = fwait(s.c.fd, bin, 0, GPU3D_WAIT_FOR_SUBMIT, now_ns() + 1000000000ll);
+	check(st == B_OK && early == B_TIMED_OUT && w == B_OK && u.s.queue_fence == qc, "COMPUTE dependency job (chunk_count"
+		" 0): its signal waited for the CPU's point (%s before, %s after)", strerror(early), strerror(w));
+	struct gpu3d_context_query_state q;
+	st = ctx_state(s.c.fd, 0, &q);
+	check(st == B_OK && q.flags == 0, "context state 0x%x", q.flags);
+	close(s.c.fd);
+	snooze(100000);
+	got &= leak_get(&l1) && cmp_stats(&c1);
+	check(got && c1.timeouts == c0.timeouts && strcmp(c1.state, "ok") == 0 && l1.faults == l0.faults
+		&& c1.irq + c1.poll - c0.irq - c0.poll == 259, "engine COMPUTE: timeouts %u -> %u, ring %s, VM faults %d -> %d;"
+		" 259 jobs retired: %u on the ME1 EOP IV, %u by the 1 ms poll", c0.timeouts, c1.timeouts, c1.state, l0.faults,
+		l1.faults, c1.irq - c0.irq, c1.poll - c0.poll);
+	leak_check("cmp", &l0, &l1);
+	printf("cmp: %s\n", sBad == 0 ? "PASS" : "FAIL");
+	return sBad != 0;
+}
+
+/*
+ * cmp-xeng [rounds]: one client interleaves the engines with explicit wait points only (spec 3.3, no implicit
+ * sync): per round a GFX WRITE_DATA of v to A (signals T at k+1), a COMPUTE COPY_DATA A -> B waiting on it, a GFX
+ * COPY_DATA B -> C waiting on the compute copy and, when DMA is offered, a DMA copy C -> D waiting on that; 64 rounds
+ * are submitted before any wait, then every A, B, C (and D) dword must be its round's v.
+ */
+static int
+cmd_cmp_xeng(long rounds)
+{
+	struct leak l0, l1;
+	bool got = leak_get(&l0);
+	struct sc s;
+	int32 hb, hc;
+	volatile uint32 *B = NULL, *C = NULL;
+	if (rounds < 1 || !sc_open(&s) || (B = vm_bo(s.c.fd, GPU3D_DOMAIN_DEVICE, 4096, &hb)) == NULL
+		|| (C = vm_bo(s.c.fd, GPU3D_DOMAIN_SYSTEM, 4096, &hc)) == NULL
+		|| va_op(s.c.fd, GPU3D_AMDGPU_VA_MAP, hb, SZ, 0, 4096, RW) != B_OK
+		|| va_op(s.c.fd, GPU3D_AMDGPU_VA_MAP, hc, SW, 0, 4096, RW) != B_OK || !cmp_offered(s.c.fd)) {
+		printf("FAIL open/CLIENT_INIT/BO/VA_OP, or engine COMPUTE not offered (gpu3d_user_compute)\n");
+		return 1;
+	}
+	struct gpu3d_info inf;
+	io(s.c.fd, GPU3D_GET_INFO, &inf, sizeof(inf));
+	bool dma = (inf.engine_mask & 1u << GPU3D_ENGINE_DMA) != 0;
+	volatile uint32 *A = s.t, *D = s.t + 512;	/* D: SY + 2048 */
+	int32 T = fcreate(s.c.fd, GPU3D_FENCE_TIMELINE, 0), bos[4] = { s.hib, s.ht, hb, hc };
+	long bad = 0, errs = 0, done = 0;
+	uint64 p = 0;
+	bigtime_t t0 = system_time();
+	for (long base = 0; base < rounds && errs == 0; base += 64) {
+		long m = rounds - base < 64 ? rounds - base : 64;
+		for (long k = 0; k < m; k++)
+			A[k] = B[k] = C[k] = D[k] = 0;
+		__sync_synchronize();
+		for (long k = 0; k < m && errs == 0; k++) {
+			uint32 v = 0x7c000000u | (uint32)(base + k);
+			volatile uint32* ib = s.ib + k * 256;	/* 1 KiB per round: GFX +0, COMPUTE +256, GFX +512, DMA +768 */
+			uint64 va = SX + k * 1024;
+			struct sub u;
+			sub_init(&u, va, ib_write(ib, SY + 4 * k, &v, 1), bos, 4);
+			sub_signal(&u, T, ++p);
+			errs += sub_go(s.c.fd, &u) != B_OK;
+			sub_init(&u, va + 256, ib_copy(ib + 64, SY + 4 * k, SZ + 4 * k), bos, 4);
+			u.s.engine = GPU3D_ENGINE_COMPUTE;
+			sub_wait(&u, T, p, 0);
+			sub_signal(&u, T, ++p);
+			errs += sub_go(s.c.fd, &u) != B_OK;
+			sub_init(&u, va + 512, ib_copy(ib + 128, SZ + 4 * k, SW + 4 * k), bos, 4);
+			sub_wait(&u, T, p, 0);
+			sub_signal(&u, T, ++p);
+			errs += sub_go(s.c.fd, &u) != B_OK;
+			if (dma) {
+				sub_init(&u, va + 768, sdma_end(ib + 192, sdma_copy(ib + 192, SW + 4 * k, SY + 2048 + 4 * k, 4)), bos, 4);
+				u.s.engine = GPU3D_ENGINE_DMA;
+				sub_wait(&u, T, p, 0);
+				sub_signal(&u, T, ++p);
+				errs += sub_go(s.c.fd, &u) != B_OK;
+			}
+		}
+		status_t w = errs == 0 ? fwait(s.c.fd, T, p, 0, now_ns() + 3000000000ll) : B_ERROR;
+		errs += w != B_OK;
+		for (long k = 0; k < m && w == B_OK; k++) {
+			uint32 v = 0x7c000000u | (uint32)(base + k);
+			bool wrong = A[k] != v || B[k] != v || C[k] != v || (dma && D[k] != v);
+			bad += wrong;
+			if (wrong && bad < 5)
+				printf("     round %ld: A 0x%08x B 0x%08x C 0x%08x D 0x%08x, want 0x%08x\n", base + k, A[k], B[k], C[k],
+					D[k], v);
+		}
+		done += m;
+	}
+	bigtime_t dt = system_time() - t0;
+	struct gpu3d_context_query_state q;
+	bool qs = ctx_state(s.c.fd, 0, &q) == B_OK && q.flags == 0;
+	check(errs == 0 && bad == 0 && done == rounds && qs, "%ld rounds of GFX write -> COMPUTE copy -> GFX copy%s, ordered"
+		" only by wait points on one timeline (last point %llu), in %lld ms: every dword held its round's value (wrong"
+		" %ld), context state 0x%x", done, dma ? " -> DMA copy" : "", (unsigned long long)p, (long long)dt / 1000, bad,
+		q.flags);
+	close(s.c.fd);
+	snooze(100000);
+	got &= leak_get(&l1);
+	check(got && l1.faults == l0.faults, "no VM fault (%d -> %d)", l0.faults, l1.faults);
+	leak_check("cmp-xeng", &l0, &l1);
+	printf("cmp-xeng: %s\n", sBad == 0 ? "PASS" : "FAIL");
+	return sBad != 0;
+}
+
+/*
+ * cmp-hang <n> (C4, D20): n times, four fresh clients. A submits an infinite WAIT_REG_MEM on engine COMPUTE that
+ * signals A's timeline; B's COMPUTE job is emitted behind it; C has a COMPUTE job queued on A's point and its GFX
+ * job runs during the hang (the compute hang does not stop gfx ring 0 before the reset); D's GFX job is on gfx ring 0
+ * when the reset comes (a WAIT_REG_MEM the CPU releases only after it): the whole-CP L1 takes it (D20). Within about
+ * 2 s A is LOST|GUILTY|RESET (its COMPUTE and GFX SUBMITs B_CANCELED), B and D LOST|INNOCENT|RESET (B's job never
+ * ran), C untouched (flags 0): its queued COMPUTE job and new COMPUTE and GFX jobs run; engine COMPUTE's resets + 1
+ * (none failed), the compute HQD back; the retrace poller missed no frame. Then no leak.
+ */
+static int
+cmd_cmp_hang(long n)
+{
+	struct leak l0, l1;
+	struct cstats c0, ca, cb;
+	unsigned r0, f0, ra, fa;
+	int m0, ma, mb;
+	if (n < 1 || !leak_get(&l0) || !cmp_stats(&c0) || !reset_stats(&r0, &f0, &m0) || strcmp(c0.state, "ok") != 0
+		|| strcmp(c0.offered, "offered") != 0) {
+		printf("FAIL counters, n < 1, or engine COMPUTE not offered / not ok (gpu3d_user_compute)\n");
+		return 1;
+	}
+	long good = 0;
+	long long tmin = 1ll << 62, tmax = 0, gmax = 0;
+	for (long k = 0; k < n; k++) {
+		dev_cmd("clear");
+		struct sc A, B, C, D;
+		int32 tla = 0, tlc = 0;
+		uint64 tok = 0;
+		bool setup = sc_open(&A) && sc_open(&B) && sc_open(&C) && sc_open(&D)
+			&& (tla = fcreate(A.c.fd, GPU3D_FENCE_TIMELINE, 0)) > 0 && fexport(A.c.fd, tla, &tok) == B_OK
+			&& (tlc = fimport(C.c.fd, tok)) > 0 && cmp_stats(&cb) && reset_stats(&ra, &fa, &mb);
+		if (!setup) {
+			printf("FAIL iteration %ld: clients, timeline or counters\n", k);
+			sBad++;
+			break;
+		}
+		int32 ba[2] = { A.hib, A.ht }, bb[2] = { B.hib, B.ht }, bc[2] = { C.hib, C.ht }, bd[2] = { D.hib, D.ht };
+		uint32 vb = 0xcb000000u | (uint32)k, v1 = 0xcc100000u | (uint32)k, v2 = 0xcc200000u | (uint32)k;
+		uint32 v3 = 0xcc300000u | (uint32)k, v4 = 0xcc400000u | (uint32)k;
+		B.t[0] = C.t[0] = C.t[1] = C.t[2] = C.t[3] = 0;
+		struct sub ua, ub, uc1, uc2, uc3, ug, ud, ua2;
+		sub_init(&ua, SX, ib_hang(A.ib, A.t), ba, 2);
+		ua.s.engine = GPU3D_ENGINE_COMPUTE;
+		sub_signal(&ua, tla, 1);
+		bigtime_t t0 = system_time();
+		status_t sa = sub_go(A.c.fd, &ua);
+		bool ea = sa == B_OK && cmp_emitted(cb.emitted + 1);
+		sub_init(&uc1, SX, ib_write(C.ib, SY, &v1, 1), bc, 2);
+		uc1.s.engine = GPU3D_ENGINE_COMPUTE;
+		sub_wait(&uc1, tlc, 1, 0);
+		status_t sc1 = sub_go(C.c.fd, &uc1);
+		sub_init(&ub, SX, ib_write(B.ib, SY, &vb, 1), bb, 2);
+		ub.s.engine = GPU3D_ENGINE_COMPUTE;
+		status_t sb = sub_go(B.c.fd, &ub);
+		bool eb = sb == B_OK && cmp_emitted(cb.emitted + 2);
+		/* gfx ring 0 during the compute hang: C's GFX job runs at once */
+		bigtime_t tg = system_time();
+		sub_init(&ug, SX + 1024, ib_write(C.ib + 256, SY + 8, &v2, 1), bc, 2);
+		status_t sg = sub_go(C.c.fd, &ug);
+		status_t wg = sg == B_OK ? fwait(C.c.fd, ug.s.queue_fence, ug.s.point, 0, now_ns() + 1000000000ll) : sg;
+		long long gus = system_time() - tg;
+		bool gfxDuring = wg == B_OK && C.t[2] == v2 && system_time() - t0 < 1000000;
+		/* D: a GFX job waiting on memory from t0 + 1 s, so it is on gfx ring 0 when the CP reset comes (~2 s) */
+		while (system_time() - t0 < 1000000)
+			snooze(10000);
+		sub_init(&ud, SX, ib_hang(D.ib, D.t), bd, 2);
+		status_t sd = sub_go(D.c.fd, &ud);
+		status_t wa = fwait(A.c.fd, ua.s.queue_fence, ua.s.point, 0, now_ns() + 5000000000ll);
+		long long dt = (system_time() - t0) / 1000;
+		D.t[0x100] = 0xfeedf00d;	/* releases D's job if the reset did not take it (then D is not INNOCENT) */
+		__sync_synchronize();
+		status_t wd = sd == B_OK ? fwait(D.c.fd, ud.s.queue_fence, ud.s.point, 0, now_ns() + 2000000000ll) : sd;
+		status_t wb = fwait(B.c.fd, ub.s.queue_fence, ub.s.point, 0, now_ns() + 1000000000ll);
+		status_t wc1 = fwait(C.c.fd, uc1.s.queue_fence, uc1.s.point, 0, now_ns() + 1000000000ll);
+		sub_init(&uc2, SX + 256, ib_write(C.ib + 64, SY + 4, &v3, 1), bc, 2);
+		uc2.s.engine = GPU3D_ENGINE_COMPUTE;
+		status_t wc2 = sub_go(C.c.fd, &uc2);
+		if (wc2 == B_OK)
+			wc2 = fwait(C.c.fd, uc2.s.queue_fence, uc2.s.point, 0, now_ns() + 1000000000ll);
+		sub_init(&uc3, SX + 2048, ib_write(C.ib + 512, SY + 12, &v4, 1), bc, 2);
+		status_t wc3 = sub_go(C.c.fd, &uc3);
+		if (wc3 == B_OK)
+			wc3 = fwait(C.c.fd, uc3.s.queue_fence, uc3.s.point, 0, now_ns() + 1000000000ll);
+		sub_init(&ua2, SX + 256, ib_write(A.ib + 64, SY, &vb, 1), ba, 2);
+		ua2.s.engine = GPU3D_ENGINE_COMPUTE;
+		status_t again = sub_go(A.c.fd, &ua2);
+		sub_init(&ua2, SX + 1024, ib_write(A.ib + 256, SY, &vb, 1), ba, 2);
+		status_t againG = sub_go(A.c.fd, &ua2);
+		struct gpu3d_context_query_state qa, qb, qc, qd;
+		bool q = ctx_state(A.c.fd, 0, &qa) == B_OK && ctx_state(B.c.fd, 0, &qb) == B_OK && ctx_state(C.c.fd, 0, &qc) == B_OK
+			&& ctx_state(D.c.fd, 0, &qd) == B_OK;
+		bool rs = cmp_stats(&ca) && reset_stats(&ra, &fa, &ma);
+		char l[300];
+		long long us = -1;
+		if (report_line("L1.reset: PASS", l, sizeof(l)))
+			sscanf(l, "L1.reset: PASS, gfx ring 0 takes jobs again after %lld us", &us);
+		bool cmpBack = report_line("L1.cmp: compute ring", l, sizeof(l)) && strstr(l, ": PASS") != NULL;
+		bool ok = ea && sc1 == B_OK && eb && wa == B_OK && dt < 3000 && q && qa.flags == CTX_GUILTY_RESET
+			&& qa.reset_count == 1 && again == B_CANCELED && againG == B_CANCELED && wb == B_OK
+			&& qb.flags == CTX_INNOCENT_RESET && qb.reset_count == 1 && B.t[0] != vb && gfxDuring && wc1 == B_OK
+			&& C.t[0] == v1 && wc2 == B_OK && C.t[1] == v3 && wc3 == B_OK && C.t[3] == v4 && qc.flags == 0
+			&& qc.reset_count == 0 && sd == B_OK && wd == B_OK && qd.flags == CTX_INNOCENT_RESET && qd.reset_count == 1
+			&& rs && ca.resets == cb.resets + 1 && ca.failed == cb.failed && strcmp(ca.state, "ok") == 0 && cmpBack
+			&& ma == mb;
+		printf("%s cmp-hang %ld: A 0x%x (reset_count %u) after %lld ms, next COMPUTE SUBMIT %s, GFX %s; B 0x%x (emitted %s,"
+			" target 0x%08x); C 0x%x: GFX job during the hang %s in %lld us, queued COMPUTE job 0x%08x (%s), new COMPUTE"
+			" 0x%08x (%s), new GFX 0x%08x (%s); D (GFX job on the ring at the CP reset) 0x%x (%s); COMPUTE resets %u ->"
+			" %u (failed %u), ring %s, HQD back %s; CP reset %lld us; retrace missed %d\n", ok ? "ok  " : "FAIL", k,
+			qa.flags, qa.reset_count, dt, strerror(again), strerror(againG), qb.flags, eb ? "yes" : "NO", B.t[0], qc.flags,
+			gfxDuring ? "done" : "NOT DONE", gus, C.t[0], strerror(wc1), C.t[1], strerror(wc2), C.t[3], strerror(wc3),
+			qd.flags, strerror(wd), cb.resets, ca.resets, ca.failed - cb.failed, ca.state, cmpBack ? "yes" : "NO", us,
+			ma - mb);
+		fflush(stdout);
+		good += ok;
+		tmin = dt < tmin ? dt : tmin;
+		tmax = dt > tmax ? dt : tmax;
+		gmax = gus > gmax ? gus : gmax;
+		close(A.c.fd);
+		close(B.c.fd);
+		close(C.c.fd);
+		close(D.c.fd);
+		if (strcmp(ca.state, "DEAD") == 0) {
+			printf("cmp-hang: engine COMPUTE is DEAD (the compute ring did not come back): the run stops\n");
+			break;
+		}
+	}
+	snooze(100000);
+	bool got = leak_get(&l1) && cmp_stats(&ca) && reset_stats(&ra, &fa, &ma);
+	check(good == n, "cmp-hang: %ld of %ld iterations: A LOST|GUILTY|RESET after %lld..%lld ms, B and D (GFX, D20)"
+		" LOST|INNOCENT|RESET, C's GFX job during the hang (longest %lld us), C's queued and new jobs done", good, n,
+		tmin, tmax, gmax);
+	check(got && ca.resets - c0.resets == (unsigned)n && ca.failed == c0.failed && ca.timeouts - c0.timeouts == (unsigned)n
+		&& ra - r0 == (unsigned)n && strcmp(ca.state, "ok") == 0 && strcmp(l1.j.ring, "ok") == 0, "COMPUTE resets %u ->"
+		" %u (failed %u), COMPUTE timeouts +%u, all L1 resets +%u, compute ring %s, gfx ring %s", c0.resets, ca.resets,
+		ca.failed - c0.failed, ca.timeouts - c0.timeouts, ra - r0, ca.state, l1.j.ring);
+	check(got && ma == m0, "display: the retrace poller missed %d frames over the run", ma - m0);
+	leak_check("cmp-hang", &l0, &l1);
+	printf("cmp-hang: %s\n", sBad == 0 ? "PASS" : "FAIL");
+	return sBad != 0;
+}
+
 /* the CPU time (user + kernel, us) of the kernel's gpu3d scheduler thread, -1: not found */
 static bigtime_t
 sched_cpu(void)
@@ -4212,8 +4629,9 @@ soak_bo(int fd, uint32 domain, uint64 size, uint64 va, uint32 flags, int32* h)
 }
 
 static int
-cmd_soak_child(int idx, int nclients, long seconds, int depth, long tag, bool dma)
+cmd_soak_child(int idx, int nclients, long seconds, int depth, long tag, int mode)
 {
+	bool dma = (mode & 1) != 0, cmp = (mode & 2) != 0;	/* step 13: bit 1, a COMPUTE copy per batch */
 	char path[128], tmp[128];
 	long jobs = 0, batches = 0, errors = 0, chains = 0, reallocs = 0, intr = 0, lost = 0;
 	bigtime_t maxlat = 0, end = system_time() + seconds * 1000000ll;
@@ -4228,7 +4646,7 @@ cmd_soak_child(int idx, int nclients, long seconds, int depth, long tag, bool dm
 		if (!cl_open(&c))
 			return 10;
 		cid = c.id;
-		int32 hib, ht, hu, c1, q[2], qd = 0, out, nb = 0;
+		int32 hib, ht, hu, c1, q[2], qd = 0, qc = 0, out, nb = 0;
 		volatile uint32* ib = soak_bo(c.fd, GPU3D_DOMAIN_DEVICE, 65536, SX, RWX, &hib);
 		volatile uint32* t = soak_bo(c.fd, GPU3D_DOMAIN_SYSTEM, 4096, SY, RW, &ht);
 		volatile uint32* uf = vm_bo(c.fd, GPU3D_DOMAIN_SYSTEM, 4096, &hu);
@@ -4237,6 +4655,7 @@ cmd_soak_child(int idx, int nclients, long seconds, int depth, long tag, bool dm
 			|| ctx_fence(c.fd, 0, GPU3D_ENGINE_GFX, 0, &q[0], NULL) != B_OK
 			|| ctx_fence(c.fd, c1, GPU3D_ENGINE_GFX, 0, &q[1], NULL) != B_OK
 			|| (dma && ctx_fence(c.fd, 0, GPU3D_ENGINE_DMA, 0, &qd, NULL) != B_OK)
+			|| (cmp && ctx_fence(c.fd, 0, GPU3D_ENGINE_COMPUTE, 0, &qc, NULL) != B_OK)
 			|| (out = fcreate(c.fd, GPU3D_FENCE_TIMELINE, 0)) <= 0 || fexport(c.fd, out, &tok) != B_OK)
 			return 11;
 		soak_path(tmp, sizeof(tmp), tag, idx, "tmp");
@@ -4260,7 +4679,7 @@ cmd_soak_child(int idx, int nclients, long seconds, int depth, long tag, bool dm
 		}
 		if (nb <= 0)
 			return 13;
-		uint64 outp = 0, last[2] = { 0, 0 }, lastd = 0;
+		uint64 outp = 0, last[2] = { 0, 0 }, lastd = 0, lastc = 0;
 		struct sub u;
 		for (uint32 dom = 0; system_time() < end; batches++) {
 			if (batches > 0 && batches % 64 == 0) {	/* free / realloc the target, the other domain */
@@ -4339,10 +4758,35 @@ cmd_soak_child(int idx, int nclients, long seconds, int depth, long tag, bool dm
 					jobs++;
 				}
 			}
+			/* step 13: the batch's COMPUTE job copies the targets t[0..depth) to t[128..) with COPY_DATA, after the GFX
+			 * (and DMA) jobs: a wait point on the client's timeline */
+			bool usedc = false;
+			if (cmp && st == B_OK && used[0] | used[1]) {
+				volatile uint32* cib = ib + 0x2000 / 4;
+				uint32 cn = 0;
+				for (int j = 0; j < depth; j++)
+					cn += ib_copy(cib + cn, SY + 4 * j, SY + 512 + 4 * j);
+				sub_init(&u, SX + 0x2000, cn, bos, 2);
+				u.s.engine = GPU3D_ENGINE_COMPUTE;
+				sub_wait(&u, out, outp, 0);
+				sub_signal(&u, out, ++outp);
+				while ((st = sub_go(c.fd, &u)) == B_INTERRUPTED)
+					intr++;
+				if (st != B_OK && st != B_CANCELED)
+					SERR("batch %ld COMPUTE job: SUBMIT %s", batches, strerror(st));
+				else if (st == B_OK && (u.s.queue_fence != qc || u.s.point != lastc + 1))
+					SERR("batch %ld COMPUTE job: queue fence %d point %llu, want %d %llu", batches, u.s.queue_fence,
+						(unsigned long long)u.s.point, qc, (unsigned long long)lastc + 1);
+				if (st == B_OK) {
+					lastc = u.s.point;
+					usedc = true;
+					jobs++;
+				}
+			}
 			if (st != B_OK && st != B_CANCELED)
 				break;
-			int32 wh[3];
-			uint64 wp[3];
+			int32 wh[4];
+			uint64 wp[4];
 			uint32 nw = 0;
 			for (int x = 0; x < 2; x++)
 				if (used[x]) {
@@ -4352,6 +4796,10 @@ cmd_soak_child(int idx, int nclients, long seconds, int depth, long tag, bool dm
 			if (usedd) {
 				wh[nw] = qd;
 				wp[nw++] = lastd;
+			}
+			if (usedc) {
+				wh[nw] = qc;
+				wp[nw++] = lastc;
 			}
 			int64 abs = now_ns() + 5000000000ll;
 			status_t ws = B_OK;
@@ -4380,6 +4828,8 @@ cmd_soak_child(int idx, int nclients, long seconds, int depth, long tag, bool dm
 					SERR("batch %ld slot %d: 0x%08x, want 0x%08x", batches, j, t[j], v);
 				if (usedd && t[64 + j] != v)
 					SERR("batch %ld DMA copy of slot %d: 0x%08x, want 0x%08x", batches, j, t[64 + j], v);
+				if (usedc && t[128 + j] != v)
+					SERR("batch %ld COMPUTE copy of slot %d: 0x%08x, want 0x%08x", batches, j, t[128 + j], v);
 			}
 			for (int x = 0; x < 2; x++) {
 				uint64 got = uf[2 * x] | (uint64)uf[2 * x + 1] << 32;
@@ -4423,12 +4873,13 @@ soak_wait(void* arg)
 }
 
 static int
-cmd_soak(long seconds, int nclients, int depth, bool dma)
+cmd_soak(long seconds, int nclients, int depth, int mode)
 {
-	if (seconds < 1 || nclients < 1 || nclients > 32 || depth < 1 || depth > 64) {
-		fprintf(stderr, "soak <seconds> [clients 1-32 [depth 1-64 [dma 0|1]]]\n");
+	if (seconds < 1 || nclients < 1 || nclients > 32 || depth < 1 || depth > 64 || mode < 0 || mode > 3) {
+		fprintf(stderr, "soak <seconds> [clients 1-32 [depth 1-64 [engines 0-3: bit 0 DMA, bit 1 COMPUTE]]]\n");
 		return 2;
 	}
+	bool dma = (mode & 1) != 0, cmp = (mode & 2) != 0;
 	struct leak l0, l1;
 	uint32 off = 0xa0a0, gcvm0 = ~0u, gcvm1 = ~0u;
 	unsigned rf0 = 0, kb0 = 0, rf1 = 0, kb1 = 0;
@@ -4442,10 +4893,11 @@ cmd_soak(long seconds, int nclients, int depth, bool dma)
 	bigtime_t cpu0 = sched_cpu();
 	printf("soak: %d clients x depth %d%s for %ld s (tag %ld); baseline: clients %d, BOs %d, heap pages %u, fences %d,"
 		" page tables %u, VMIDs bound %u, jobs retired %u, VM faults %d, GCVM_L2_PROTECTION_FAULT_STATUS 0x%08x,"
-		" kernel areas %ld\n", nclients, depth, dma ? " + a DMA copy per batch" : "", seconds, tag, l0.s.clients, l0.s.bos, l0.s.used, l0.s.alive, l0.tables,
+		" kernel areas %ld\n", nclients, depth, mode == 3 ? " + a DMA and a COMPUTE copy per batch" : dma
+		? " + a DMA copy per batch" : cmp ? " + a COMPUTE copy per batch" : "", seconds, tag, l0.s.clients, l0.s.bos, l0.s.used, l0.s.alive, l0.tables,
 		l0.bound, l0.j.retired, l0.faults, gcvm0, l0.areas);
 	fflush(stdout);
-	char ix[8], nn[8], sec[24], dp[8], tg[24], dm[2] = { dma ? '1' : '0', 0 };
+	char ix[8], nn[8], sec[24], dp[8], tg[24], dm[2] = { (char)('0' + mode), 0 };
 	struct soakw w[32];
 	pthread_t th[32];
 	extern char** environ;
@@ -4555,6 +5007,8 @@ cmd_soak(long seconds, int nclients, int depth, bool dma)
 		" GCVM_L2_PROTECTION_FAULT_STATUS 0x%08x", l0.faults, l1.faults, gcvm1);
 	struct dstats ds;
 	check(!dma || (dma_stats(&ds) && strcmp(ds.state, "ok") == 0), "engine DMA %s", dma ? ds.state : "not used");
+	struct cstats cs;
+	check(!cmp || (cmp_stats(&cs) && strcmp(cs.state, "ok") == 0), "engine COMPUTE %s", cmp ? cs.state : "not used");
 	leak_check("soak", &l0, &l1);
 	printf("     gpu3d scheduler thread: %lld ms CPU over %lld s (%.1f%% of one core)\n", (long long)(cpu1 - cpu0) / 1000, dt,
 		dt > 0 ? (cpu1 - cpu0) / (10000.0 * dt) : 0.0);
@@ -4645,6 +5099,7 @@ cmd_amdgpu_info(void)
 		return 1;
 	check(init(fd, &id) == B_OK && io(fd, GPU3D_GET_INFO, &gi, sizeof(gi)) == B_OK, "CLIENT_INIT, GET_INFO");
 	bool dma = (gi.engine_mask & 1u << GPU3D_ENGINE_DMA) != 0;
+	bool cmp = (gi.engine_mask & 1u << GPU3D_ENGINE_COMPUTE) != 0;	/* step 13: gpu3d_user_compute */
 	printf("     header %s: drm_amdgpu_info_device %zu bytes, drm_amdgpu_info_hw_ip %zu\n", AMDGPU_DRM_H_PATH,
 		sizeof(struct drm_amdgpu_info_device), sizeof(struct drm_amdgpu_info_hw_ip));
 
@@ -4729,21 +5184,22 @@ cmd_amdgpu_info(void)
 			ip.ip_discovery_version & 0xff, ip.available_rings, bits(ip.available_rings), ip.ib_start_alignment,
 			ip.ib_size_alignment, align > 256 ? align : 256, (unsigned long long)ip.capabilities_flags,
 			strerror(s2), s2 == B_OK ? count : 0);
-		uint32 want = t == AMDGPU_HW_IP_GFX ? 1 : t == AMDGPU_HW_IP_DMA ? dma : 0;
+		uint32 want = t == AMDGPU_HW_IP_GFX ? 1 : t == AMDGPU_HW_IP_DMA ? dma : t == AMDGPU_HW_IP_COMPUTE ? cmp : 0;
 		ipOk &= s1 == B_OK && ip.available_rings == want && ip.capabilities_flags == 0;
 		if (t == AMDGPU_HW_IP_GFX)
 			ipOk &= ip.hw_ip_version_major == 11 && ip.ip_discovery_version == 0xb0001 && ip.ib_start_alignment == 32
 				&& ip.ib_size_alignment == 32 && s2 == B_OK && count == 1;
 		else if (t == AMDGPU_HW_IP_COMPUTE)
-			ipOk &= ip.ip_discovery_version == 0xb0001 && s2 == B_OK && count == 1;
+			ipOk &= ip.ip_discovery_version == 0xb0001 && s2 == B_OK && count == 1 && ip.ib_start_alignment == 32
+				&& ip.ib_size_alignment == 32;
 		else if (t == AMDGPU_HW_IP_DMA)
 			ipOk &= ip.hw_ip_version_major == 6 && ip.ip_discovery_version >> 16 == 6 && ip.ib_start_alignment == 256
 				&& ip.ib_size_alignment == 4 && s2 == B_OK && count == 1;
 		else
 			ipOk &= ip.hw_ip_version_major == 0 && s2 == B_BAD_VALUE;
 	}
-	check(ipOk, "HW_IP_INFO/COUNT: GFX 1 ring (GC 11.0.1), COMPUTE 0 rings, DMA %u ring%s (SDMA 6), the rest absent",
-		dma, dma ? "" : "s (gpu3d_user_dma off)");
+	check(ipOk, "HW_IP_INFO/COUNT: GFX 1 ring (GC 11.0.1), COMPUTE %u ring%s, DMA %u ring%s (SDMA 6), the rest absent",
+		cmp, cmp ? "" : "s (gpu3d_user_compute off)", dma, dma ? "" : "s (gpu3d_user_dma off)");
 	struct drm_amdgpu_info_hw_ip ipb;
 	check(ainfo(fd, AMDGPU_INFO_HW_IP_INFO, AMDGPU_HW_IP_NUM, 0, 0, 0, &ipb, sizeof(ipb)) == B_BAD_VALUE
 		&& ainfo(fd, AMDGPU_INFO_HW_IP_INFO, 0, 1, 0, 0, &ipb, sizeof(ipb)) == B_BAD_VALUE,
@@ -4848,7 +5304,7 @@ cmd_amdgpu_info(void)
 	memset(ibs, 0xa5, sizeof(ibs));
 	st = ainfo(fd, AMDGPU_INFO_MAX_IBS, 0, 0, 0, 0, ibs, sizeof(ibs));
 	printf("     MAX_IBS %s: GFX %u COMPUTE %u DMA %u UVD %u\n", strerror(st), ibs[0], ibs[1], ibs[2], ibs[3]);
-	check(st == B_OK && ibs[0] == 16 && ibs[1] == 0 && ibs[2] == (dma ? 16u : 0u) && ibs[9] == 0,
+	check(st == B_OK && ibs[0] == 16 && ibs[1] == (cmp ? 16u : 0u) && ibs[2] == (dma ? 16u : 0u) && ibs[9] == 0,
 		"MAX_IBS: 16 IBs per SUBMIT on each offered engine");
 	check(ainfo(fd, AMDGPU_INFO_NUM_BYTES_MOVED, 0, 0, 0, 0, &z[0], 8) == B_OK
 		&& ainfo(fd, AMDGPU_INFO_NUM_EVICTIONS, 0, 0, 0, 0, &z[1], 8) == B_OK
@@ -4875,8 +5331,9 @@ main(int argc, char** argv)
 	if (argc < 2) {
 		fprintf(stderr, "usage: %s info|cycles <n>|neg|hold <s>|fence|bo|bo-neg|vm|vm-iso|vm-fault|vm-neg|hostile [case]"
 			"|hostile-submit [case]|submit|submit-neg|submit-loop <n>|hang-matrix <n>|hang-kill|bank-carry|ctx|wait-idle"
-			"|cap-map|handles|dma|dma-xeng <n>|dma-neg|dma-hang <n>|dma-inject|dma-hostile [case] [node]\n"
-			"       %s soak <seconds> [clients [depth [dma 0|1]]]\n"
+			"|cap-map|handles|dma|dma-xeng <n>|dma-neg|dma-hang <n>|dma-inject|dma-hostile [case] [node]|cmp|cmp-xeng <n>"
+			"|cmp-hang <n>\n"
+			"       %s soak <seconds> [clients [depth [engines 0-3]]]\n"
 			"       %s sched-cpu <seconds>\n", argv[0], argv[0], argv[0]);
 		return 2;
 	}
@@ -4884,16 +5341,17 @@ main(int argc, char** argv)
 		strlcpy(sSelf, argv[0], sizeof(sSelf));
 	if (strcmp(argv[1], "soak") == 0)	/* numbers only: the first node */
 		return argc < 3 || !find_node(NULL) ? 2 : cmd_soak(atol(argv[2]), argc > 3 ? atoi(argv[3]) : 8,
-			argc > 4 ? atoi(argv[4]) : 8, argc > 5 ? atoi(argv[5]) != 0 : true);
+			argc > 4 ? atoi(argv[4]) : 8, argc > 5 ? atoi(argv[5]) : 1);
 	if (strcmp(argv[1], "soak-child") == 0)	/* idx clients seconds depth tag dma node */
 		return argc < 9 || !find_node(argv[8]) ? 2 : cmd_soak_child(atoi(argv[2]), atoi(argv[3]), atol(argv[4]),
-			atoi(argv[5]), atol(argv[6]), atoi(argv[7]) != 0);
+			atoi(argv[5]), atol(argv[6]), atoi(argv[7]));
 	if (strcmp(argv[1], "sched-cpu") == 0)	/* no node needed */
 		return argc < 3 ? 2 : cmd_sched_cpu(atol(argv[2]));
 	bool hostile = strcmp(argv[1], "hostile") == 0 || strcmp(argv[1], "hostile-submit") == 0
 		|| strcmp(argv[1], "dma-hostile") == 0;
 	int num = strcmp(argv[1], "cycles") == 0 || strcmp(argv[1], "hold") == 0 || strcmp(argv[1], "submit-loop") == 0
-		|| strcmp(argv[1], "hang-matrix") == 0 || strcmp(argv[1], "dma-xeng") == 0 || strcmp(argv[1], "dma-hang") == 0 ? 1
+		|| strcmp(argv[1], "hang-matrix") == 0 || strcmp(argv[1], "dma-xeng") == 0 || strcmp(argv[1], "dma-hang") == 0
+		|| strcmp(argv[1], "cmp-xeng") == 0 || strcmp(argv[1], "cmp-hang") == 0 ? 1
 		: strcmp(argv[1], "bo-child") == 0 ? 2 : hostile && argc > 2 && argv[2][0] != '/' ? 1 : 0;
 	if (argc < 2 + num || !find_node(argc > 2 + num ? argv[2 + num] : NULL))
 		return 2;
@@ -4957,6 +5415,12 @@ main(int argc, char** argv)
 		return cmd_dma_inject();
 	if (strcmp(argv[1], "dma-hostile") == 0)
 		return cmd_dma_hostile(num != 0 ? argv[2] : NULL);
+	if (strcmp(argv[1], "cmp") == 0)
+		return cmd_cmp();
+	if (strcmp(argv[1], "cmp-xeng") == 0)
+		return cmd_cmp_xeng(atol(argv[2]));
+	if (strcmp(argv[1], "cmp-hang") == 0)
+		return cmd_cmp_hang(atol(argv[2]));
 	if (hostile) {
 		sHostileSubmit = argv[1][7] == '-';
 		return cmd_hostile(num != 0 ? argv[2] : NULL);

@@ -324,7 +324,7 @@ g3i_answer(const struct g3i_src* s, uint32 q, const uint32 p[4], void* out, uint
 			if (p[0] == AMDGPU_HW_IP_GFX || p[0] == AMDGPU_HW_IP_COMPUTE) {
 				r->hw_ip_version_major = 11;	/* gfx_v11_0_ip_block, gfx_v11_0.c:7459-7465 */
 				r->ip_discovery_version = h->gc_ip;
-				r->available_rings = p[0] == AMDGPU_HW_IP_GFX;	/* COMPUTE: no ring (step 10) */
+				r->available_rings = p[0] == AMDGPU_HW_IP_GFX || s->cmp;	/* step 13: COMPUTE ring 0 when offered */
 				r->ib_start_alignment = r->ib_size_alignment = G3S_IB_ALIGN;
 			} else if (p[0] == AMDGPU_HW_IP_DMA) {
 				r->hw_ip_version_major = 6;	/* sdma_v6_0_ip_block, sdma_v6_0.c:1866-1872 */
@@ -448,6 +448,7 @@ g3i_answer(const struct g3i_src* s, uint32 q, const uint32 p[4], void* out, uint
 				return B_BAD_VALUE;
 			u32[AMDGPU_HW_IP_GFX] = G3S_MAX_IBS;
 			u32[AMDGPU_HW_IP_DMA] = s->dma ? G3S_MAX_IBS : 0;
+			u32[AMDGPU_HW_IP_COMPUTE] = s->cmp ? G3S_MAX_IBS : 0;
 			*len = AMDGPU_HW_IP_NUM * 4;
 			return B_OK;
 		case AMDGPU_INFO_GPUVM_FAULT: {	/* amdgpu_kms.c:1403-1421: vmhub AMDGPU_VMHUB_TYPE_GFX, index 0 */

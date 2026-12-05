@@ -68,6 +68,10 @@
 #define GPU3D_SDMA_INV_ENG			1
 #define GCVM_INVALIDATE_ENG1_ADDR_RANGE_LO32	0x0a4c4
 #define GCVM_INVALIDATE_ENG1_ADDR_RANGE_HI32	0x0a4c8
+/* step 13 C2: the compute ring's invalidate engine (REQ/ACK at engine 0's + 2 * 4, ADDR_RANGE + 2 * 8) */
+#define GPU3D_CMP_INV_ENG			2
+#define GCVM_INVALIDATE_ENG2_ADDR_RANGE_LO32	0x0a4cc
+#define GCVM_INVALIDATE_ENG2_ADDR_RANGE_HI32	0x0a4d0
 #define SH_MEM_BASES				0x2a78c	/* regSH_MEM_BASES 0x09e3, BASE_IDX 1 */
 /* every VMID's SH_MEM_CONFIG (DEFAULT_SH_MEM_CONFIG: ADDRESS_MODE_64, ALIGNMENT UNALIGNED, INITIAL_INST_PREFETCH
  * 3) and, VMIDs 1-15, SH_MEM_BASES (PRIVATE_BASE 0x1000, SHARED_BASE 0x2000: gmc_v11_0.c:633-637), as
@@ -179,7 +183,8 @@
 #define CP_HQD_DEQUEUE_STATUS			0x0c920	/* 0x1fe8 */
 #define CP_PQ_WPTR_POLL_CNTL			0x0c20c	/* 0x1e23: PERIOD 7:0, EN bit 31 (not banked) */
 #define CP_PQ_WPTR_POLL_CNTL1			0x0c210	/* 0x1e24: QUEUE_MASK (pipe * 4 + queue) */
-#define CP_ME1_PIPE0_INT_CNTL			0x0c214	/* 0x1e25 */
+#define CP_ME1_PIPE0_INT_CNTL			0x0c214	/* 0x1e25; step 13 C3: TIME_STAMP_INT_ENABLE bit 26 (S7 list) */
+#define CP_ME1_INT_EOP				(1u << 26)	/* gfx_v11_0_set_compute_eop_interrupt_state */
 #define CP_PQ_STATUS				0x0c2e0	/* 0x1e58 */
 #define CP_CPC_STATUS				0x08210	/* 0x0e24, BUSY_STAT + 4, STALLED_STAT1 + 8 */
 #define CP_MEC1_INSTR_PNTR			0x086a0	/* 0x0f48 */

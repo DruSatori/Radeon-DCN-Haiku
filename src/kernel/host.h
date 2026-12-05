@@ -78,6 +78,8 @@ struct host {
 	uint32 hw_rev_id;		/* NBIO strap ATI_REV_ID (soc21 adev->rev_id) */
 	bool gfx;			/* setting gfx_bringup and the 3D path not stopped (psp.c) */
 	bool user_dma;			/* setting gpu3d_user_dma (default true, D15): SUBMIT on engine DMA offered */
+	bool user_compute;		/* setting gpu3d_user_compute (default false, D19 until C5): the compute ring
+					 * brought up and SUBMIT on engine COMPUTE offered (step 13) */
 	uint8* gfx_carve;		/* the GFX staging window (GFX_CARVE_OFFSET), uncached */
 	struct g3i_hw g3;		/* step 11: what GPU3D_AMDGPU_INFO reports (psp.c, gfx.c S6) */
 	dcn_host_ops ops;
@@ -214,6 +216,18 @@ status_t sdma_vmjob(const struct gpu3d_vmjob* j, void* arg, uint64* seq);
 void sdma_ring_hang(uint64 seq);
 bool sdma_seq_done(uint64 seq);
 bool sdma_reset(void);
+/* step 13 C2-C4: the compute ring (MEC ME1 pipe 0 queue 0, gpu3d_user_compute), as SDMA0 queue 0 above: cmp_vmjob
+ * one SUBMIT job (gpu3d_cmp_vmjob; j NULL: no IB), cmp_kjob a kernel WRITE_DATA of v to the ring's scratch dword
+ * (cmp_scratch reads it; the gpu3d-cmp loop); never wait for space (B_WOULD_BLOCK); the caller holds gpu3d_emit_lock (the wptr kick selects
+ * the HQD's bank); retired on the ME1 EOP IV or the 1 ms poll through gpu3d_kjob_done; B_NO_INIT when the ring is
+ * not live (setting off, bring-up failed, or dead after an L1). Its reset is gfx_reset (D20: the whole CP), which
+ * loads the HQD again; live: up and not dead */
+status_t cmp_vmjob(const struct gpu3d_vmjob* j, void* arg, uint64* seq);
+status_t cmp_kjob(uint32 v, void* arg, uint64* seq);
+uint32 cmp_scratch(void);
+void cmp_ring_hang(uint64 seq);
+bool cmp_seq_done(uint64 seq);
+bool cmp_live(void);
 /* step 6: GCVM_L2_PROTECTION_FAULT_STATUS (the dummy read first) and, when it is not 0, the fault
  * decoded, cleared and handed to gpu3d_vm_fault (the polled fallback of the IH handler) */
 uint32 gfx_vm_fault_status(void);

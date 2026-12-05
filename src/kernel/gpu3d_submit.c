@@ -16,8 +16,8 @@ g3s_copy(const struct g3s_ops* o, struct g3s_req* r)
 	/* row 1: reserved, flags, engine and ring (the context is checked in g3s_resolve) */
 	if (s->reserved != 0 || (s->flags & ~GPU3D_SUBMIT_NONBLOCK) != 0 || s->ring != 0)
 		return B_BAD_VALUE;
-	if (s->engine != GPU3D_ENGINE_GFX && s->engine != GPU3D_ENGINE_DMA)	/* COMPUTE: not up (step 13) */
-		return s->engine == GPU3D_ENGINE_COMPUTE ? B_UNSUPPORTED : B_BAD_VALUE;
+	if (s->engine != GPU3D_ENGINE_GFX && s->engine != GPU3D_ENGINE_DMA && s->engine != GPU3D_ENGINE_COMPUTE)
+		return B_BAD_VALUE;	/* step 13: COMPUTE ring 0 (offered or not: g3s_resolve) */
 	if (s->context < 0)	/* row 1: handles are >= 0 (whether it is live: g3s_resolve) */
 		return B_BAD_VALUE;
 	/* row 2: counts, then every array copied in once */
@@ -114,8 +114,8 @@ g3s_resolve(const struct g3s_ops* o, const struct g3s_env* e, struct g3s_req* r)
 	const struct gpu3d_submit* s = &r->s;
 	/* row 1: the engine offered (step 10: a user SDMA IB's POLL_REGMEM VM_INVALIDATION writes
 	 * GCVM_INVALIDATE_ENGn_REQ (U1, haiku780): exposure accepted as on Linux, D15; gpu3d_user_dma false turns DMA off), the 3D state, the context */
-	if (e->dma_off && s->engine == GPU3D_ENGINE_DMA)
-		return B_UNSUPPORTED;
+	if ((e->dma_off && s->engine == GPU3D_ENGINE_DMA) || (e->cmp_off && s->engine == GPU3D_ENGINE_COMPUTE))
+		return B_UNSUPPORTED;	/* step 13: COMPUTE only with gpu3d_user_compute and its ring up (D19) */
 	if (e->dead)
 		return B_NOT_ALLOWED;
 	if (!e->up)

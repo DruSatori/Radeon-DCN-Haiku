@@ -52,6 +52,7 @@ struct g3i_src {
 	uint64 heap, heap_used, heap_kernel;	/* the 3D heap: bytes, in use, kernel-owned (page tables) */
 	uint64 gtt, gtt_used;			/* the system-BO cap (GET_INFO domain_size[0]) and its use */
 	bool dma;				/* SUBMIT on engine DMA offered (gpu3d_user_dma, not DEAD) */
+	bool cmp;				/* step 13: SUBMIT on engine COMPUTE offered (gpu3d_user_compute, ring up) */
 	uint64 fault_addr;			/* the client's latched VM fault (0: none) */
 	uint32 fault_status;
 	uint32 (*rd)(uint32 dword);		/* one MMIO read (READ_MMR_REG, TIMESTAMP) */

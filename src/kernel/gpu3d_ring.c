@@ -61,13 +61,13 @@ gpu3d_gfx_kjob(uint32* p, uint64 wptr, uint64 mc, uint32 v, uint64 fence_mc, uin
 
 #define PACKET3(op, n)	(0xc0000000u | (uint32)(n) << 16 | (uint32)(op) << 8)
 
-/* WAIT_REG_MEM (0x3c), function 3 (equal), engine PFP: mem (memory, poll 4) or the write-and-wait
- * of two registers (operation 1, poll 0x20), gfx_v11_0_wait_reg_mem */
+/* WAIT_REG_MEM (0x3c), function 3 (equal), engine PFP (gfx) or ME (step 13: the compute ring, usepfp 0): mem
+ * (memory, poll 4) or the write-and-wait of two registers (operation 1, poll 0x20), gfx_v11_0_wait_reg_mem */
 static uint32
-wait_reg_mem(uint32* p, bool mem, uint32 a0, uint32 a1, uint32 ref, uint32 mask)
+wait_reg_mem(uint32* p, bool mem, uint32 a0, uint32 a1, uint32 ref, uint32 mask, bool pfp)
 {
 	p[0] = PACKET3(0x3c, 5);
-	p[1] = 3 | (mem ? 1u << 4 : 1u << 6) | 1u << 8;
+	p[1] = 3 | (mem ? 1u << 4 : 1u << 6) | (pfp ? 1u << 8 : 0);
 	p[2] = a0;
 	p[3] = a1;
 	p[4] = ref;
@@ -77,10 +77,10 @@ wait_reg_mem(uint32* p, bool mem, uint32 a0, uint32 a1, uint32 ref, uint32 mask)
 }
 
 static uint32
-wreg(uint32* p, uint32 dword, uint32 v)	/* gfx_v11_0_ring_emit_wreg: WRITE_DATA ENGINE_SEL 1, WR_CONFIRM */
+wreg(uint32* p, uint32 dword, uint32 v, bool pfp)	/* gfx_v11_0_ring_emit_wreg: WRITE_DATA ENGINE_SEL 1 (gfx), WR_CONFIRM */
 {
 	p[0] = PACKET3(0x37, 3);
-	p[1] = 1u << 30 | 1u << 20;
+	p[1] = (pfp ? 1u << 30 : 0) | 1u << 20;
 	p[2] = dword;
 	p[3] = 0;
 	p[4] = v;
@@ -102,20 +102,27 @@ gpu3d_vmid_restore_ib(uint32* p)
 	return n;
 }
 
-uint32
-gpu3d_gfx_vmjob(uint32* p, uint64 wptr, const struct gpu3d_vmjob* j, uint64 fence_mc, uint64 prev_seq,
-	uint64 seq)
+/* gfx (pfp) or compute (step 13): the compute flavour as gfx_v11_0_ring_funcs_compute emits it: engine ME in
+ * WAIT_REG_MEM and WRITE_DATA, no PFP_SYNC_ME, its own invalidate engine, INDIRECT_BUFFER_VALID in each IB */
+static uint32
+vmjob(uint32* p, uint64 wptr, const struct gpu3d_vmjob* j, uint64 fence_mc, uint64 prev_seq, uint64 seq, bool pfp)
 {
-	uint32 n = 0;
+	uint32 n = 0, eng = pfp ? 0 : GPU3D_CMP_INV_ENG;
+	if (j == NULL) {	/* a compute dependency job: the fence only */
+		n = pm4_release_mem64(p, fence_mc, seq, true);
+		return n + pm4_pad(p + n, (uint32)wptr + n);
+	}
 	if (j->pt_base != 0) {
-		n += wait_reg_mem(p + n, true, (uint32)fence_mc, (uint32)(fence_mc >> 32), (uint32)prev_seq, ~0u);
-		n += wreg(p + n, GCVM_CONTEXT0_PT_BASE_LO32 / 4 + 2 * j->vmid, (uint32)j->pt_base);
-		n += wreg(p + n, GCVM_CONTEXT0_PT_BASE_HI32 / 4 + 2 * j->vmid, (uint32)(j->pt_base >> 32));
+		n += wait_reg_mem(p + n, true, (uint32)fence_mc, (uint32)(fence_mc >> 32), (uint32)prev_seq, ~0u, pfp);
+		n += wreg(p + n, GCVM_CONTEXT0_PT_BASE_LO32 / 4 + 2 * j->vmid, (uint32)j->pt_base, pfp);
+		n += wreg(p + n, GCVM_CONTEXT0_PT_BASE_HI32 / 4 + 2 * j->vmid, (uint32)(j->pt_base >> 32), pfp);
 		/* gfxhub_v3_0_get_invalidate_req(vmid, 0) */
-		n += wait_reg_mem(p + n, false, GCVM_INVALIDATE_ENG0_REQ / 4, GCVM_INVALIDATE_ENG0_ACK / 4,
-			1u << j->vmid | 0x1fu << 19, 1u << j->vmid);
-		p[n++] = PACKET3(0x42, 0);	/* PFP_SYNC_ME */
-		p[n++] = 0;
+		n += wait_reg_mem(p + n, false, GCVM_INVALIDATE_ENG0_REQ / 4 + eng, GCVM_INVALIDATE_ENG0_ACK / 4 + eng,
+			1u << j->vmid | 0x1fu << 19, 1u << j->vmid, pfp);
+		if (pfp) {
+			p[n++] = PACKET3(0x42, 0);	/* PFP_SYNC_ME */
+			p[n++] = 0;
+		}
 	}
 	/* gfx_v11_0_emit_mem_sync (gfx_v11_0.c:6905-6926): ACQUIRE_MEM over everything, GCR_CNTL GL2_INV |
 	 * GL2_WB | GLM_INV | GLM_WB | GL1_INV | GLV_INV | GLK_INV | GLI_INV, as Linux emits it for every
@@ -127,17 +134,32 @@ gpu3d_gfx_vmjob(uint32* p, uint64 wptr, const struct gpu3d_vmjob* j, uint64 fenc
 	/* step 7: the RLC's SPM DMA follows the job's VMID (gfx_v11_0_update_spm_vmid, which Linux runs for
 	 * every newly grabbed VMID, amdgpu_vm.c:879): user IBs may program the RLC_SPM ring (hostile suite),
 	 * and with RLC_SPM_VMID 0 its samples would be written through VMID 0, the FB aperture */
-	n += wreg(p + n, RLC_SPM_MC_CNTL / 4, j->vmid);
+	n += wreg(p + n, RLC_SPM_MC_CNTL / 4, j->vmid, pfp);
+	uint32 valid = pfp ? 0 : 1u << 23;	/* gfx_v11_0_ring_emit_ib_compute: INDIRECT_BUFFER_VALID */
 	if (j->restore_va != 0) {	/* gpu3d_vmid_restore_ib, at the job's VMID */
 		n += pm4_ib(p + n, j->restore_va, GPU3D_RESTORE_DW);
-		p[n - 1] |= j->vmid << 24;
+		p[n - 1] |= j->vmid << 24 | valid;
 	}
 	for (uint32 i = 0; i < j->nib; i++) {
 		n += pm4_ib(p + n, j->ib_va[i], j->ib_dw[i]);
-		p[n - 1] |= j->vmid << 24;
+		p[n - 1] |= j->vmid << 24 | valid;
 	}
 	n += pm4_release_mem64(p + n, fence_mc, seq, true);
 	return n + pm4_pad(p + n, (uint32)wptr + n);
+}
+
+uint32
+gpu3d_gfx_vmjob(uint32* p, uint64 wptr, const struct gpu3d_vmjob* j, uint64 fence_mc, uint64 prev_seq,
+	uint64 seq)
+{
+	return vmjob(p, wptr, j, fence_mc, prev_seq, seq, true);
+}
+
+uint32
+gpu3d_cmp_vmjob(uint32* p, uint64 wptr, const struct gpu3d_vmjob* j, uint64 fence_mc, uint64 prev_seq,
+	uint64 seq)
+{
+	return vmjob(p, wptr, j, fence_mc, prev_seq, seq, false);
 }
 
 uint32

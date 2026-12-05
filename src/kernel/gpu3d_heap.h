@@ -43,4 +43,18 @@ bool g3_charge_get(struct g3_charge** list, const void* owner, uint64 size, uint
 /* one reference of owner less; the last returns the charge. An owner without a charge: no-op */
 void g3_charge_put(struct g3_charge** list, const void* owner, uint64 size, uint64* used);
 
+/*
+ * A per-client handle table's slots (gpu3d_dev.c's BO and fence handles, under the caller's lock): the lowest
+ * free one first, in O(1) by two levels of bits instead of a scan of the table (which slowed every new handle
+ * as a client neared the limit).
+ */
+#define G3_SLOTS	4096	/* = 64 x 64: one summary word */
+struct g3_slots {
+	uint64 full;			/* bit w: used[w] is all ones */
+	uint64 used[G3_SLOTS / 64];
+};
+/* the lowest free slot, now used; -1: all G3_SLOTS are */
+int32 g3_slot_get(struct g3_slots* s);
+void g3_slot_put(struct g3_slots* s, uint32 i);
+
 #endif	/* RDCN_GPU3D_HEAP_H */

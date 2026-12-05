@@ -110,3 +110,22 @@ g3_charge_put(struct g3_charge** list, const void* owner, uint64 size, uint64* u
 		*used -= size;
 	}
 }
+
+int32
+g3_slot_get(struct g3_slots* s)
+{
+	if (s->full == ~0ull)
+		return -1;
+	uint32 w = (uint32)__builtin_ctzll(~s->full), b = (uint32)__builtin_ctzll(~s->used[w]);
+	s->used[w] |= 1ull << b;
+	if (s->used[w] == ~0ull)
+		s->full |= 1ull << w;
+	return (int32)(w * 64 + b);
+}
+
+void
+g3_slot_put(struct g3_slots* s, uint32 i)
+{
+	s->used[i / 64] &= ~(1ull << (i % 64));
+	s->full &= ~(1ull << (i / 64));
+}

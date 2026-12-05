@@ -2390,6 +2390,37 @@ gpu3d_heap_cases(void)
 		check(k, "gpu3d client caps (K2): a mapped BO stays charged after its handle closed, map-then-close"
 			" past the cap is refused, the charge returns with the last reference, an importer is charged too");
 	}
+	/* handle slots: always the lowest free one (the old table scan's handle values), against a brute-force model */
+	{
+		static struct g3_slots s;
+		static bool m[G3_SLOTS];
+		bool k = true;
+		for (int i = 0; i < G3_SLOTS; i++)
+			k &= g3_slot_get(&s) == i && (m[i] = true);
+		k &= g3_slot_get(&s) == -1;
+		g3_slot_put(&s, 4095);
+		g3_slot_put(&s, 100);
+		g3_slot_put(&s, 4);
+		k &= g3_slot_get(&s) == 4 && g3_slot_get(&s) == 100 && g3_slot_get(&s) == 4095 && g3_slot_get(&s) == -1;
+		srand(7);
+		for (int r = 0; r < 200000 && k; r++) {
+			int i = rand() % G3_SLOTS;
+			if (m[i] && rand() % 2) {
+				g3_slot_put(&s, (uint32)i);
+				m[i] = false;
+			} else {
+				int lo = 0;
+				while (lo < G3_SLOTS && m[lo])
+					lo++;
+				int32 g = g3_slot_get(&s);
+				k &= g == (lo < G3_SLOTS ? lo : -1);
+				if (g >= 0)
+					m[g] = true;
+			}
+		}
+		check(k, "gpu3d handle slots: 4096 in order, the 4097th refused, freed slots come back lowest first,"
+			" 200000 random get/put against a scan");
+	}
 	uint32 p[256];
 	ok = true;
 	for (uint64 w = 0x900; w < 0x900 + 512; w += 37) {

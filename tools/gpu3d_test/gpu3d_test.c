@@ -35,6 +35,8 @@
  *                 clients, a destroyed context's queued job, the state after a VM fault
  *   wait-idle     step 8: BO_WAIT_IDLE on listed, user-fence, unlisted and VM_ALWAYS_VALID BOs, timeouts
  *   cap-map       step 8 (review K2): the per-client cap counts BOs a mapping keeps alive after BO_CLOSE
+ *   handles       4096 fence and 4000 BO handles of one client: create/map/close timed per 512 (flat: O(1)),
+ *                 the 4097th refused, freed handles reused lowest first, no leak
  *   soak <s> [clients [depth]]  step 8 exit test: clients teams (default 8) for s seconds (see cmd_soak); a
  *                 hang injected beside it (hang-child, then kill -9) must be recovered by L1, the children re-open
  *   hang-matrix <n>  step 9: n x (A's infinite WAIT_REG_MEM: LOST|GUILTY|RESET within about 2 s; B's emitted job:
@@ -433,6 +435,21 @@ eop_ivs(void)
 	return n;
 }
 
+/* kernel caches that churn grows, not leaks: the threads' kernel stacks (counted as threads), the kernel stack
+ * cache ("cached kstack", filled by thread churn) and the file cache's "cached" areas (the soak's /tmp files) */
+static bool
+k_cache(const char* name)
+{
+	return strstr(name, "kstack") != NULL || strcmp(name, "cached") == 0;
+}
+
+/* the driver's kernel objects: "gpu3d ..." and "radeon_dcn ..." */
+static bool
+k_driver(const char* name)
+{
+	return strncmp(name, "gpu3d", 5) == 0 || strncmp(name, "radeon_dcn", 10) == 0;
+}
+
 static long
 kernel_count(bool sems)
 {
@@ -446,10 +463,63 @@ kernel_count(bool sems)
 	else {
 		ssize_t c = 0;
 		while (get_next_area_info(B_SYSTEM_TEAM, &c, &ai) == B_OK)
-			/* step 10: not the threads' kernel stacks (counted as threads) nor the file cache's "cached" areas (the
-			 * soak's /tmp files grow it); the driver's areas are "gpu3d ..." and "radeon_dcn ..." */
-			n += strstr(ai.name, "_kstack") == NULL && strcmp(ai.name, "cached") != 0;
+			n += !k_cache(ai.name);
 	}
+	return n;
+}
+
+/* the kernel team's areas (or semaphores) by name, sorted, k_cache areas left out */
+#define KN_MAX	2048
+struct knames {
+	int n;
+	char name[KN_MAX][B_OS_NAME_LENGTH];
+};
+
+static int
+kn_cmp(const void* a, const void* b)
+{
+	return strcmp(a, b);
+}
+
+static void
+knames(struct knames* k, bool sems)
+{
+	ssize_t c = 0;
+	int32 cookie = 0;
+	area_info ai;
+	sem_info si;
+	k->n = 0;
+	if (sems)
+		while (k->n < KN_MAX && get_next_sem_info(B_SYSTEM_TEAM, &cookie, &si) == B_OK)
+			strlcpy(k->name[k->n++], si.name, B_OS_NAME_LENGTH);
+	else
+		while (k->n < KN_MAX && get_next_area_info(B_SYSTEM_TEAM, &c, &ai) == B_OK)
+			if (!k_cache(ai.name))
+				strlcpy(k->name[k->n++], ai.name, B_OS_NAME_LENGTH);
+	qsort(k->name, k->n, B_OS_NAME_LENGTH, kn_cmp);
+}
+
+/* prints every name with more entries in b than in a ("none": no name), of the driver's names only (drv 1), of
+ * the others only (-1) or of all (0); how many */
+static int
+kn_grew(const struct knames* a, const struct knames* b, int drv)
+{
+	int i = 0, j = 0, n = 0;
+	while (j < b->n) {
+		const char* nm = b->name[j];
+		int ca = 0, cb = 0;
+		for (; j < b->n && strcmp(b->name[j], nm) == 0; j++)
+			cb++;
+		for (; i < a->n && strcmp(a->name[i], nm) < 0; i++)
+			;
+		for (; i < a->n && strcmp(a->name[i], nm) == 0; i++)
+			ca++;
+		if (cb > ca && (drv == 0 || (drv > 0) == k_driver(nm))) {
+			printf(" \"%s\" %d -> %d;", nm, ca, cb);
+			n++;
+		}
+	}
+	printf("%s\n", n == 0 ? " none" : "");
 	return n;
 }
 
@@ -3092,6 +3162,64 @@ cmd_cap_map(void)
 	return sBad != 0;
 }
 
+/* handles: one client's handle tables up to MAX_HANDLES (4096): fences and BOs created, VA-mapped and closed in
+ * buckets of 512, microseconds per call per bucket (a flat row: O(1) per handle); the 4097th fence is refused;
+ * freed handles come back lowest first; no leak */
+#define HB	512
+static int32 sH[4096];
+
+static bool
+h_phase(const char* what, int n, int fd, int op)
+{
+	bool ok = true;
+	printf("     %-13s:", what);
+	for (int i = 0; i < n; i += HB) {
+		int e = i + HB < n ? i + HB : n;
+		bigtime_t t = system_time();
+		for (int k = i; k < e; k++)
+			switch (op) {
+				case 0: ok &= (sH[k] = fcreate(fd, GPU3D_FENCE_TIMELINE, 0)) == k + 1; break;
+				case 1: ok &= fdestroy(fd, sH[k]) == B_OK; break;
+				case 2: ok &= (sH[k] = bo_new(fd, 4096, GPU3D_DOMAIN_SYSTEM, 0, NULL)) == k + 1; break;
+				case 3: ok &= va_op(fd, GPU3D_AMDGPU_VA_MAP, sH[k], 0x1000000000ull + k * 8192ull, 0, 4096, RW) == B_OK;
+					break;
+				default: ok &= bo_close(fd, sH[k]) == B_OK; break;
+			}
+		printf(" %6.2f", (system_time() - t) / (double)(e - i));
+	}
+	printf("\n");
+	return ok;
+}
+
+static int
+cmd_handles(void)
+{
+	struct leak l0, l1;
+	bool got = leak_get(&l0);
+	struct cl c;
+	if (!cl_open(&c)) {
+		printf("FAIL open/CLIENT_INIT\n");
+		return 1;
+	}
+	printf("handles: us per call, buckets of %d handles\n", HB);
+	check(h_phase("fence create", 4096, c.fd, 0), "4096 fence handles, numbered 1..4096 in order");
+	check(fcreate(c.fd, GPU3D_FENCE_TIMELINE, 0) == 0, "the 4097th fence handle is refused");
+	fdestroy(c.fd, 100);
+	fdestroy(c.fd, 5);
+	int32 a = fcreate(c.fd, GPU3D_FENCE_TIMELINE, 0), b = fcreate(c.fd, GPU3D_FENCE_TIMELINE, 0);
+	check(a == 5 && b == 100, "freed handles 100 and 5 come back lowest first: %d, %d", a, b);
+	check(h_phase("fence destroy", 4096, c.fd, 1), "4096 fence handles destroyed");
+	check(h_phase("BO create", 4000, c.fd, 2), "4000 BO handles (4 KiB, system), numbered 1..4000 in order");
+	check(h_phase("BO VA map", 4000, c.fd, 3), "4000 BOs VA-mapped");
+	check(h_phase("BO close", 4000, c.fd, 4), "4000 BO handles closed");
+	close(c.fd);
+	got &= leak_get(&l1);
+	check(got, "counters read");
+	leak_check("handles", &l0, &l1);
+	printf("handles: %s\n", sBad == 0 ? "PASS" : "FAIL");
+	return sBad != 0;
+}
+
 /* ---- step 9: hang recovery (L1), the hang matrix, kill -9 mid-job ---- */
 
 /* an infinite WAIT_REG_MEM at ib (memory, function equal, on the dword at SY + 0x400 of the target t, which
@@ -4307,6 +4435,9 @@ cmd_soak(long seconds, int nclients, int depth, bool dma)
 	unsigned rs0 = 0, rf0s = 0, rs1 = 0, rf1s = 0;
 	int ms0 = 0, ms1 = 0;
 	bool got = leak_get(&l0) && survey(&off, 1, &gcvm0) && refused(&rf0, &kb0) && reset_stats(&rs0, &rf0s, &ms0);
+	static struct knames ka0, ks0, kas, kss, ka1, ks1;
+	knames(&ka0, false);
+	knames(&ks0, true);
 	long tag = (long)getpid();
 	bigtime_t cpu0 = sched_cpu();
 	printf("soak: %d clients x depth %d%s for %ld s (tag %ld); baseline: clients %d, BOs %d, heap pages %u, fences %d,"
@@ -4342,6 +4473,8 @@ cmd_soak(long seconds, int nclients, int depth, bool dma)
 	team_info tm;
 	ls.areas = kernel_count(false);
 	ls.sems = kernel_count(true);
+	knames(&kas, false);
+	knames(&kss, true);
 	ls.teams = 0;
 	while (get_next_team_info(&tc, &tm) == B_OK)
 		ls.teams++;
@@ -4425,12 +4558,26 @@ cmd_soak(long seconds, int nclients, int depth, bool dma)
 	leak_check("soak", &l0, &l1);
 	printf("     gpu3d scheduler thread: %lld ms CPU over %lld s (%.1f%% of one core)\n", (long long)(cpu1 - cpu0) / 1000, dt,
 		dt > 0 ? (cpu1 - cpu0) / (10000.0 * dt) : 0.0);
-	/* a leak grows these. Kernel areas (threads' kernel stacks not counted) and semaphores against the settled
-	 * baseline, teams against the one before the children (they have exited); a count that went down (a team
-	 * that ended, a transient object) is not a leak (step 10: the strict equality false-FAILed both ways) */
-	check(l1.areas <= ls.areas && l1.sems <= ls.sems && l1.teams <= l0.teams, "listarea/ps: no growth over the run:"
-		" kernel areas %ld (before the children %ld) -> %ld, kernel semaphores %ld (%ld) -> %ld, teams %ld (%ld) -> %ld",
-		ls.areas, l0.areas, l1.areas, ls.sems, l0.sems, l1.sems, ls.teams, l0.teams, l1.teams);
+	/* a leak grows these, by name (a name that went down is not a leak). The driver's areas and semaphores against
+	 * the baseline before the children (the children's own were alive at the settled one); every other kernel
+	 * area name but the caches (k_cache) against the settled baseline. Other semaphores and the teams also move
+	 * with unrelated apps (step 12: false FAILs): printed only */
+	knames(&ka1, false);
+	knames(&ks1, true);
+	int ga, gs;
+	printf("     driver area names that grew:");
+	ga = kn_grew(&ka0, &ka1, 1);
+	printf("     driver semaphore names that grew:");
+	gs = kn_grew(&ks0, &ks1, 1);
+	printf("     other kernel area names that grew (caches left out):");
+	ga += kn_grew(&kas, &ka1, -1);
+	printf("     (informational) other kernel semaphore names that grew:");
+	kn_grew(&kss, &ks1, -1);
+	printf("     (informational) kernel areas %ld (before the children %ld) -> %ld, kernel semaphores %ld (%ld) -> %ld,"
+		" teams %ld (%ld) -> %ld\n", ls.areas, l0.areas, l1.areas, ls.sems, l0.sems, l1.sems, ls.teams, l0.teams,
+		l1.teams);
+	check(ga == 0 && gs == 0, "listarea/listsem: no driver area or semaphore name and no other kernel area name"
+		" (caches left out) grew over the run (areas %d, semaphores %d)", ga, gs);
 	printf("soak: %s\n", sBad == 0 ? "PASS" : "FAIL");
 	return sBad != 0;
 }
@@ -4728,7 +4875,7 @@ main(int argc, char** argv)
 	if (argc < 2) {
 		fprintf(stderr, "usage: %s info|cycles <n>|neg|hold <s>|fence|bo|bo-neg|vm|vm-iso|vm-fault|vm-neg|hostile [case]"
 			"|hostile-submit [case]|submit|submit-neg|submit-loop <n>|hang-matrix <n>|hang-kill|bank-carry|ctx|wait-idle"
-			"|cap-map|dma|dma-xeng <n>|dma-neg|dma-hang <n>|dma-inject|dma-hostile [case] [node]\n"
+			"|cap-map|handles|dma|dma-xeng <n>|dma-neg|dma-hang <n>|dma-inject|dma-hostile [case] [node]\n"
 			"       %s soak <seconds> [clients [depth [dma 0|1]]]\n"
 			"       %s sched-cpu <seconds>\n", argv[0], argv[0], argv[0]);
 		return 2;
@@ -4794,6 +4941,8 @@ main(int argc, char** argv)
 		return cmd_wait_idle();
 	if (strcmp(argv[1], "cap-map") == 0)
 		return cmd_cap_map();
+	if (strcmp(argv[1], "handles") == 0)
+		return cmd_handles();
 	if (strcmp(argv[1], "hang-child") == 0)
 		return cmd_hang_child();
 	if (strcmp(argv[1], "dma") == 0)

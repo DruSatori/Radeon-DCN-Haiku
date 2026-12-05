@@ -7,7 +7,7 @@ submit* and hang* also write the dev commands gpu3d, gpu3d-fence, gpu3d-bo, gpu3
    -DAMDGPU_DRM_H_PATH='"<mesa>/include/drm-uapi/amdgpu_drm.h"' to decode with Mesa's copy instead)
   ./gpu3d_test info | amdgpu-info | cycles <n> | neg | hold <s> | fence | bo | bo-neg | vm | vm-iso | vm-fault | vm-neg
                | hostile [N|N+|chain|wait] | hostile-submit [...] | submit | submit-neg | submit-loop <n>
-               | hang-matrix <n> | hang-kill | bank-carry | ctx | wait-idle | cap-map
+               | hang-matrix <n> | hang-kill | bank-carry | ctx | wait-idle | cap-map | handles
                | dma | dma-xeng <n> | dma-neg | dma-hang <n> | dma-inject | dma-hostile [N|N+] [node]
   ./gpu3d_test soak <seconds> [clients [depth [dma]]]   (step 8 exit test; children are soak-child teams;
                step 10: dma 1 (default) adds a DMA copy per batch)

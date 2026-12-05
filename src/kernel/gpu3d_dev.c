@@ -87,7 +87,6 @@ team_id team_get_current_team_id(void);
 #define USER_HI		(0x100000ull + (0x800000000000ull - (0x200000ull + 0x100000ull)) - 1)
 
 #define GPU3D_MAX_CLIENTS	64	/* open files */
-#define MAX_HANDLES		4096	/* per client: BO handles, and fence handles */
 #define MAX_POINTS		256	/* handles per FENCE_* call (gpu3d_info.max_sync_points) */
 #define BO_FLAGS	(GPU3D_BO_NO_CPU_ACCESS | GPU3D_BO_CPU_WC | GPU3D_BO_CPU_MAP | GPU3D_BO_SHAREABLE \
 	| GPU3D_AMDGPU_BO_VM_ALWAYS_VALID | GPU3D_AMDGPU_BO_EXPLICIT_SYNC | GPU3D_AMDGPU_BO_COHERENT \
@@ -157,6 +156,7 @@ struct client {
 	uint32 nbos;
 	void** fences;		/* struct g3_fence* (one reference each) */
 	uint32 nfences;
+	struct g3_slots bos_s, fences_s;	/* their used slots, G3_SLOTS (4096) handles each */
 	uint64 dev_bytes, sys_bytes;	/* the BOs it keeps alive (handles, mappings, jobs), for the caps */
 	int32 busy;		/* dev commands using it (the free hook waits for 0) */
 	struct gpu3d_vm vm;	/* bo_lock */
@@ -319,26 +319,34 @@ cout(uint64 u, const void* k, size_t n)
 	status_t e_ = cin(&(s), (addr_t)arg, sizeof(s)); if (e_ != B_OK) return e_; } while (0)
 #define COUT(s)	cout((addr_t)arg, &(s), sizeof(s))
 
-/* ---- handle tables: the lowest free slot, growing by doubling up to MAX_HANDLES (sLock) */
+/* ---- handle tables: the lowest free slot (s), growing by doubling up to G3_SLOTS (sLock) */
 static int32
-h_add(void*** t, uint32* n, void* v)
+h_add(void*** t, uint32* n, struct g3_slots* s, void* v)
 {
-	uint32 i = 0;
-	while (i < *n && (*t)[i] != NULL)
-		i++;
-	if (i == *n) {
+	int32 i = g3_slot_get(s);
+	if (i < 0)
+		return 0;
+	if ((uint32)i == *n) {	/* every slot below n is used */
 		uint32 m = *n == 0 ? 16 : *n * 2;
-		if (*n == MAX_HANDLES)
-			return 0;
 		void** g = realloc(*t, m * sizeof(void*));
-		if (g == NULL)
+		if (g == NULL) {
+			g3_slot_put(s, (uint32)i);
 			return 0;
+		}
 		memset(g + *n, 0, (m - *n) * sizeof(void*));
 		*t = g;
 		*n = m;
 	}
 	(*t)[i] = v;
-	return (int32)i + 1;
+	return i + 1;
+}
+
+/* a live handle h of the table goes */
+static void
+h_del(void** t, struct g3_slots* s, int32 h)
+{
+	t[h - 1] = NULL;
+	g3_slot_put(s, (uint32)h - 1);
 }
 
 static void*
@@ -600,7 +608,7 @@ fence_create(struct client* c, void* arg, size_t len)
 		return B_BAD_VALUE;
 	lock();
 	struct g3_fence* f = g3_fence_new(tl, (a.flags & GPU3D_FENCE_SIGNALED) != 0, a.initial_point);
-	a.handle = f != NULL ? h_add(&c->fences, &c->nfences, f) : 0;
+	a.handle = f != NULL ? h_add(&c->fences, &c->nfences, &c->fences_s, f) : 0;
 	if (a.handle == 0 && f != NULL)
 		g3_fence_put(f);
 	unlock();
@@ -609,7 +617,7 @@ fence_create(struct client* c, void* arg, size_t len)
 	status_t st = COUT(a);
 	if (st != B_OK) {	/* the caller never learned the handle */
 		lock();
-		c->fences[a.handle - 1] = NULL;
+		h_del(c->fences, &c->fences_s, a.handle);
 		g3_fence_put(f);
 		unlock();
 	}
@@ -626,7 +634,7 @@ fence_destroy(struct client* c, void* arg, size_t len)
 	lock();
 	struct g3_fence* f = h_get(c->fences, c->nfences, a.handle);
 	if (f != NULL) {	/* waiters hold their own references and run to their timeout */
-		c->fences[a.handle - 1] = NULL;
+		h_del(c->fences, &c->fences_s, a.handle);
 		g3_fence_put(f);
 	}
 	unlock();
@@ -780,7 +788,7 @@ fence_import(struct client* c, void* arg, size_t len)
 		return B_BAD_VALUE;
 	lock();
 	struct g3_fence* f = a.share_id != 0 ? share_find(a.share_id, true) : NULL;
-	a.handle = f != NULL ? h_add(&c->fences, &c->nfences, f) : 0;
+	a.handle = f != NULL ? h_add(&c->fences, &c->nfences, &c->fences_s, f) : 0;
 	if (a.handle != 0)
 		g3_fence_get(f);
 	unlock();
@@ -791,7 +799,7 @@ fence_import(struct client* c, void* arg, size_t len)
 	status_t st = COUT(a);
 	if (st != B_OK) {
 		lock();
-		c->fences[a.handle - 1] = NULL;
+		h_del(c->fences, &c->fences_s, a.handle);
 		g3_fence_put(f);
 		unlock();
 	}
@@ -924,7 +932,7 @@ handle_add(struct client* c, struct bo* b)
 	if (!charge_get(c, b, true))
 		return 0;
 	struct bo_h* bh = calloc(1, sizeof(*bh));
-	int32 h = bh != NULL ? h_add(&c->bos, &c->nbos, bh) : 0;
+	int32 h = bh != NULL ? h_add(&c->bos, &c->nbos, &c->bos_s, bh) : 0;
 	if (h == 0) {
 		free(bh);
 		charge_put(c, b);
@@ -943,7 +951,7 @@ handle_close(struct client* c, int32 h)
 	lock();
 	struct bo_h* bh = h_get(c->bos, c->nbos, h);
 	if (bh != NULL) {
-		c->bos[h - 1] = NULL;
+		h_del(c->bos, &c->bos_s, h);
 		charge_put(c, bh->bo);	/* a mapping or a job of c may keep the charge */
 	}
 	unlock();
@@ -1934,7 +1942,7 @@ ctx_fence(struct client* c, struct g3ctx* x, int e)
 	if (x->qf[e] == NULL && (x->qf[e] = g3_fence_new(true, false, 0)) == NULL)
 		return 0;
 	if (h_get(c->fences, c->nfences, x->qh[e]) != x->qf[e]) {
-		x->qh[e] = h_add(&c->fences, &c->nfences, x->qf[e]);
+		x->qh[e] = h_add(&c->fences, &c->nfences, &c->fences_s, x->qf[e]);
 		if (x->qh[e] == 0)
 			return 0;
 		g3_fence_get(x->qf[e]);

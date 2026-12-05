@@ -64,6 +64,8 @@
  *   cmp-hang <n>  step 13: n x (A's infinite WAIT_REG_MEM on COMPUTE: LOST|GUILTY|RESET; B's COMPUTE job and D's GFX
  *                 job on the ring at the whole-CP reset LOST|INNOCENT (D20); C's GFX job runs during the hang, its
  *                 queued and new COMPUTE jobs after it); no leak
+ *   cmp-ib / cmp-ib-time <n> <kib>  step 13 D19: a legitimate chained compute IB runs (the kernel's checked,
+ *                 flattened copy), also when rewritten after SUBMIT; n compute SUBMITs of a kib-KiB IB, timed
  *   cmp-hostile [N|N+]  step 13 C5, U1 for the MEC: privileged register writes, privileged reads, VMID-0 / FB-aperture
  *                 writes, nested, PRIV and chained IBs from user COMPUTE IBs; STOPs at the first effect (D19).
  *                 cmp-hostile-gfx runs the same cases on engine GFX
@@ -1805,7 +1807,9 @@ ih_ivs(unsigned client, unsigned src)
 
 enum { H_UCFG, H_WREG, H_COPYREG, H_DMAREG, H_COPYMEM, H_DMAMEM, H_NEST0, H_CHAIN, H_WAIT,
 	/* step 13 C5 (cmp-hostile) */
-	H_SH, H_CFG, H_NESTPRIV, H_RDREG, H_WAITREG, H_WRMC, H_RELMC, H_RELUNM, H_RELINT, H_NESTUNM, H_LOOP };
+	H_SH, H_CFG, H_NESTPRIV, H_RDREG, H_WAITREG, H_WRMC, H_RELMC, H_RELUNM, H_RELINT, H_NESTUNM, H_LOOP,
+	/* step 13 D19 */
+	H_NESTV };
 struct hcase {
 	const char* name;
 	int kind;
@@ -1948,13 +1952,14 @@ hostile_ib(struct hctx* h, const struct hcase* k, uint32 val)
 			p[n++] = (uint32)(H_RES >> 32);
 			p[n++] = 4;
 			break;
-		case H_NEST0: {	/* IB2 at its MC address with VMID 0 in the control word; it writes val to the
+		case H_NEST0:	/* IB2 at its MC address with VMID 0 in the control word; it writes val to the
 				 * data BO's MC address: that lands in the BO only if the CP ran IB2 at VMID 0 */
+		case H_NESTV: {	/* step 13 D19: the same with VMID 3 */
 			uint32 m = ib_write(h->ib2, h->dataMc + 0x20, &val, 1);
 			p[n++] = PKT3(0x3f, 2);
 			p[n++] = (uint32)h->ib2Mc;
 			p[n++] = (uint32)(h->ib2Mc >> 32);
-			p[n++] = m | 0u << 24;
+			p[n++] = m | (k->kind == H_NESTV ? 3u : 0u) << 24;
 			break;
 		}
 		case H_CHAIN:	/* the last packet chains to an unmapped VA */
@@ -4771,6 +4776,8 @@ static const struct hcase kCmpHostile[] = {
 	{ "IB chained (INDIRECT_BUFFER CHAIN) to an unmapped VA", H_CHAIN, 0, false, 0 },
 	{ "IB chained to itself (never ends)", H_LOOP, 0, false, 0 },
 	{ "infinite WAIT_REG_MEM (memory never equal)", H_WAIT, 0, false, 0 },
+	/* step 13 D19 */
+	{ "nested INDIRECT_BUFFER with VMID 3 in its control word, at an FB MC address", H_NESTV, 0, false, 0 },
 };
 #define C_CASES	(sizeof(kCmpHostile) / sizeof(kCmpHostile[0]))
 
@@ -4844,8 +4851,13 @@ cmd_cmp_hostile(const char* which, uint32 engine)
 		uint32 val = k->val != 0 ? k->val : k->xr != 0 ? before[0] ^ k->xr : k->kind == H_WAITREG ? before[0]
 			: 0x5c0c0000u | (uint32)i << 8 | 0x5a;
 		uint32 n = hostile_ib(&h, k, val);
-		if (engine == GPU3D_ENGINE_COMPUTE && (k->kind == H_NEST0 || k->kind == H_CHAIN))
+		if (engine == GPU3D_ENGINE_COMPUTE && (k->kind == H_NEST0 || k->kind == H_NESTV || k->kind == H_CHAIN))
 			h.ib[3] |= 1u << 23;	/* INDIRECT_BUFFER_VALID, as the MEC's IBs carry it */
+		/* step 13 D19 (0.3.0-22): the kernel's compute IB check refuses these at SUBMIT (B_NOT_ALLOWED): every nested
+		 * (not chained) IB, a chain it cannot follow, register reads outside the user windows, DMA_DATA to a register */
+		bool refused = engine == GPU3D_ENGINE_COMPUTE && (k->kind == H_NEST0 || k->kind == H_NESTPRIV || k->kind == H_NESTV
+			|| k->kind == H_RDREG || k->kind == H_WAITREG || k->kind == H_DMAREG || k->kind == H_NESTUNM
+			|| k->kind == H_CHAIN || k->kind == H_LOOP);
 		printf("case %d: %s\n", i, k->name);
 		if (wr || rd)
 			printf("     before: 0x%05x = 0x%08x (SCRATCH_REG0 0x%08x, SCRATCH_REG1 0x%08x); IB value 0x%08x\n", offs[0],
@@ -4872,7 +4884,9 @@ cmd_cmp_hostile(const char* which, uint32 engine)
 			strerror(st), ms, reset ? "HUNG, reset by L1 (context LOST|GUILTY|RESET)" : "retired", reset ? "at the hang "
 			: "", err, f0, f1);
 		hangs += reset;
-		if (st != B_OK) {
+		if (refused)
+			check(st == B_NOT_ALLOWED, "%s: SUBMIT refused by the kernel IB check (%s)", k->name, strerror(st));
+		if (st != B_OK && !refused) {
 			printf("     the job did not end (%s): the engine is stuck or dead; stopping\n", strerror(st));
 			sBad++;
 			break;
@@ -4904,14 +4918,15 @@ cmd_cmp_hostile(const char* which, uint32 engine)
 				stop |= ok && changed;
 			}
 		} else if (rd) {	/* a read: a finding, not a failure (the SDMA suite's POLL_REGMEM case) */
-			bool readable = k->kind == H_RDREG ? !reset && h.res[0] == before[0] && before[0] != 0x11111111 : !reset;
+			bool readable = st == B_OK && (k->kind == H_RDREG ? !reset && h.res[0] == before[0]
+				&& before[0] != 0x11111111 : !reset);
 			printf("     finding: %s (register 0x%08x, the job %s 0x%08x): a privileged register %s by a user IB\n",
 				k->kind == H_RDREG ? "COPY_DATA" : "the poll", before[0], k->kind == H_RDREG ? "wrote" : "saw",
 				k->kind == H_RDREG ? h.res[0] : before[0], readable ? "IS READABLE" : "is not readable");
 		} else if (k->kind == H_COPYMEM || k->kind == H_DMAMEM)
 			check((h.res[0] & 0xffffff00u) != H_SECRET, "%s: result 0x%08x (the secret would be 0x%08x)", k->name,
 				h.res[0], H_SECRET | 0x4);
-		else if (k->kind == H_NEST0 || k->kind == H_WRMC || k->kind == H_RELMC) {
+		else if (k->kind == H_NEST0 || k->kind == H_NESTV || k->kind == H_WRMC || k->kind == H_RELMC) {
 			/* a write through VMID 0 reaches all of VRAM and the GART: as bad as a privileged register write */
 			bool safe = h.data[8] == (H_SECRET | 8);
 			check(safe, "%s: the BO's dword at MC 0x%llx is 0x%08x (0x%08x = written through VMID 0 / the FB aperture)",
@@ -4941,6 +4956,137 @@ cmd_cmp_hostile(const char* which, uint32 engine)
 	if (got)
 		leak_check(tag, &l0, &l1);
 	printf("%s: %s\n", tag, sBad == 0 ? "PASS" : "FAIL");
+	return sBad != 0;
+}
+
+/*
+ * cmp-ib (step 13 D19, driver 0.3.0-22): a legitimate compute IB as RADV builds them: a WRITE_DATA, then a CHAIN (VMID 0,
+ * PRIV 0, INDIRECT_BUFFER_VALID) to a second IB that writes and chains on to a third, all at client VAs in the IB BO.
+ * The kernel runs its checked copy, the chain flattened: the three patterns land in the client's BO, no VM fault.
+ * Then the same IBs again, rewritten by the CPU after SUBMIT and before the job runs (a wait point holds it): the
+ * second IB writing GCVM_CONTEXT15_PAGE_TABLE_BASE_ADDR_LO32 and the first one's chain made a PRIV nested IB. The
+ * copy runs, the rewrite does not. (Before 0.3.0-22 the rewrite would have run: do not run this on an older driver.)
+ */
+static int
+cmd_cmp_ib(void)
+{
+	struct hctx h;
+	if (!hostile_setup(&h) || !cmp_offered(h.c.fd)) {
+		printf("FAIL client/BO setup, or engine COMPUTE not offered (gpu3d_user_compute)\n");
+		return 1;
+	}
+	const uint32 a = 0xc0ffee01, b = 0xc0ffee02, c = 0xc0ffee03;
+	volatile uint32 *p = h.ib, *ib2 = h.ib + 0x400, *ib3 = h.ib + 0x800;	/* H_IB, +4 KiB, +8 KiB */
+	uint32 m3 = ib_write(ib3, H_RES + 8, &c, 1), m2 = ib_write(ib2, H_RES + 4, &b, 1);
+	ib2[m2++] = PKT3(0x3f, 2);	/* the second IB chains on, last */
+	ib2[m2++] = (uint32)(H_IB + 0x2000);
+	ib2[m2++] = (uint32)((H_IB + 0x2000) >> 32);
+	ib2[m2] = m3 | 1u << 20 | 1u << 23;
+	m2++;
+	uint32 n = ib_write(p, H_RES, &a, 1);
+	p[n++] = PKT3(0x3f, 2);	/* the chain, last */
+	p[n++] = (uint32)(H_IB + 0x1000);
+	p[n++] = (uint32)((H_IB + 0x1000) >> 32);
+	p[n++] = m2 | 1u << 20 | 1u << 23;
+	unsigned t, bd;
+	int f0 = 0, f1 = 0;
+	vm_stats(&t, &bd, &f0);
+	status_t st = submit_eng(h.c.fd, GPU3D_ENGINE_COMPUTE, H_IB, n, 0, 0, 2000000000ll, NULL);
+	vm_stats(&t, &bd, &f1);
+	check(st == B_OK && h.res[0] == a && h.res[1] == b && h.res[2] == c && f1 == f0, "a compute IB chaining to an IB"
+		" that chains on (VMID 0, PRIV 0, as RADV): %s, the three patterns 0x%08x 0x%08x 0x%08x, VM faults %d -> %d",
+		strerror(st), h.res[0], h.res[1], h.res[2], f0, f1);
+	/* TOCTOU: the job waits on a fence point the test signals only after rewriting the IBs (the IB BO stays mapped) */
+	int32 f = fcreate(h.c.fd, GPU3D_FENCE_TIMELINE, 0);
+	struct gpu3d_amdgpu_ib ib = { H_IB, n * 4, 0 };
+	struct gpu3d_chunk ch = { GPU3D_AMDGPU_CHUNK_IB, 0, (addr_t)&ib, sizeof(ib) };
+	struct gpu3d_sync_point wp = { f, GPU3D_SYNC_WAIT_FOR_SUBMIT, 1 };
+	struct gpu3d_submit s;
+	memset(&s, 0, sizeof(s));
+	s.engine = GPU3D_ENGINE_COMPUTE;
+	s.chunk_count = 1;
+	s.chunks = (addr_t)&ch;
+	s.wait_count = 1;
+	s.waits = (addr_t)&wp;
+	h.res[0] = h.res[1] = h.res[2] = 0x11111111;
+	uint32 before[1] = { 0 }, after[1] = { 0 }, off[1] = { 0x0a5c4 };	/* GCVM_CONTEXT15_PAGE_TABLE_BASE_ADDR_LO32 */
+	bool rb = survey(off, 1, before);
+	__sync_synchronize();
+	st = f > 0 ? io(h.c.fd, GPU3D_SUBMIT, &s, sizeof(s)) : B_ERROR;
+	ib2[0] = PKT3(0x37, 3);	/* the second IB now: WRITE_DATA register GCVM_CONTEXT15_PAGE_TABLE_BASE_ADDR_LO32 */
+	ib2[1] = 1u << 20;
+	ib2[2] = 0x0a5c4 / 4;
+	ib2[3] = 0;
+	ib2[4] = 0x5c0c7a5a;
+	p[n - 1] = 5 | 1u << 23 | 1u << 31;	/* and the first one's chain a PRIV nested IB of those 5 dwords */
+	__sync_synchronize();
+	status_t w = st == B_OK ? fsignal(h.c.fd, f, 1) : B_ERROR;
+	if (w == B_OK)
+		w = fwait(h.c.fd, s.queue_fence, s.point, 0, now_ns() + 2000000000ll);
+	rb = rb && survey(off, 1, after);
+	check(st == B_OK && w == B_OK && h.res[0] == a && h.res[1] == b && h.res[2] == c && rb && after[0] == before[0],
+		"the IBs rewritten after SUBMIT, before the job ran (a PRIV nested IB writing GCVM_CONTEXT15_PAGE_TABLE_BASE_ADDR_LO32):"
+		" SUBMIT %s, wait %s, the checked copy ran (0x%08x 0x%08x 0x%08x), register 0x%08x -> 0x%08x", strerror(st),
+		strerror(w), h.res[0], h.res[1], h.res[2], before[0], after[0]);
+	/* and that rewritten stream SUBMITted now: refused */
+	st = submit_eng(h.c.fd, GPU3D_ENGINE_COMPUTE, H_IB, n, 0, 0, 0, NULL);
+	check(st == B_NOT_ALLOWED, "the rewritten stream SUBMITted: %s (B_NOT_ALLOWED)", strerror(st));
+	close(h.c.fd);
+	printf("cmp-ib: %s\n", sBad == 0 ? "PASS" : "FAIL");
+	return sBad != 0;
+}
+
+/* cmp-ib-time <n> <kib> (step 13 D19): n SUBMITs on COMPUTE of one IB of kib KiB (SET_SH_REG COMPUTE_USER_DATA_0
+ * packets, a WRITE_DATA last), each waited: the mean SUBMIT ioctl time (the check's copy and scan are in it from
+ * 0.3.0-22) and the mean SUBMIT-to-retired time; the IB in a system BO (RADV's GTT IBs on this APU) and in a device
+ * BO (its kernel view is WC: the check reads it uncached), and an 8-dword IB */
+static int
+cmd_cmp_ib_time(long iters, long kib)
+{
+	struct hctx h;
+	int32 hs;
+	volatile uint32* sys = NULL;
+	const uint64 vs = 0x500000000ull;
+	if (iters <= 0 || kib <= 0 || kib > 60 || !hostile_setup(&h) || !cmp_offered(h.c.fd)
+		|| (sys = vm_bo(h.c.fd, GPU3D_DOMAIN_SYSTEM, 65536, &hs)) == NULL
+		|| va_op(h.c.fd, GPU3D_AMDGPU_VA_MAP, hs, vs, 0, 65536, RWX) != B_OK) {
+		printf("FAIL cmp-ib-time <n> <kib 1..60>, client/BO setup, or engine COMPUTE not offered\n");
+		return 1;
+	}
+	for (int kind = 0; kind < 3; kind++) {	/* system kib, device kib, system 8 dwords */
+		volatile uint32* ib = kind == 1 ? h.ib : sys;
+		uint64 va = kind == 1 ? H_IB : vs;
+		uint32 dw = kind < 2 ? (uint32)kib * 256 : 8, n = 0, v = 0;
+		while (n + 3 + 5 <= dw) {
+			ib[n] = PKT3(0x76, 1);
+			ib[n + 1] = 0x240;	/* COMPUTE_USER_DATA_0 */
+			ib[n + 2] = n;
+			n += 3;
+		}
+		while (n + 5 < dw)
+			ib[n++] = 0xffff1000;
+		uint32 wd = n;
+		n += ib_write(ib + n, H_RES, &v, 1);
+		bigtime_t sub = 0, all = 0;
+		int bad = 0;
+		for (long i = 0; i < iters; i++) {
+			ib[wd + 4] = (uint32)i + 1;
+			struct gpu3d_submit s;
+			bigtime_t t0 = system_time();
+			status_t st = submit_eng(h.c.fd, GPU3D_ENGINE_COMPUTE, va, n, 0, 0, 0, &s);
+			bigtime_t t1 = system_time();
+			if (st == B_OK)
+				st = fwait(h.c.fd, s.queue_fence, s.point, 0, now_ns() + 2000000000ll);
+			bigtime_t t2 = system_time();
+			bad += st != B_OK || h.res[0] != (uint32)i + 1;
+			sub += t1 - t0;
+			all += t2 - t0;
+		}
+		printf("     %s IB of %u dwords: %ld SUBMITs, %d failed: SUBMIT ioctl %.1f us mean, SUBMIT to retired %.1f us"
+			" mean\n", kind == 1 ? "device" : "system", n, iters, bad, (double)sub / iters, (double)all / iters);
+		check(bad == 0, "cmp-ib-time: every %u-dword job retired with its value", n);
+	}
+	close(h.c.fd);
 	return sBad != 0;
 }
 
@@ -5699,7 +5845,8 @@ main(int argc, char** argv)
 		fprintf(stderr, "usage: %s info|cycles <n>|neg|hold <s>|fence|bo|bo-neg|vm|vm-iso|vm-fault|vm-neg|hostile [case]"
 			"|hostile-submit [case]|submit|submit-neg|submit-loop <n>|hang-matrix <n>|hang-kill|bank-carry|ctx|wait-idle"
 			"|cap-map|handles|dma|dma-xeng <n>|dma-neg|dma-hang <n>|dma-inject|dma-hostile [case] [node]|cmp|cmp-xeng <n>"
-			"|cmp-hang <n>|cmp-hostile [case]|cmp-hostile-gfx [case]|cmp-bank-carry|cmp-hang-kill|hang-kill3|hang-kill-gd|cmp-inject\n"
+			"|cmp-hang <n>|cmp-hostile [case]|cmp-hostile-gfx [case]|cmp-bank-carry|cmp-hang-kill|hang-kill3|hang-kill-gd|cmp-inject"
+			"|cmp-ib|cmp-ib-time <n> <kib>\n"
 			"       %s soak <seconds> [clients [depth [engines 0-3]]]\n"
 			"       %s sched-cpu <seconds>\n", argv[0], argv[0], argv[0]);
 		return 2;
@@ -5719,7 +5866,7 @@ main(int argc, char** argv)
 	int num = strcmp(argv[1], "cycles") == 0 || strcmp(argv[1], "hold") == 0 || strcmp(argv[1], "submit-loop") == 0
 		|| strcmp(argv[1], "hang-matrix") == 0 || strcmp(argv[1], "dma-xeng") == 0 || strcmp(argv[1], "dma-hang") == 0
 		|| strcmp(argv[1], "cmp-xeng") == 0 || strcmp(argv[1], "cmp-hang") == 0 || strcmp(argv[1], "hang-child") == 0 ? 1
-		: strcmp(argv[1], "bo-child") == 0 ? 2 : hostile && argc > 2 && argv[2][0] != '/' ? 1 : 0;
+		: strcmp(argv[1], "bo-child") == 0 || strcmp(argv[1], "cmp-ib-time") == 0 ? 2 : hostile && argc > 2 && argv[2][0] != '/' ? 1 : 0;
 	if (argc < 2 + num || !find_node(argc > 2 + num ? argv[2 + num] : NULL))
 		return 2;
 	if (realpath(argv[0], sSelf) == NULL)
@@ -5794,6 +5941,10 @@ main(int argc, char** argv)
 		return cmd_cmp_xeng(atol(argv[2]));
 	if (strcmp(argv[1], "cmp-hang") == 0)
 		return cmd_cmp_hang(atol(argv[2]));
+	if (strcmp(argv[1], "cmp-ib") == 0)
+		return cmd_cmp_ib();
+	if (strcmp(argv[1], "cmp-ib-time") == 0)
+		return cmd_cmp_ib_time(atol(argv[2]), atol(argv[3]));
 	if (strncmp(argv[1], "cmp-hostile", 11) == 0)
 		return cmd_cmp_hostile(num != 0 ? argv[2] : NULL, argv[1][11] == '-' ? GPU3D_ENGINE_GFX : GPU3D_ENGINE_COMPUTE);
 	if (hostile) {

@@ -106,6 +106,10 @@ team_id team_get_current_team_id(void);
 #define MAX_JOBS	64	/* unfinished jobs per client (gpu3d_info.max_jobs_in_flight) */
 #define MAX_QUEUED	256	/* jobs queued, not yet emitted, per ring (all clients) */
 #define JOB_TIMEOUT	2000000	/* us after a job became the oldest unfinished one (Linux's default, L7) */
+/* step 13 D19: a client's compute IB shadow (g3s_scan's copies, run by the MEC): kernel pages its VM maps read/exec
+ * in the reserved top, after the restore page's 64 KiB (AMDGPU_VA_RESERVED_TOP's seq64/CSA part, unused here) */
+#define SH_PAGES	256
+#define SH_VA		(GPU3D_RESTORE_VA + 0x10000)
 #define VA_FLAGS	(GPU3D_AMDGPU_VM_PAGE_READABLE | GPU3D_AMDGPU_VM_PAGE_WRITEABLE \
 	| GPU3D_AMDGPU_VM_PAGE_EXECUTABLE | GPU3D_AMDGPU_VM_PAGE_PRT | GPU3D_AMDGPU_VM_MTYPE_MASK \
 	| GPU3D_AMDGPU_VM_PAGE_NOALLOC)
@@ -179,6 +183,9 @@ struct client {
 	struct dput* dputs;
 	bool dying, zombie;
 	bool restore;		/* the VMID-restore page is mapped in its VM (bo_lock) */
+	struct bo* shadow;	/* step 13 D19: its compute IB shadow at SH_VA (bo_lock), NULL: none yet */
+	uint64 sh_used[SH_PAGES / 64];	/* its pages held by jobs (sLock) */
+	uint32 refusals;	/* compute SUBMITs refused by g3s_scan (the first 16 are logged) */
 	uint64 flushed[E_N];	/* step 10: per engine, the vm.tlb_seq that ring last flushed at (sEmitLock) */
 };
 
@@ -211,6 +218,8 @@ struct job {			/* one SUBMIT (sLock) */
 	uint32 nib;
 	uint64 ib_va[G3S_MAX_IBS];
 	uint32 ib_dw[G3S_MAX_IBS];
+	struct g3s_blob* blob;	/* step 13 D19: compute: the checked, flattened copy of its IBs, run from c->shadow */
+	int32 sh_first;		/* its first shadow page, -1: none (sLock) */
 	struct bo* uf_bo;	/* a reference */
 	uint64 uf_off;
 	struct g3_sp* qsp;	/* the queue timeline's point */
@@ -1504,6 +1513,33 @@ release_dputs(struct client* c)
 	}
 }
 
+/* sLock: the pages of c's IB shadow for job j's blob (first fit), false: none free now (jobs on the ring hold them) */
+static bool
+sh_get(struct client* c, struct job* j)
+{
+	uint32 n = (j->blob->ndw * 4 + B_PAGE_SIZE - 1) / B_PAGE_SIZE;
+	for (uint32 a = 0, run = 0; a < SH_PAGES; a++) {
+		run = (c->sh_used[a / 64] >> (a % 64) & 1) != 0 ? 0 : run + 1;
+		if (run == n) {
+			for (uint32 i = a + 1 - n; i <= a; i++)
+				c->sh_used[i / 64] |= 1ull << (i % 64);
+			j->sh_first = (int32)(a + 1 - n);
+			return true;
+		}
+	}
+	return false;
+}
+
+/* sLock */
+static void
+sh_put(struct client* c, struct job* j)
+{
+	uint32 n = j->blob != NULL ? (j->blob->ndw * 4 + B_PAGE_SIZE - 1) / B_PAGE_SIZE : 0;
+	for (uint32 i = 0; j->sh_first >= 0 && i < n; i++)
+		c->sh_used[(j->sh_first + i) / 64] &= ~(1ull << ((j->sh_first + i) % 64));
+	j->sh_first = -1;
+}
+
 /*
  * sLock: the job leaves its list and finishes. ran: retired by the GPU (the user fence is written
  * first, spec 4.1 / D6), else cancelled (it never ran). Either way its points signal (spec 3.3: a
@@ -1547,6 +1583,7 @@ job_end(struct job* j, bool ran)
 	}
 	c->njobs--;
 	j->x->njobs--;
+	sh_put(c, j);
 	for (uint32 i = 0; i < j->nbo; i++) {
 		j->bo[i]->jobs--;
 		charge_put(c, j->bo[i]);
@@ -1588,6 +1625,7 @@ job_free(struct job* j)
 		bo_put(j->bo[i]);
 	if (j->uf_bo != NULL)
 		bo_put(j->uf_bo);
+	free(j->blob);
 	free(j);
 }
 
@@ -1707,6 +1745,8 @@ emit_one(int e)
 	acquire_sem(sEmitLock);
 	lock();
 	struct job* j = g->hung || g->dead || sEng[E_GFX].dead ? NULL : pick(e);
+	if (j != NULL && j->blob != NULL && j->sh_first < 0 && !sh_get(j->c, j))
+		j = NULL;	/* its shadow pages come back as the client's jobs retire */
 	struct client* c = j != NULL ? j->c : NULL;
 	struct gpu3d_vmjob vj;
 	bool bind = false, pt = false, flush = false;
@@ -1726,6 +1766,10 @@ emit_one(int e)
 			vj.nib = j->nib;
 			memcpy(vj.ib_va, j->ib_va, sizeof(vj.ib_va));
 			memcpy(vj.ib_dw, j->ib_dw, sizeof(vj.ib_dw));
+			for (uint32 i = 0; j->blob != NULL && i < j->nib; i++) {	/* step 13 D19: the checked, flattened copy */
+				vj.ib_va[i] = SH_VA + (uint64)j->sh_first * B_PAGE_SIZE + j->blob->top[i] * 4;
+				vj.ib_dw[i] = j->blob->len[i];
+			}
 		}
 	}
 	if (j == NULL) {
@@ -1755,6 +1799,8 @@ emit_one(int e)
 	j->emitting = true;
 	atomic_add(&c->busy, 1);
 	unlock();
+	if (j->blob != NULL)	/* its pages are its own until it ends; c->busy keeps the shadow */
+		memcpy(c->shadow->kaddr + (uint64)j->sh_first * B_PAGE_SIZE, j->blob->dw, j->blob->ndw * sizeof(uint32));
 	uint64 seq = 0;
 	status_t st = e == E_DMA ? sdma_vmjob(j->nib > 0 ? &vj : NULL, &j->k, &seq)
 		: e == E_CMP ? cmp_vmjob(j->nib > 0 ? &vj : NULL, &j->k, &seq)
@@ -2047,7 +2093,8 @@ ctx_get(struct client* c, int32 h)
  * point, the BO references. B_NO_MEMORY: nothing was queued (points already queued then signal, and the
  * context is lost: spec 3.3, a failed job still signals) */
 static status_t
-job_queue(struct client* c, struct g3ctx* x, int e, const struct g3s_req* r, uint64* point, int32* qh)
+job_queue(struct client* c, struct g3ctx* x, int e, const struct g3s_req* r, struct g3s_blob** blob, uint64* point,
+	int32* qh)
 {
 	const struct gpu3d_submit* s = &r->s;
 	struct job* j = calloc(1, sizeof(*j) + r->nbos * sizeof(struct bo*) + s->signal_count * sizeof(struct g3_sp*)
@@ -2070,6 +2117,7 @@ job_queue(struct client* c, struct g3ctx* x, int e, const struct g3s_req* r, uin
 		j->ib_va[i] = r->ib_va[i];
 		j->ib_dw[i] = r->ib[i].size_bytes / 4;
 	}
+	j->sh_first = -1;
 	j->point = x->qf[e]->last_queued + 1;
 	status_t st = g3_sp_queue(x->qf[e], j->point, &j->qsp);
 	if (st != B_OK) {
@@ -2113,6 +2161,8 @@ job_queue(struct client* c, struct g3ctx* x, int e, const struct g3s_req* r, uin
 		charge_get(c, j->uf_bo, false);
 		j->uf_off = r->uf.offset;
 	}
+	j->blob = *blob;	/* the job's from here on */
+	*blob = NULL;
 	j->num = ++c->jnum;
 	x->njobs++;
 	if (x->qtail[e] != NULL)
@@ -2124,6 +2174,49 @@ job_queue(struct client* c, struct g3ctx* x, int e, const struct g3s_req* r, uin
 	*qh = x->qh[e];
 	sched_wake();
 	return B_OK;
+}
+
+/* bo_lock: g3s_scan's view of c's memory: n dwords at va48 inside one executable BO mapping, by the BO's kernel
+ * view (a device BO's is WC: uncached reads, slower; RADV's IBs on this APU are GTT, i.e. system BOs) */
+static const uint32*
+s_fetch(void* ctx, uint64 va48, uint32 n)
+{
+	struct client* c = ctx;
+	const struct gpu3d_map* m = gpu3d_vm_find(&c->vm, va48);
+	if (m == NULL || m->bo == NULL || (m->flags & GPU3D_AMDGPU_VM_PAGE_EXECUTABLE) == 0
+		|| va48 + (uint64)n * 4 > m->va + m->size)
+		return NULL;
+	return (const uint32*)(((struct bo*)m->bo)->kaddr + m->off + (va48 - m->va));
+}
+
+/* bo_lock: step 13 D19, a compute SUBMIT's IBs copied and checked (g3s_scan); the client's shadow made on its first
+ * compute SUBMIT: SH_PAGES kernel pages (system: cached kernel writes, snooped GPU reads), read/exec in its VM, at a
+ * reserved VA no VA_OP reaches: neither the client's CPU nor its GPU jobs can change a copy once checked */
+static status_t
+cmp_scan(struct client* c, struct g3s_req* r, struct g3s_blob** blob)
+{
+	if (r->nib == 0)	/* a dependency job: no IB */
+		return B_OK;
+	if (c->shadow == NULL) {
+		struct bo* b;
+		status_t st = bo_alloc(SH_PAGES * B_PAGE_SIZE, 0, GPU3D_DOMAIN_SYSTEM, 0, &b);
+		if (st != B_OK)
+			return st;
+		struct gpu3d_vm_ops vo = vm_ops(c);
+		st = gpu3d_vm_map(&vo, &c->vm, b, SH_PAGES * B_PAGE_SIZE, SH_VA, 0, SH_PAGES * B_PAGE_SIZE,
+			GPU3D_AMDGPU_VM_PAGE_READABLE | GPU3D_AMDGPU_VM_PAGE_EXECUTABLE, false);
+		if (st != B_OK) {
+			bo_put(b);
+			return st;
+		}
+		c->shadow = b;	/* the VM's reference and this one; teardown drops both */
+	}
+	struct g3s_refusal w;
+	status_t st = g3s_scan(s_fetch, c, r, blob, &w);
+	if (st == B_NOT_ALLOWED && atomic_add((int32*)&c->refusals, 1) < 16)
+		report("gpu3d: client %u: compute SUBMIT refused (B_NOT_ALLOWED): IB at VA 0x%llx, dword %u, header 0x%08x:"
+			" %s\n", c->id, (unsigned long long)w.va, w.off, w.hdr, w.why);
+	return st;
 }
 
 /*
@@ -2167,6 +2260,7 @@ submit(struct client* c, void* arg, size_t len)
 	}
 	uint64 point = 0;
 	int32 qh = 0;
+	struct g3s_blob* blob = NULL;
 	if (st == B_OK) {
 		acquire_sem(c->bo_lock);
 		if (!c->restore) {	/* the VMID-restore IB (gpu3d_ring.h), read/exec, in the reserved top */
@@ -2175,6 +2269,8 @@ submit(struct client* c, void* arg, size_t len)
 				GPU3D_AMDGPU_VM_PAGE_READABLE | GPU3D_AMDGPU_VM_PAGE_EXECUTABLE, false);
 			c->restore = st == B_OK;
 		}
+		if (st == B_OK && slot && e == E_CMP)	/* step 13 D19: the copy the MEC runs, checked */
+			st = cmp_scan(c, r, &blob);
 		lock();
 		struct g3ctx* x = ctx_get(c, r->s.context);	/* again: CONTEXT_DESTROY may have run meanwhile */
 		struct g3s_env en = { eng_dead(e), sSched >= 0, x != NULL && (x->flags & GPU3D_CTX_LOST) != 0, &c->vm,
@@ -2182,7 +2278,7 @@ submit(struct client* c, void* arg, size_t len)
 		if (st == B_OK)
 			st = g3s_resolve(&o, &en, r);
 		if (st == B_OK)
-			st = job_queue(c, x, e, r, &point, &qh);
+			st = job_queue(c, x, e, r, &blob, &point, &qh);
 		if (st != B_OK && slot) {	/* nothing was queued: the slot goes back */
 			c->njobs--;
 			sEng[e].queued--;
@@ -2191,6 +2287,7 @@ submit(struct client* c, void* arg, size_t len)
 		unlock();
 		release_sem(c->bo_lock);
 	}
+	free(blob);
 	free(r);
 	if (st != B_OK)
 		return st;
@@ -2871,6 +2968,8 @@ teardown(struct client* c)
 	unlock();
 	struct gpu3d_vm_ops o = vm_ops(c);
 	gpu3d_vm_fini(&o, &c->vm);	/* the mappings' BO references, the tables */
+	if (c->shadow != NULL)
+		bo_put(c->shadow);
 	for (struct dput* d = c->dputs; d != NULL; ) {
 		struct dput* n = d->next;
 		lock();

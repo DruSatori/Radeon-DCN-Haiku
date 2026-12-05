@@ -68,4 +68,43 @@ struct g3s_req {
 status_t g3s_copy(const struct g3s_ops* o, struct g3s_req* r);
 status_t g3s_resolve(const struct g3s_ops* o, const struct g3s_env* e, struct g3s_req* r);
 
+/*
+ * Step 13 D19: the compute IB check. On the MEC a nested (not chained) INDIRECT_BUFFER of a user IB runs with the
+ * packet's PRIV and VMID: VMID 0 wrote the FB, PRIV wrote GCVM_CONTEXT15_PAGE_TABLE_BASE (haiku780, cmp-hostile 12
+ * and 40), and a non-zero VMID stalls the MEC on RCIU_PRIV_VIOLATION, which L1 does not recover (0.3.0-22 bring-up);
+ * the gfx PFP/ME refuse both (cmp-hostile-gfx 12, 40). So no user INDIRECT_BUFFER reaches the MEC: g3s_scan copies
+ * each top-level IB once from the client's BOs into a kernel blob and follows its CHAINs (RADV's only use of the
+ * packet on compute), appending each chained IB to the copy with the chain packet turned into a 4-dword NOP; the ring
+ * then runs every flattened copy at the job's VMID, from kernel pages the client's VM maps read/exec only. Only the
+ * copy is checked, so a client rewriting its IBs after SUBMIT changes nothing (no TOCTOU). Refused: type-0/1
+ * packets, a packet past its IB's end, a non-chained INDIRECT_BUFFER (IB2: RADV uses it on gfx only),
+ * INDIRECT_BUFFER_CONST and _PRIV, a chain with PRIV, a VMID, size 0, another count (COND_INDIRECT_BUFFER) or not
+ * last in its IB, PRED_EXEC, a COND_EXEC whose skip does not end on a packet boundary or crosses a chain, DMA_DATA
+ * with a register source or destination, COPY_DATA / WAIT_REG_MEM reading a register outside the SH, context and
+ * user-config windows. Register writes are left to the CP's own filter (C5: it refuses the privileged ones).
+ */
+#define G3S_SCAN_MAX_DW		(64u * 1024)	/* dwords copied per compute job (256 KiB) */
+#define G3S_SCAN_MAX_IBS	256		/* chained IBs per job */
+
+struct g3s_blob {
+	uint32 ndw;			/* dwords in dw; each flattened top-level IB at an 8-dword (32-byte) boundary */
+	uint32 cap;			/* dwords allocated */
+	uint32 top[G3S_MAX_IBS];	/* each top-level IB's flattened copy: its index in dw, */
+	uint32 len[G3S_MAX_IBS];	/* its dwords */
+	uint32 dw[];
+};
+
+struct g3s_refusal {
+	uint64 va;			/* the IB holding the packet (48-bit) */
+	uint32 off, hdr;		/* the packet's dword offset in it, its header */
+	const char* why;
+};
+
+/* the client's dwords [va48, va48 + 4 ndw) inside one executable BO mapping (the BO's kernel view), NULL: not */
+typedef const uint32* (*g3s_fetch)(void* ctx, uint64 va48, uint32 ndw);
+
+/* r's IBs (copied in by g3s_copy) into *out (malloc'd; the caller frees it). B_NOT_ALLOWED: refused, *why says
+ * where; B_BAD_VALUE: a top-level IB not fetchable; B_NO_MEMORY */
+status_t g3s_scan(g3s_fetch f, void* ctx, const struct g3s_req* r, struct g3s_blob** out, struct g3s_refusal* why);
+
 #endif	/* RDCN_GPU3D_SUBMIT_H */

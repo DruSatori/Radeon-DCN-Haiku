@@ -3371,6 +3371,143 @@ gpu3d_submit_cases(void)
 		g3_fence_put(sSuF[i]);
 }
 
+/* ---- step 13 D19: the compute IB check (g3s_scan) over a fake client memory ---- */
+#define SC_PKT3(op, cnt)	(3u << 30 | (uint32)(cnt) << 16 | (uint32)(op) << 8)
+#define SC_IB(va, ctl)		SC_PKT3(0x3f, 2), (uint32)(va), (uint32)((uint64)(va) >> 32), (ctl)
+#define SC_CHAIN		(1u << 20 | 1u << 23)	/* CHAIN | VALID, as RADV */
+static uint32 sScTop[80], sScIb2[16], sScTail[8], sScBig[0x11000];
+static const struct { uint64 va; uint32* p; uint32 n; } sScMem[] = {
+	{ 0x10000000, sScTop, 80 }, { 0x20000000, sScIb2, 16 }, { 0x30000000, sScTail, 8 }, { 0x40000000, sScBig, 0x11000 },
+};
+
+static const uint32*
+sc_fetch(void* ctx, uint64 va, uint32 n)
+{
+	for (unsigned i = 0; i < sizeof(sScMem) / sizeof(sScMem[0]); i++)
+		if (va >= sScMem[i].va && va + n * 4ull <= sScMem[i].va + sScMem[i].n * 4ull)
+			return sScMem[i].p + (va - sScMem[i].va) / 4;
+	return NULL;
+}
+
+/* the good stream: every allowed form, then a chain (last) to an IB that chains on to a third */
+static uint32
+sc_good(void)
+{
+	static const uint32 top[] = {
+		0xffff1000, 0x80000000,					/* a one-dword NOP, a type-2 filler */
+		SC_PKT3(0x37, 3), 1u << 20, 0x40000000, 0, 0x1234,	/* WRITE_DATA to memory */
+		SC_PKT3(0x40, 4), 0 | 5u << 8, 0xc422, 0, 0x40000000, 0,	/* COPY_DATA GDS_STRMOUT register -> memory */
+		SC_PKT3(0x40, 4), 4 | 5u << 8, 0xd000, 0, 0x40000000, 0,	/* COPY_DATA a perf counter -> memory */
+		SC_PKT3(0x40, 4), 5 | 0u << 8, 7, 0, 0x2a790 / 4, 0,	/* COPY_DATA immediate -> a register (the CP filters) */
+		SC_PKT3(0x3c, 5), 3 | 1u << 4, 0x40000000, 0, 1, ~0u, 4,	/* WAIT_REG_MEM memory */
+		SC_PKT3(0x3c, 5), 3, 0xc000, 0, 1, ~0u, 4,		/* WAIT_REG_MEM a user-config register */
+		SC_PKT3(0x50, 5), 3u << 20 | 3u << 29, 0x40000000, 0, 0x40001000, 0, 64,	/* DMA_DATA memory -> memory */
+		SC_PKT3(0x22, 3), 0x40000000, 0, 0, 7,			/* COND_EXEC over the next packet, to the chain */
+		SC_PKT3(0x76, 5), 0x240, 1, 2, 3, 4, 5,			/* SET_SH_REG */
+		SC_IB(0x20000000, 8 | SC_CHAIN),			/* the chain, last (dword 58) */
+	};
+	static const uint32 ib2[] = { 0xffff1000, 0xffff1000, 0xffff1000, 0xffff1000, SC_IB(0x30000000, 4 | SC_CHAIN) };
+	memset(sScTop, 0, sizeof(sScTop));
+	memcpy(sScTop, top, sizeof(top));
+	memcpy(sScIb2, ib2, sizeof(ib2));
+	for (int i = 0; i < 4; i++)
+		sScTail[i] = i % 2 != 0 ? 0x80000000 : 0xffff1000;	/* NOP, type-2, NOP, type-2 */
+	return sizeof(top) / 4;
+}
+
+static struct g3s_req sScReq;
+
+static status_t
+sc_run(uint32 n, struct g3s_blob** b, struct g3s_refusal* w)
+{
+	sScReq.nib = 1;
+	sScReq.ib[0] = (struct gpu3d_amdgpu_ib){ 0x10000000, n * 4, 0 };
+	*w = (struct g3s_refusal){ 0 };
+	return g3s_scan(sc_fetch, NULL, &sScReq, b, w);
+}
+
+static void
+gpu3d_scan_cases(void)
+{
+	struct g3s_blob* b;
+	struct g3s_refusal w;
+	const uint32 nop4[4] = { SC_PKT3(0x10, 2), 0, 0, 0 };
+	uint32 n = sc_good();
+	status_t st = sc_run(n, &b, &w);
+	bool ok = st == B_OK && b != NULL && b->top[0] == 0 && b->len[0] == n + 12 && b->ndw == n + 12
+		&& memcmp(b->dw, sScTop, (n - 4) * 4) == 0 && memcmp(b->dw + n - 4, nop4, 16) == 0
+		&& memcmp(b->dw + n, sScIb2, 4 * 4) == 0 && memcmp(b->dw + n + 4, nop4, 16) == 0
+		&& memcmp(b->dw + n + 8, sScTail, 4 * 4) == 0;
+	free(b);
+	/* two top-level IBs: the second flattened copy at the next 32-byte boundary, the gap one-dword NOPs */
+	sScReq.nib = 2;
+	sScReq.ib[0] = (struct gpu3d_amdgpu_ib){ 0x10000000, n * 4, 0 };
+	sScReq.ib[1] = (struct gpu3d_amdgpu_ib){ 0x30000000, 16, 0 };
+	st = g3s_scan(sc_fetch, NULL, &sScReq, &b, &w);
+	ok &= st == B_OK && b != NULL && b->top[1] == ((n + 12 + 7) & ~7u) && b->len[1] == 4 && b->ndw == b->top[1] + 4
+		&& b->dw[n + 12] == 0xffff1000 && memcmp(b->dw + b->top[1], sScTail, 16) == 0;
+	free(b);
+	check(ok, "gpu3d compute IB check (D19): the good stream (NOPs, type-2, WRITE_DATA, COPY_DATA from user-config and"
+		" perf registers, WAIT_REG_MEM memory and user-config, DMA_DATA memory, COND_EXEC to the chain, SET_SH_REG, a chain"
+		" to an IB that chains on) is copied flattened: each chain a 4-dword NOP followed by the chained IB; a second"
+		" top-level IB at the next 32-byte boundary");
+	int bad = 0, cases = 0;
+	char fails[600] = "";
+#define SC_CASE(what, mutate, want) do { n = sc_good(); mutate; st = sc_run(n, &b, &w); cases++; \
+	if (st != (want) || (st == B_NOT_ALLOWED) != (w.why != NULL) || (st != B_OK) != (b == NULL)) { bad++; \
+		snprintf(fails + strlen(fails), sizeof(fails) - strlen(fails), " [%s: 0x%x]", what, (unsigned)st); } \
+	free(b); } while (0)
+	SC_CASE("type-0 packet", sScTop[1] = 0x00001234, B_NOT_ALLOWED);
+	SC_CASE("type-1 packet", sScTop[1] = 0x40000000, B_NOT_ALLOWED);
+	SC_CASE("packet past the IB end", (sScTop[0] = SC_PKT3(0x37, 3), n = 3), B_NOT_ALLOWED);
+	SC_CASE("NOP with count 0x3ffe past the end", sScTop[0] = SC_PKT3(0x10, 0x3ffe), B_NOT_ALLOWED);
+	SC_CASE("a nested IB2 (not chained)", sScTop[61] &= ~(1u << 20), B_NOT_ALLOWED);
+	SC_CASE("chain with PRIV", sScTop[61] |= 1u << 31, B_NOT_ALLOWED);
+	SC_CASE("chain with VMID 3", sScTop[61] |= 3u << 24, B_NOT_ALLOWED);
+	SC_CASE("chain of size 0", sScTop[61] &= ~0xfffffu, B_NOT_ALLOWED);
+	SC_CASE("chain not dword aligned", sScTop[59] |= 2, B_NOT_ALLOWED);
+	SC_CASE("chain unmapped", sScTop[59] = 0x50000000, B_NOT_ALLOWED);
+	SC_CASE("chain running past its mapping", sScTop[61] += 9, B_NOT_ALLOWED);
+	SC_CASE("chain in the second IB with PRIV", sScIb2[7] |= 1u << 31, B_NOT_ALLOWED);
+	SC_CASE("chain not last in its IB", (sScTop[62] = 0x80000000, n = 63), B_NOT_ALLOWED);
+	SC_CASE("INDIRECT_BUFFER count 3 (COND_INDIRECT_BUFFER)", (sScTop[58] = SC_PKT3(0x3f, 3), sScTop[62] = 0, n = 63),
+		B_NOT_ALLOWED);
+	SC_CASE("INDIRECT_BUFFER_CONST", sScTop[58] = SC_PKT3(0x33, 2), B_NOT_ALLOWED);
+	SC_CASE("INDIRECT_BUFFER_PRIV", sScTop[58] = SC_PKT3(0x32, 2), B_NOT_ALLOWED);
+	SC_CASE("PRED_EXEC", sScTop[0] = SC_PKT3(0x23, 0), B_NOT_ALLOWED);
+	SC_CASE("an IB chained to itself (never ends)", (sScTop[0] = SC_PKT3(0x3f, 2), sScTop[1] = 0x10000000, sScTop[2] = 0,
+		sScTop[3] = 4 | SC_CHAIN, n = 4), B_NOT_ALLOWED);
+	SC_CASE("a chain to 0x11000 dwords", (sScTop[59] = 0x40000000, sScTop[61] = 0x11000 | SC_CHAIN), B_NOT_ALLOWED);
+	SC_CASE("DMA_DATA DAS (register destination)", sScTop[45] |= 1u << 27, B_NOT_ALLOWED);
+	SC_CASE("DMA_DATA SAS (register source)", sScTop[45] |= 1u << 26, B_NOT_ALLOWED);
+	SC_CASE("DMA_DATA count 4", sScTop[39] = SC_PKT3(0x50, 4), B_NOT_ALLOWED);
+	SC_CASE("COPY_DATA from GCVM_CONTEXT0_PAGE_TABLE_BASE_ADDR_LO32", sScTop[9] = 0x0a54c / 4, B_NOT_ALLOWED);
+	SC_CASE("COPY_DATA perf from 0x2953", sScTop[15] = 0x0a54c / 4, B_NOT_ALLOWED);
+	SC_CASE("COPY_DATA from a register with high bits", sScTop[9] = 0x1c422, B_NOT_ALLOWED);
+	SC_CASE("COPY_DATA count 5", sScTop[7] = SC_PKT3(0x40, 5), B_NOT_ALLOWED);
+	SC_CASE("WAIT_REG_MEM on GCVM_CONTEXT0_PAGE_TABLE_BASE_ADDR_LO32", sScTop[34] = 0x0a54c / 4, B_NOT_ALLOWED);
+	SC_CASE("WAIT_REG_MEM MEM_SPACE 2 on 0x2953", (sScTop[26] = 3 | 2u << 4, sScTop[27] = 0x2953), B_NOT_ALLOWED);
+	SC_CASE("COND_EXEC skip into a packet", sScTop[50] = 6, B_NOT_ALLOWED);
+	SC_CASE("COND_EXEC skip across the chain", sScTop[50] = 8, B_NOT_ALLOWED);
+	SC_CASE("COND_EXEC skip to the end of an IB without a chain", (sScTop[50] = 7, n = 58), B_OK);
+	SC_CASE("COND_EXEC skip past the end", (sScTop[50] = 8, n = 58), B_NOT_ALLOWED);
+	SC_CASE("COND_EXEC count 2", (sScTop[46] = SC_PKT3(0x22, 2), sScTop[50] = 0x80000000), B_NOT_ALLOWED);
+	SC_CASE("COND_EXEC with EXEC_COUNT above 14 bits", sScTop[50] = 0x4007, B_NOT_ALLOWED);
+#undef SC_CASE
+	/* the refusal names the IB, the dword and the header; a top-level IB outside every mapping is B_BAD_VALUE */
+	n = sc_good();
+	sScTop[61] |= 1u << 31;
+	st = sc_run(n, &b, &w);
+	ok = st == B_NOT_ALLOWED && w.va == 0x10000000 && w.off == 58 && w.hdr == SC_PKT3(0x3f, 2) && b == NULL;
+	sScReq.nib = 1;
+	sScReq.ib[0] = (struct gpu3d_amdgpu_ib){ 0x60000000, 16, 0 };
+	ok &= g3s_scan(sc_fetch, NULL, &sScReq, &b, &w) == B_BAD_VALUE && b == NULL;
+	char what[800];
+	snprintf(what, sizeof(what), "gpu3d compute IB check (D19): %d refused/accepted streams give their status%s; the"
+		" refusal names IB, dword and header; an unmapped top-level IB is B_BAD_VALUE", cases, fails);
+	check(bad == 0 && ok, what);
+}
+
 int
 main(int argc, char** argv)
 {
@@ -3423,6 +3560,7 @@ main(int argc, char** argv)
 	gpu3d_heap_cases();
 	gpu3d_vm_cases();
 	gpu3d_submit_cases();
+	gpu3d_scan_cases();
 	gpu3d_info_cases(dir);
 	printf("host selftest: %s (%d failed, %d skipped)\n", sBad == 0 ? "PASS" : "FAIL", sBad,
 		sSkipped);

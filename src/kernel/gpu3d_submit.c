@@ -6,6 +6,7 @@
  */
 #include "gpu3d_submit.h"
 
+#include <stdlib.h>
 #include <string.h>
 
 status_t
@@ -175,4 +176,188 @@ g3s_resolve(const struct g3s_ops* o, const struct g3s_env* e, struct g3s_req* r)
 				return B_BAD_VALUE;
 	}
 	return B_OK;
+}
+
+/* ---- step 13 D19: the compute IB check (gpu3d_submit.h) ---- */
+
+#define PKT3_NOP		0x10
+#define PKT3_COND_EXEC		0x22
+#define PKT3_PRED_EXEC		0x23
+#define PKT3_IB_PRIV		0x32	/* INDIRECT_BUFFER_PRIV (GFX6 INDIRECT_BUFFER_SI) */
+#define PKT3_IB_CONST		0x33
+#define PKT3_WAIT_REG_MEM	0x3c
+#define PKT3_IB			0x3f
+#define PKT3_COPY_DATA		0x40
+#define PKT3_DMA_DATA		0x50
+#define SCAN_SKIPS		16	/* COND_EXEC skips open at once in one IB */
+
+/* a register a user IB may read: the SH, context and user-config windows (SET_SH_REG / SET_CONTEXT_REG /
+ * SET_UCONFIG_REG; perf counters, GDS_STRMOUT_*, SQ_THREAD_TRACE_* are user-config on GC 11), dword offsets */
+static bool
+reg_readable(uint32 reg)
+{
+	return (reg >= 0x2c00 && reg < 0x3000) || (reg >= 0xa000 && reg < 0xb000) || (reg >= 0xc000 && reg < 0x10000);
+}
+
+static status_t
+refuse(struct g3s_refusal* w, uint64 va, uint32 off, uint32 hdr, const char* why)
+{
+	*w = (struct g3s_refusal){ va, off, hdr, why };
+	return B_NOT_ALLOWED;
+}
+
+/* n more dwords in *bp (grown), at the next 8-dword boundary when align (padding: one-dword NOPs); *at their index;
+ * B_NOT_ALLOWED past G3S_SCAN_MAX_DW */
+static status_t
+reserve(struct g3s_blob** bp, uint32 n, bool align, uint32* at)
+{
+	struct g3s_blob* b = *bp;
+	uint32 a = align ? (b->ndw + 7) & ~7u : b->ndw;
+	if (n > G3S_SCAN_MAX_DW || a > G3S_SCAN_MAX_DW - n)
+		return B_NOT_ALLOWED;
+	if (a + n > b->cap) {
+		uint32 c = b->cap * 2 > a + n ? b->cap * 2 : a + n;
+		c = c < G3S_SCAN_MAX_DW ? c : G3S_SCAN_MAX_DW;
+		b = realloc(b, sizeof(*b) + c * sizeof(uint32));
+		if (b == NULL)
+			return B_NO_MEMORY;
+		b->cap = c;
+		*bp = b;
+	}
+	for (uint32 i = b->ndw; i < a; i++)
+		b->dw[i] = 0xffff1000;
+	b->ndw = a + n;
+	*at = a;
+	return B_OK;
+}
+
+/* one IB's n dwords, copied to b->dw[at]: checked; *next the VA and dwords of the IB its last packet chains to (0:
+ * none), that packet now a NOP */
+static status_t
+scan_one(struct g3s_blob* b, uint32 at, uint64 va, uint32 n, uint64* next, uint32* nextn, struct g3s_refusal* w)
+{
+	uint32* d = b->dw + at;
+	uint32 skip[SCAN_SKIPS], ns = 0;
+	*next = 0;
+	*nextn = 0;
+	for (uint32 p = 0; p < n; ) {
+		for (uint32 s = 0; s < ns; )
+			if (skip[s] == p)
+				skip[s] = skip[--ns];
+			else if (skip[s] < p)
+				return refuse(w, va, p, d[p], "a COND_EXEC skip ends inside a packet");
+			else
+				s++;
+		uint32 h = d[p], op = h >> 8 & 0xff, cnt = h >> 16 & 0x3fff;
+		if (h >> 30 == 2) {	/* type-2: one filler dword */
+			p++;
+			continue;
+		}
+		if (h >> 30 != 3)
+			return refuse(w, va, p, h, "a type-0/1 packet (direct register write)");
+		uint32 len = op == PKT3_NOP && cnt == 0x3fff ? 1 : cnt + 2;	/* 0xffff1000: a one-dword NOP */
+		if (len > n - p)
+			return refuse(w, va, p, h, "a packet running past the end of its IB");
+		switch (op) {
+			case PKT3_IB: {
+				uint32 ctl = d[p + 3];
+				if (cnt != 2)
+					return refuse(w, va, p, h, "INDIRECT_BUFFER with a count other than 2 (COND_INDIRECT_BUFFER)");
+				if ((ctl & 1u << 20) == 0)
+					return refuse(w, va, p, h, "a nested INDIRECT_BUFFER (IB2; compute takes chains only)");
+				if ((ctl & 1u << 31) != 0 || (ctl >> 24 & 0xf) != 0)
+					return refuse(w, va, p, h, "a chained INDIRECT_BUFFER with PRIV or a VMID");
+				if ((ctl & 0xfffff) == 0 || (d[p + 1] & 3) != 0)
+					return refuse(w, va, p, h, "a chained INDIRECT_BUFFER of size 0 or not dword aligned");
+				if (p + 4 != n)
+					return refuse(w, va, p, h, "a chained INDIRECT_BUFFER not last in its IB");
+				for (uint32 s = 0; s < ns; s++)
+					if (skip[s] > p)
+						return refuse(w, va, p, h, "a COND_EXEC skip across a chain");
+				*next = (uint64)(d[p + 2] & 0xffff) << 32 | d[p + 1];
+				*nextn = ctl & 0xfffff;
+				d[p] = PKT3_NOP << 8 | 3u << 30 | 2u << 16;	/* the chained IB follows in the copy */
+				d[p + 1] = d[p + 2] = d[p + 3] = 0;
+				return B_OK;
+			}
+			case PKT3_IB_CONST:
+			case PKT3_IB_PRIV:
+				return refuse(w, va, p, h, "INDIRECT_BUFFER_CONST or INDIRECT_BUFFER_PRIV");
+			case PKT3_PRED_EXEC:
+				return refuse(w, va, p, h, "PRED_EXEC (its skip is not checked)");
+			case PKT3_COND_EXEC:	/* GFX7+: addr lo, hi, 0, EXEC_COUNT (dwords after the packet) */
+				if (cnt != 3 || d[p + 4] > 0x3fff)
+					return refuse(w, va, p, h, "COND_EXEC not in its GFX7+ form");
+				if (ns == SCAN_SKIPS)
+					return refuse(w, va, p, h, "more than 16 COND_EXEC skips open");
+				skip[ns++] = p + len + d[p + 4];
+				break;
+			case PKT3_DMA_DATA:	/* COMMAND (dword 6): SAS bit 26, DAS bit 27 */
+				if (cnt != 5 || (d[p + 6] & 3u << 26) != 0)
+					return refuse(w, va, p, h, "DMA_DATA not of 7 dwords, or with a register source or destination"
+						" (SAS/DAS)");
+				break;
+			case PKT3_COPY_DATA:	/* SRC_SEL 0 (register) or 4 (perf counter): the register in dword 2 */
+				if (cnt != 4 || (((d[p + 1] & 0xf) == 0 || (d[p + 1] & 0xf) == 4) && !reg_readable(d[p + 2])))
+					return refuse(w, va, p, h, "COPY_DATA not of 6 dwords, or from a register outside the"
+						" SH/context/user-config windows");
+				break;
+			case PKT3_WAIT_REG_MEM:	/* MEM_SPACE (bits 5:4) other than 1: the register in dword 2 */
+				if (cnt != 5 || ((d[p + 1] >> 4 & 3) != 1 && !reg_readable(d[p + 2])))
+					return refuse(w, va, p, h, "WAIT_REG_MEM not of 7 dwords, or on a register outside the"
+						" SH/context/user-config windows");
+				break;
+		}
+		p += len;
+	}
+	for (uint32 s = 0; s < ns; s++)
+		if (skip[s] != n)
+			return refuse(w, va, n, 0, "a COND_EXEC skip past the end of its IB");
+	return B_OK;
+}
+
+status_t
+g3s_scan(g3s_fetch f, void* ctx, const struct g3s_req* r, struct g3s_blob** out, struct g3s_refusal* w)
+{
+	struct g3s_blob* b = malloc(sizeof(*b) + 1024 * sizeof(uint32));
+	status_t st = b != NULL ? B_OK : B_NO_MEMORY;
+	if (b != NULL)
+		*b = (struct g3s_blob){ .cap = 1024 };
+	for (uint32 i = 0, chains = 0; i < r->nib && st == B_OK; i++) {	/* g3s_copy checked the sizes */
+		uint64 va = r->ib[i].va & 0xffffffffffffull;
+		uint32 n = r->ib[i].size_bytes / 4, at;
+		b->len[i] = 0;
+		for (bool first = true; n != 0; first = false) {	/* n: 0 once an IB does not chain */
+			if (!first && ++chains > G3S_SCAN_MAX_IBS) {
+				st = refuse(w, va, 0, 0, "more than 256 chained IBs");
+				break;
+			}
+			const uint32* src = f(ctx, va, n);
+			if (src == NULL) {
+				st = first ? B_BAD_VALUE : refuse(w, va, 0, 0, "a chained IB outside an executable BO mapping");
+				break;
+			}
+			if ((st = reserve(&b, n, first, &at)) != B_OK) {
+				if (st == B_NOT_ALLOWED)
+					st = refuse(w, va, 0, 0, "the job's IBs exceed 64 Ki dwords");
+				break;
+			}
+			if (first)
+				b->top[i] = at;
+			b->len[i] += n;
+			memcpy(b->dw + at, src, n * sizeof(uint32));	/* the one read of the client's memory */
+			uint64 next;
+			uint32 nn = 0;
+			if ((st = scan_one(b, at, va, n, &next, &nn, w)) != B_OK)
+				break;
+			va = next;
+			n = nn;
+		}
+	}
+	if (st != B_OK) {
+		free(b);
+		b = NULL;
+	}
+	*out = b;
+	return st;
 }

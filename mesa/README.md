@@ -34,10 +34,17 @@ ninja -C build src/amd/common/haiku/tests/ac_info_probe
 build/src/amd/common/haiku/tests/ac_info_probe            # [node] [cycles]
 ninja -C build -j4                                         # all of it, libvulkan_radeon.so included (not more than -j4)
 build/src/amd/common/haiku/tests/radv_icd_smoke build/src/amd/vulkan/libvulkan_radeon.so
+build/src/amd/common/haiku/tests/radv_submit_test [device]   # needs vulkan_loader_devel and the ICD json below
 ```
 
 `ac_info_probe` needs the radeon_dcn driver with `gfx_bringup true`; it exits 0 when every check passed.
 `radv_icd_smoke` (stage B0) dlopen()s the ICD, creates an instance and lists the physical devices.
+`radv_submit_test` (stages B1, B2) goes through the system loader (`pkgman install vulkan_loader_devel`), which
+reads ICD manifests from `add-ons/vulkan/icd.d` (e.g. `~/config/non-packaged/add-ons/vulkan/icd.d/`; or set
+`VK_DRIVER_FILES`): copy `build/src/amd/vulkan/radeon_icd.x86_64.json` there with `library_path` set to the built
+`libvulkan_radeon.so`. `device` stops after vkCreateDevice/vkGetDeviceQueue; without it, fill/copy, semaphores,
+an empty submit and the idle waits are checked on the CPU. `radv_buffer_meta_path=-1` forces CP DMA for fill/copy
+(the GFX11 default is a compute shader).
 
 ## Changing the series
 

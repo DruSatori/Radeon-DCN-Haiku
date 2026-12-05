@@ -20,3 +20,15 @@ executable(
   dependencies : [dep_dl],
   install : false,
 )
+
+# radv_submit_test: stages B1 and B2, through the system Vulkan loader (built when libvulkan is found)
+dep_vulkan_loader = cc.find_library('vulkan', required : false)
+if dep_vulkan_loader.found()
+  executable(
+    'radv_submit_test',
+    'radv_submit_test.c',
+    include_directories : [inc_include],
+    dependencies : [dep_vulkan_loader],
+    install : false,
+  )
+endif

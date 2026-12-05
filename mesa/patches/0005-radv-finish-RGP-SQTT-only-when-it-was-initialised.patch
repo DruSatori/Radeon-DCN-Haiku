@@ -1,0 +1,37 @@
+From b88bd0f710fdf8466ad814afe78255e2cf57bfec Mon Sep 17 00:00:00 2001
+From: Drufus <dru@openbcm.com>
+Date: Sat, 5 Dec 2026 10:33:58 -0500
+Subject: [PATCH] radv: finish RGP/SQTT only when it was initialised
+
+radv_device_finish_rgp ran radv_sqtt_finish for every device, which locks
+the SQTT queue-info simple_mtx that only radv_sqtt_init (RGP trace mode)
+initialises. A zeroed simple_mtx is an unlocked futex on Linux, but on
+Haiku simple_mtx is a pthread mutex, whose zero state is not the
+initialiser: vkDestroyDevice stopped in libroot's
+"mutex->owner == -1" assertion. Return early when RGP tracing is off, as
+radv_device_init_rgp does.
+---
+ src/amd/vulkan/radv_device.c | 7 +++++++
+ 1 file changed, 7 insertions(+)
+
+diff --git a/src/amd/vulkan/radv_device.c b/src/amd/vulkan/radv_device.c
+index ef64bf9..0617433 100644
+--- a/src/amd/vulkan/radv_device.c
++++ b/src/amd/vulkan/radv_device.c
+@@ -584,6 +584,13 @@ radv_device_init_rgp(struct radv_device *device)
+ static void
+ radv_device_finish_rgp(struct radv_device *device)
+ {
++   const struct radv_instance *instance = radv_physical_device_instance(radv_device_physical(device));
++
++   /* Only radv_device_init_rgp initialises the SQTT locks; a zeroed mutex is not an unlocked one on
++    * every platform (Haiku pthreads). */
++   if (!(instance->vk.trace_mode & RADV_TRACE_MODE_RGP))
++      return;
++
+    radv_sqtt_finish(device);
+    radv_spm_finish(device);
+ }
+-- 
+2.54.0
+

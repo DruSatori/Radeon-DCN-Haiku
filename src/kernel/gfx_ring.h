@@ -63,6 +63,11 @@
 #define GCVM_INVALIDATE_ENG0_ACK		0x0a474
 #define GCVM_INVALIDATE_ENG0_ADDR_RANGE_LO32	0x0a4bc
 #define GCVM_INVALIDATE_ENG0_ADDR_RANGE_HI32	0x0a4c0
+/* step 10: the SDMA ring's invalidate engine (engine 0 is gfx ring 0's; amdgpu_gmc_allocate_vm_inv_eng gives
+ * each ring its own, so two rings' flushes never share a REQ/ACK pair) */
+#define GPU3D_SDMA_INV_ENG			1
+#define GCVM_INVALIDATE_ENG1_ADDR_RANGE_LO32	0x0a4c4
+#define GCVM_INVALIDATE_ENG1_ADDR_RANGE_HI32	0x0a4c8
 #define SH_MEM_BASES				0x2a78c	/* regSH_MEM_BASES 0x09e3, BASE_IDX 1 */
 /* every VMID's SH_MEM_CONFIG (DEFAULT_SH_MEM_CONFIG: ADDRESS_MODE_64, ALIGNMENT UNALIGNED, INITIAL_INST_PREFETCH
  * 3) and, VMIDs 1-15, SH_MEM_BASES (PRIVATE_BASE 0x1000, SHARED_BASE 0x2000: gmc_v11_0.c:633-637), as
@@ -172,6 +177,10 @@
 #define SDMA0_QUEUE0_RB_WPTR_POLL_ADDR_HI	0x04c48
 #define SDMA0_QUEUE0_RB_WPTR_POLL_ADDR_LO	0x04c4c
 #define SDMA0_QUEUE0_MINOR_PTR_UPDATE		0x04c54
+/* step 10 L1 (sdma_v6_0_soft_reset, sdma_v6_0.c:735-768; gc_11_0_0_offset.h BASE_IDX 0) */
+#define SDMA0_FREEZE				0x04a2c	/* 0x002b; FREEZE bit 4, FROZEN bit 5 */
+#define SDMA0_QUEUE0_PREEMPT			0x04c40	/* 0x00b0 */
+#define GRBM_SOFT_RESET_SDMA0			0x00800000u	/* GRBM_SOFT_RESET__SOFT_RESET_SDMA0_MASK */
 /* the EOP interrupt of gfx pipe 0 (gfx_v11_0_set_gfx_eop_interrupt_state): TIME_STAMP | GENERIC0 */
 #define CP_INT_CNTL_RING0			0x0c1a8
 #define CP_INT_STATUS_RING0			0x0c1b4
@@ -236,6 +245,10 @@ bool gfx_bank_runtime_allows(uint32 byteoff, uint32 v);
  * CPG_UTCL1_ERROR_HALT_DISABLE again); GRBM_SOFT_RESET only with bits of GRBM_SOFT_RESET_CP_GFX (never
  * RLC, SDMA or any other block) */
 bool gfx_reset_runtime_allows(uint32 byteoff, uint32 v);
+/* step 10 (RUN_SDMA_RESET, gfx.c sdma_reset): the SDMA L1's writes: the S8 list (GATE_SDMA's), SDMA0_FREEZE,
+ * SDMA0_QUEUE0_PREEMPT, and GRBM_SOFT_RESET only with the value 0 or GRBM_SOFT_RESET_SDMA0 (never the CP, RLC,
+ * display or any other block) */
+bool gfx_sdma_reset_runtime_allows(uint32 byteoff, uint32 v);
 
 /*
  * The GFX window (host.h GFX_CARVE_OFFSET): the firmware staging area of S2 first (it must stay

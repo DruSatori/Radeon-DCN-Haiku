@@ -28,6 +28,7 @@ static const uint32 kHub[] = {	/* S5: gfxhub_v3_0_gart_enable + set_fault_enable
 	CTX(12), CTX(13), CTX(14),
 #undef CTX
 	GCVM_INVALIDATE_ENG0_ADDR_RANGE_LO32, GCVM_INVALIDATE_ENG0_ADDR_RANGE_HI32,
+	GCVM_INVALIDATE_ENG1_ADDR_RANGE_LO32, GCVM_INVALIDATE_ENG1_ADDR_RANGE_HI32,	/* step 10: the SDMA ring's */
 };
 static const uint32 kGc[] = {	/* S6: golden settings (11.0.1 list, then 11.0), GRBM_CNTL, SH_MEM_CONFIG, RLC SRM */
 	CGTT_GS_NGG_CLK_CTRL, CGTT_WD_CLK_CTRL, CPF_GCR_CNTL, GL2C_CTRL3, PA_CL_ENHANCE,
@@ -123,6 +124,14 @@ gfx_reset_runtime_allows(uint32 byteoff, uint32 v)
 		if (kReset[i] == byteoff)
 			return true;
 	return gfx_gate_allows(GFX_GATE_RING, byteoff);
+}
+
+bool
+gfx_sdma_reset_runtime_allows(uint32 byteoff, uint32 v)
+{
+	if (byteoff == GRBM_SOFT_RESET)
+		return v == 0 || v == GRBM_SOFT_RESET_SDMA0;
+	return byteoff == SDMA0_FREEZE || byteoff == SDMA0_QUEUE0_PREEMPT || gfx_gate_allows(GFX_GATE_SDMA, byteoff);
 }
 
 bool

@@ -12,7 +12,7 @@
  * left it; gfx_v11_0_cp_gfx_enable(false)) and MEC ME1 halted again (CP_MEC_CNTL 0x40000000 as
  * found), ring 0 still programmed, and SDMA0 queue 0 disabled (RB_ENABLE/IB_ENABLE 0) with the F32
  * halted (sdma_v6_0_enable(false), sdma_v6_0.c:440-466). After a pass (phase 3.4 step 3) the CP gfx
- * ring 0 (with MEC ME1) and SDMA0 queue 0 stay running with the EOP and trap enables off; the
+ * ring 0 (with MEC ME1) and SDMA0 queue 0 stay running with the EOP (step 4) and trap (step 10) enables on; the
  * run-time path at the end of this file uses them, and gfx_engines_stop halts them the same way
  * at unload. The GFXHUB stays programmed.
  * S7 and S8 pass only with GCVM_L2_PROTECTION_FAULT_STATUS still 0 after every step (fault_ok).
@@ -44,6 +44,7 @@ static bool sFault;
 /* step 9: gfx_reset runs cp_halt and the S7 sequence at run time: every write through host_run_wr32
  * (RUN_RESET), gHost.gate (the display threads') untouched, only failures and changed state logged */
 static bool sReset;
+static int sResetCls = RUN_RESET;	/* step 10: RUN_SDMA_RESET while sdma_reset runs S8 */
 /* step 3: the rings after S7/S8 passed (live: running, not halted) */
 static struct gpu3d_ring sGfx, sSdma;
 static bool sCpLive, sSdmaLive;
@@ -93,7 +94,7 @@ w(const char* s, const char* name, uint32 off, uint32 v, uint32 mask)
 	uint32 old = rd(off), done = gHost.writes_done;
 	bool refused;
 	if (sReset)
-		refused = !host_run_wr32(RUN_RESET, off / 4, ~0u, v);
+		refused = !host_run_wr32(sResetCls, off / 4, ~0u, v);
 	else {
 		host_wr32(&gHost, off / 4, v, "gfx");
 		refused = gHost.writes_done == done;
@@ -328,6 +329,8 @@ gfx_hub(void)
 	SET(s, GCVM_INVALIDATE_ENG17_ADDR_RANGE_HI32, ~0u, 0x1f);
 	SET(s, GCVM_INVALIDATE_ENG0_ADDR_RANGE_LO32, ~0u, 0xffffffff);
 	SET(s, GCVM_INVALIDATE_ENG0_ADDR_RANGE_HI32, ~0u, 0x1f);
+	SET(s, GCVM_INVALIDATE_ENG1_ADDR_RANGE_LO32, ~0u, 0xffffffff);	/* step 10: the SDMA ring's engine */
+	SET(s, GCVM_INVALIDATE_ENG1_ADDR_RANGE_HI32, ~0u, 0x1f);
 	/* set_fault_enable_default(true) (414-450): CP_DEBUG.CPG_UTCL1_ERROR_HALT_DISABLE; the eleven
 	 * *_FAULT_ENABLE_DEFAULT bits (2-12) on, CRASH_ON_(NO_)RETRY_FAULT (30, 31) off */
 	SET(s, CP_DEBUG, 1u << 15, 1u << 15);
@@ -614,11 +617,11 @@ gfx_vm_fault_poll(void)
 		false);
 }
 
-/* true when a CP EOP IV was among the entries */
-static bool
+/* bit 0: a CP EOP IV was among the entries; bit 1 (step 10): an SDMA trap IV */
+static uint32
 ih_process(void)
 {
-	bool eop = false;
+	uint32 eop = 0;
 	volatile uint32* ring = win(gfx_layout[GFX_SLOT_IH_RING].off);
 	uint32 w = ih_get_wptr(), budget = IH_RING_BYTES / 32;
 	while (sIh.rptr != w && budget > 0) {
@@ -629,7 +632,8 @@ ih_process(void)
 				dw[i] = ring[sIh.rptr / 4 + i];
 			ih_decode(dw, &e);
 			ih_count(&e);
-			eop |= e.client == IH_CLIENT_GRBM_CP && e.src == IH_SRC_CP_EOP;
+			eop |= (e.client == IH_CLIENT_GRBM_CP && e.src == IH_SRC_CP_EOP) ? 1 : 0;
+			eop |= (e.client == IH_CLIENT_GFX && e.src == IH_SRC_SDMA_TRAP) ? 2 : 0;
 			if (e.client == IH_CLIENT_GFX && e.src == IH_SRC_VM_FAULT)
 				vm_fault_iv(&e);
 			sIh.rptr = (sIh.rptr + 32) & (IH_RING_BYTES - 1);
@@ -642,22 +646,30 @@ ih_process(void)
 	return eop;
 }
 
-static int32 sKjobN;
-static void gfx_retire(bool irq, bool all);
+/* steps 4, 10: the kernel jobs pending on each ring (gfx, SDMA), retired when its fence reaches them */
+#define KJOB_MAX	64
+struct kq {
+	struct { uint64 seq; void* arg; } e[KJOB_MAX];
+	int32 n;
+	spinlock lock;
+};
+static struct kq sKq[2] = { { .lock = B_SPINLOCK_INITIALIZER }, { .lock = B_SPINLOCK_INITIALIZER } };
+static void kq_retire(int r, bool irq, bool all);
 
-/* step 4: the bottom half also retires the kernel jobs, on their EOP IV, and polls their fence every
- * 1 ms while one is pending (the fallback of spec 6.4 "Completion") */
+/* step 4: the bottom half also retires the kernel jobs, on their EOP (step 10: SDMA trap) IV, and polls
+ * their fences every 1 ms while one is pending (the fallback of spec 6.4 "Completion") */
 static int32
 ih_thread(void* unused)
 {
 	for (;;) {
-		status_t st = atomic_get(&sKjobN) > 0 ? acquire_sem_etc(sIh.sem, 1, B_RELATIVE_TIMEOUT, 1000)
-			: acquire_sem(sIh.sem);
+		status_t st = atomic_get(&sKq[0].n) > 0 || atomic_get(&sKq[1].n) > 0
+			? acquire_sem_etc(sIh.sem, 1, B_RELATIVE_TIMEOUT, 1000) : acquire_sem(sIh.sem);
 		if (atomic_get(&sIh.stop) != 0 || (st != B_OK && st != B_TIMED_OUT))
 			break;
-		bool eop = st == B_OK && ih_process();
-		if (eop || st == B_TIMED_OUT)
-			gfx_retire(eop, false);
+		uint32 iv = st == B_OK ? ih_process() : 0;
+		for (int r = 0; r < 2; r++)
+			if ((iv & 1u << r) != 0 || st == B_TIMED_OUT)
+				kq_retire(r, (iv & 1u << r) != 0, false);
 	}
 	return 0;
 }
@@ -1086,14 +1098,14 @@ fail:
 static void
 sdma_halt(const char* s)	/* sdma_v6_0_enable(false) -> gfx_stop, then F32 HALT */
 {
-	gHost.gate = GATE_SDMA;
+	gate(GATE_SDMA);
 	SET(s, SDMA0_QUEUE0_RB_CNTL, 1, 0);
 	SET(s, SDMA0_QUEUE0_IB_CNTL, 1, 0);
 	SET(s, SDMA0_CNTL, SDMA0_CNTL_TRAP_ENABLE, 0);	/* set_trap_irq_state(DISABLE) */
 	SET(s, SDMA0_F32_CNTL, 1, 1);
 	report("%s: SDMA0 queue 0 disabled, F32 halted: F32_CNTL 0x%08x STATUS 0x%08x\n", s,
 		rd(SDMA0_F32_CNTL), rd(SDMA0_STATUS_REG));
-	gHost.gate = GATE_DMUB;
+	gate(GATE_DMUB);
 }
 
 static void
@@ -1123,11 +1135,11 @@ sdma_commit(const char* s, uint32 wptr)
 static bool
 gfx_sdma(void)
 {
-	const char* s = "S8.sdma";
+	const char* s = sReset ? "L1.sdma" : "S8.sdma";
 	uint32 v = 0, n, wptr = 0;
 	bigtime_t dt = 0;
 	uint64 ring = win_mc(gfx_layout[GFX_SLOT_SDMA_RING].off);
-	gHost.gate = GATE_SDMA;
+	gate(GATE_SDMA);
 	sFault = false;
 	SET(s, SDMA0_F32_CNTL, 1, 0);			/* sdma_v6_0_enable(true): HALT 0 */
 	SET(s, SDMA0_CNTL, 1u << 28, 1u << 28);	/* CTXEMPTY_INT_ENABLE */
@@ -1210,12 +1222,14 @@ gfx_sdma(void)
 		ih_diag(s);
 		goto fail;
 	}
-	SET(s, SDMA0_CNTL, SDMA0_CNTL_TRAP_ENABLE, 0);	/* step 3: queue 0 stays live, the trap off */
-	gHost.gate = GATE_DMUB;
+	/* step 10: the trap stays enabled (SUBMIT jobs on engine DMA retire on it); queue 0 stays live */
+	gate(GATE_DMUB);
+	uint64 seq = sReset ? sSdma.seq : SEQ;	/* a reset keeps the timeline (sdma_reset sets the fence) */
 	sSdma = (struct gpu3d_ring){ .buf = win(gfx_layout[GFX_SLOT_SDMA_RING].off), .dwords = GFX_RING_BYTES / 4,
-		.wptr = wptr, .seq = SEQ };
+		.wptr = wptr, .seq = seq };
 	sSdmaLive = true;
-	report("%s: S8 PASS (SDMA0 queue 0 left live: wptr 0x%x dwords, seq %u)\n", s, wptr, SEQ);
+	report("%s: S8 PASS (SDMA0 queue 0 left live: wptr 0x%x dwords, seq %llu, trap enabled)\n", s, wptr,
+		(unsigned long long)seq);
 	return true;
 fail:
 	sdma_halt(s);
@@ -1265,8 +1279,12 @@ gfx_rings(const char** why)
 static int32 sRunBusy;
 static bool sRunDead;	/* a run timed out or faulted, or (step 9) gfx_reset failed: no more jobs until reboot */
 /* step 7: the seq of a job that timed out (gfx_ring_hang), 0: none. While set the ring takes no job
- * (the hung one may still run); cleared once the fence passes it (gfx_retire) or gfx_reset passed */
+ * (the hung one may still run); cleared once the fence passes it (kq_retire) or gfx_reset passed */
 static volatile uint64 sHungSeq;
+/* step 10: SDMA0 queue 0 at run time. Hung: a SUBMIT job timed out (sdma_ring_hang) until it retires or
+ * sdma_reset passed; dead: sdma_reset failed (the queue is halted, no job until reboot; gfx unaffected) */
+static volatile uint64 sSdmaHungSeq;
+static bool sSdmaDead;
 
 static void
 gfx_kick(void)
@@ -1401,7 +1419,7 @@ gfx_run_test(uint32 n)
 	const char* s = "gpu3d-ring";
 	uint32 v;
 	bigtime_t dt;
-	if (!sCpLive || !sSdmaLive || sRunDead || sHungSeq != 0) {
+	if (!sCpLive || !sSdmaLive || sRunDead || sHungSeq != 0 || sSdmaDead || sSdmaHungSeq != 0) {
 		report("%s: the rings are not live (gfx_bringup off, a stage or an earlier run failed)\n", s);
 		return B_NO_INIT;
 	}
@@ -1426,14 +1444,32 @@ gfx_run_test(uint32 n)
 /*
  * Steps 4-5 (docs/3D-KERNEL-INTERFACE.md 6.4 "Completion", 8): kernel jobs on the live gfx ring, the
  * only GPU work before SUBMIT (step 7): one WRITE_DATA in the ring + RELEASE_MEM64 of the next seq,
- * with INT_SEL 2 unless the caller asks for none. The job is pending (sKjob) before the kick; the IH
+ * with INT_SEL 2 unless the caller asks for none. The job is pending (sKq[0]) before the kick; the IH
  * bottom half retires it on the CP EOP IV, or its 1 ms poll does (ih_thread), and hands arg to
  * gpu3d_kjob_done outside the list lock. Emission shares sRunBusy with gpu3d-ring (one submitter).
+ * Step 10: the same on SDMA0 queue 0 (sdma_vmjob, sKq[1], the SDMA trap IV).
  */
-#define KJOB_MAX	64
-static struct { uint64 seq; void* arg; } sKjob[KJOB_MAX];
-static spinlock sKjobLock = B_SPINLOCK_INITIALIZER;
 static uint32 sKjobPkt[512];	/* sRunBusy; a VM job frame is up to 46 + 255 dwords */
+
+static bool
+ring_seq_done(int r, uint64 seq)
+{
+	return seq_done(r == 1, seq);
+}
+
+/* sRunBusy (the only adder): arg pending on ring r until its fence reaches seq; false: 64 pending */
+static void
+kq_push(int r, uint64 seq, void* arg)
+{
+	struct kq* q = &sKq[r];
+	cpu_status cs = disable_interrupts();
+	acquire_spinlock(&q->lock);
+	q->e[q->n].seq = seq;
+	q->e[q->n].arg = arg;
+	atomic_add(&q->n, 1);
+	release_spinlock(&q->lock);
+	restore_interrupts(cs);
+}
 
 /* vm: a job in a client VM (step 6), else WRITE_DATA v at mc; wait: for ring space (bounded), else
  * B_WOULD_BLOCK at once (the step 7 scheduler) */
@@ -1451,8 +1487,8 @@ kjob(const struct gpu3d_vmjob* vm, uint64 mc, uint32 v, bool intr, bool wait, vo
 		mc = wb_mc(WB_GFX_IB_DST);	/* the S7 IB test's target: a scratch dword */
 	uint32 n = vm != NULL ? gpu3d_gfx_vmjob(sKjobPkt, sGfx.wptr, vm, wb_mc(WB_GFX_FENCE), sGfx.seq, sGfx.seq + 1)
 		: gpu3d_gfx_kjob(sKjobPkt, sGfx.wptr, mc, v, wb_mc(WB_GFX_FENCE), sGfx.seq + 1, intr);
-	if (atomic_get(&sKjobN) == KJOB_MAX)
-		st = B_BUSY;	/* only gfx_retire removes entries, and sRunBusy keeps other adders out */
+	if (atomic_get(&sKq[0].n) == KJOB_MAX)
+		st = B_BUSY;	/* only kq_retire removes entries, and sRunBusy keeps other adders out */
 	else if (!wait && gpu3d_ring_space(&sGfx, ring_rptr(false)) < n)
 		st = B_WOULD_BLOCK;
 	else if (wait && !run_wait(false, 0, n))
@@ -1460,13 +1496,7 @@ kjob(const struct gpu3d_vmjob* vm, uint64 mc, uint32 v, bool intr, bool wait, vo
 	if (st == B_OK) {
 		gpu3d_ring_emit(&sGfx, sKjobPkt, n);
 		*seq = ++sGfx.seq;
-		cpu_status cs = disable_interrupts();
-		acquire_spinlock(&sKjobLock);
-		sKjob[sKjobN].seq = sGfx.seq;
-		sKjob[sKjobN].arg = arg;
-		atomic_add(&sKjobN, 1);
-		release_spinlock(&sKjobLock);
-		restore_interrupts(cs);
+		kq_push(0, sGfx.seq, arg);
 		gfx_kick();
 	}
 	atomic_set(&sRunBusy, 0);
@@ -1492,6 +1522,43 @@ gfx_vmjob(const struct gpu3d_vmjob* j, bool wait, void* arg, uint64* seq)
 	return kjob(j, 0, 0, true, wait, arg, seq);
 }
 
+/*
+ * Step 10: one SUBMIT job on SDMA0 queue 0 (gpu3d_sdma_vmjob: VM bind and flush when j->pt_base, the IBs at
+ * the VMID, FENCE + TRAP); j NULL: a dependency job (fence and trap only). Never waits for ring space
+ * (B_WOULD_BLOCK). Errors as gfx_kjob's; retired on the SDMA trap IV or the 1 ms poll.
+ */
+status_t
+sdma_vmjob(const struct gpu3d_vmjob* j, void* arg, uint64* seq)
+{
+	if (j != NULL && (j->vmid == 0 || j->vmid > 15 || j->nib > GPU3D_VMJOB_IBS))
+		return B_BAD_VALUE;	/* never VMID 0 (spec 7.2 item 5) */
+	for (uint32 i = 0; j != NULL && i < j->nib; i++)
+		if (j->ib_dw[i] == 0 || (j->ib_va[i] & 0x1f) != 0)
+			return B_BAD_VALUE;	/* the INDIRECT base is 32-byte aligned (sdma_v6_0.c:287) */
+	if (!sSdmaLive || sSdmaDead || sRunDead)
+		return B_NO_INIT;
+	if (sSdmaHungSeq != 0)
+		return B_NOT_ALLOWED;
+	if (atomic_test_and_set(&sRunBusy, 1, 0) != 0)
+		return B_BUSY;
+	status_t st = B_OK;
+	uint32 n = gpu3d_sdma_vmjob(sKjobPkt, sSdma.wptr, j, wb_mc(WB_SDMA_FENCE), sSdma.seq, sSdma.seq + 1);
+	if (atomic_get(&sKq[1].n) == KJOB_MAX)
+		st = B_BUSY;
+	else if (gpu3d_ring_space(&sSdma, ring_rptr(true)) < n)
+		st = B_WOULD_BLOCK;
+	if (st == B_OK) {
+		gpu3d_ring_emit(&sSdma, sKjobPkt, n);
+		*seq = ++sSdma.seq;
+		kq_push(1, sSdma.seq, arg);
+		sdma_kick();
+	}
+	atomic_set(&sRunBusy, 0);
+	if (st == B_OK && sIh.sem >= 0)
+		release_sem_etc(sIh.sem, 1, B_DO_NOT_RESCHEDULE);
+	return st;
+}
+
 /* step 7: the job at seq timed out; the ring takes no job until the fence passes it */
 void
 gfx_ring_hang(uint64 seq)
@@ -1502,36 +1569,51 @@ gfx_ring_hang(uint64 seq)
 		(unsigned long long)ring_rptr(false), (unsigned long long)sGfx.wptr, rd(CP_STAT_REG), rd(GRBM_STATUS_REG));
 }
 
+void
+sdma_ring_hang(uint64 seq)
+{
+	sSdmaHungSeq = seq;
+	report("gpu3d: SDMA0 queue 0 HUNG at seq %llu (fence 0x%08x, rptr 0x%llx, wptr 0x%llx, SDMA0_STATUS 0x%08x,"
+		" F32_CNTL 0x%08x): no job is emitted until it retires\n", (unsigned long long)seq, *wb(WB_SDMA_FENCE),
+		(unsigned long long)ring_rptr(true), (unsigned long long)sSdma.wptr, rd(SDMA0_STATUS_REG), rd(SDMA0_F32_CNTL));
+}
+
 bool
 gfx_seq_done(uint64 seq)
 {
 	return gfx_fence() >= seq;
 }
 
-/* the kernel jobs the gfx fence has reached (all: every one); irq: found on an EOP IV, else by the
- * poll */
-static void
-gfx_retire(bool irq, bool all)
+bool
+sdma_seq_done(uint64 seq)
 {
+	return seq_done(true, seq);
+}
+
+/* the kernel jobs ring r's fence has reached (all: every one); irq: found on its IV, else by the poll */
+static void
+kq_retire(int r, bool irq, bool all)
+{
+	struct kq* q = &sKq[r];
 	void* done[KJOB_MAX];
 	int n = 0, k = 0;
-	uint64 f = gfx_fence();
 	cpu_status cs = disable_interrupts();
-	acquire_spinlock(&sKjobLock);
-	for (int i = 0; i < sKjobN; i++) {
-		if (all || sKjob[i].seq <= f)
-			done[n++] = sKjob[i].arg;
+	acquire_spinlock(&q->lock);
+	for (int i = 0; i < q->n; i++) {
+		if (all || ring_seq_done(r, q->e[i].seq))
+			done[n++] = q->e[i].arg;
 		else
-			sKjob[k++] = sKjob[i];
+			q->e[k++] = q->e[i];
 	}
-	atomic_set(&sKjobN, k);
-	release_spinlock(&sKjobLock);
+	atomic_set(&q->n, k);
+	release_spinlock(&q->lock);
 	restore_interrupts(cs);
-	uint64 h = sHungSeq;
-	if (h != 0 && f >= h) {
-		sHungSeq = 0;
-		report("gpu3d: gfx ring 0: the hung job (seq %llu) retired (fence %llu); the ring takes jobs again\n",
-			(unsigned long long)h, (unsigned long long)f);
+	volatile uint64* hung = r == 0 ? &sHungSeq : &sSdmaHungSeq;
+	uint64 h = *hung;
+	if (h != 0 && ring_seq_done(r, h)) {
+		*hung = 0;
+		report("gpu3d: %s: the hung job (seq %llu) retired; the ring takes jobs again\n",
+			r == 0 ? "gfx ring 0" : "SDMA0 queue 0", (unsigned long long)h);
 	}
 	for (int i = 0; i < n; i++)
 		gpu3d_kjob_done(done[i], irq);
@@ -1548,14 +1630,15 @@ gfx_engines_stop(const char* s)
 		bool idle = run_wait(false, sGfx.seq, 0) && poll(CP_STAT_REG, ~0u, 0, &v, &dt);
 		report("%s: CP gfx ring 0 %s at seq 0x%llx\n", s, idle ? "idle" : "NOT idle",
 			(unsigned long long)sGfx.seq);
-		gfx_retire(false, true);	/* every kernel job: one that did not run still completes */
+		kq_retire(0, false, true);	/* every kernel job: one that did not run still completes */
 		sCpLive = false;
 		cp_halt(s);
 	}
 	if (sSdmaLive) {
-		bool idle = run_wait(true, sSdma.seq, 0);
+		bool idle = !sSdmaDead && run_wait(true, sSdma.seq, 0);
 		report("%s: SDMA0 queue 0 %s at seq 0x%llx\n", s, idle ? "idle" : "NOT idle",
 			(unsigned long long)sSdma.seq);
+		kq_retire(1, false, true);
 		sSdmaLive = false;
 		sdma_halt(s);
 	}
@@ -1648,6 +1731,79 @@ gfx_reset(void)
 	report("%s: %s after %lld us\n", s, ok ? "PASS, gfx ring 0 takes jobs again" : "FAIL, gfx ring 0 is dead (L3)",
 		(long long)(system_time() - t0));
 	if (ok)
-		gfx_retire(false, true);
+		kq_retire(0, false, true);
+	return ok;
+}
+
+/*
+ * Step 10 L1 for SDMA (docs/3D-KERNEL-INTERFACE.md 6.4 "Hang and recovery", D8): SDMA0 queue 0 back after a
+ * SUBMIT job on engine DMA timed out, from the scheduler thread (its caller holds sEmitLock; sRunBusy keeps
+ * every other submitter out). sdma_v6_0_soft_reset (sdma_v6_0.c:735-768) for instance 0: gfx_stop (QUEUE0
+ * RB_CNTL.RB_ENABLE and IB_CNTL.IB_ENABLE 0), SDMA0_FREEZE.FREEZE, F32_CNTL HALT | TH1_RESET, QUEUE0_PREEMPT 0,
+ * 100 us, GRBM_SOFT_RESET = SOFT_RESET_SDMA0 only, 100 us, 0, 100 us; then FREEZE cleared if the reset left it,
+ * the write-back pointers zeroed and sdma_v6_0_start, which is S8 (enable, queue 0 registers, ring and IB test
+ * with the trap IV). The gfx ring, the CP, the RLC and the display are not touched: every write is
+ * RUN_SDMA_RESET (gfx_sdma_reset_runtime_allows). Pass: the fence is set to the last seq emitted and every
+ * kernel job pending on the old queue goes to gpu3d_kjob_done. Fail: sSdmaDead (S8's failure path halted the
+ * queue and the F32); the pending jobs stay pending; gfx ring 0 goes on.
+ */
+bool
+sdma_reset(void)
+{
+	const char* s = "L1.sdma";
+	bigtime_t t0 = system_time();
+	if (!sSdmaLive || sSdmaDead || sRunDead)
+		return false;
+	while (atomic_test_and_set(&sRunBusy, 1, 0) != 0) {
+		if (system_time() - t0 > 2 * JOB_US) {
+			report("%s: the ring's other submitter stayed busy: no reset\n", s);
+			return false;
+		}
+		snooze(1000);
+	}
+	gfx_vm_fault_poll();	/* a fault the hung job left: its client's, and the sticky status clear for S8 */
+	uint64 seq = sSdma.seq;
+	report("%s: SDMA0_STATUS 0x%08x F32_CNTL 0x%08x FREEZE 0x%08x RB_RPTR 0x%08x rptr wb 0x%x wptr 0x%llx, fence"
+		" 0x%08x, last seq 0x%llx\n", s, rd(SDMA0_STATUS_REG), rd(SDMA0_F32_CNTL), rd(SDMA0_FREEZE),
+		rd(SDMA0_QUEUE0_RB_RPTR), *wb(WB_SDMA_RPTR), (unsigned long long)sSdma.wptr, *wb(WB_SDMA_FENCE),
+		(unsigned long long)seq);
+	sReset = true;
+	sResetCls = RUN_SDMA_RESET;
+	sFault = false;
+	sW = 0;
+	SET(s, SDMA0_QUEUE0_RB_CNTL, 1, 0);
+	SET(s, SDMA0_QUEUE0_IB_CNTL, 1, 0);
+	w(s, "SDMA0_FREEZE", SDMA0_FREEZE, rd(SDMA0_FREEZE) | 1u << 4, 0);
+	w(s, "SDMA0_F32_CNTL", SDMA0_F32_CNTL, rd(SDMA0_F32_CNTL) | 1u | 1u << 13, 0);	/* HALT | TH1_RESET */
+	W_NV(s, SDMA0_QUEUE0_PREEMPT, 0);
+	snooze(100);
+	uint32 g0 = rd(GRBM_SOFT_RESET);
+	W_NV(s, GRBM_SOFT_RESET, GRBM_SOFT_RESET_SDMA0);
+	uint32 g1 = rd(GRBM_SOFT_RESET);
+	snooze(100);
+	W_NV(s, GRBM_SOFT_RESET, 0);
+	uint32 g2 = rd(GRBM_SOFT_RESET);
+	snooze(100);
+	report("%s: GRBM_SOFT_RESET 0x%08x -> 0x%08x -> 0x%08x; SDMA0_STATUS 0x%08x F32_CNTL 0x%08x FREEZE 0x%08x"
+		" CNTL 0x%08x RB_CNTL 0x%08x\n", s, g0, g1, g2, rd(SDMA0_STATUS_REG), rd(SDMA0_F32_CNTL), rd(SDMA0_FREEZE),
+		rd(SDMA0_CNTL), rd(SDMA0_QUEUE0_RB_CNTL));
+	if ((rd(SDMA0_FREEZE) & 1u << 4) != 0)
+		w(s, "SDMA0_FREEZE", SDMA0_FREEZE, rd(SDMA0_FREEZE) & ~(1u << 4), 1u << 4);
+	wb(WB_SDMA_RPTR)[0] = wb(WB_SDMA_RPTR)[1] = wb(WB_SDMA_WPTR)[0] = wb(WB_SDMA_WPTR)[1] = 0;
+	gfx_vm_fault_poll();	/* S8 needs the sticky status 0 */
+	bool ok = !sFault && gfx_sdma();
+	sReset = false;
+	sResetCls = RUN_RESET;
+	if (ok) {
+		sSdma.seq = seq;	/* gfx_sdma kept it; every job emitted before the reset counts as reached */
+		*wb(WB_SDMA_FENCE) = (uint32)seq;
+		sSdmaHungSeq = 0;
+	} else
+		sSdmaDead = true;
+	atomic_set(&sRunBusy, 0);
+	report("%s: %s after %lld us (%d writes)\n", s, ok ? "PASS, SDMA0 queue 0 takes jobs again"
+		: "FAIL, SDMA0 queue 0 is dead (DMA only; gfx ring 0 goes on)", (long long)(system_time() - t0), sW);
+	if (ok)
+		kq_retire(1, false, true);
 	return ok;
 }

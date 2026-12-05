@@ -75,6 +75,7 @@ struct host {
 	uint32 writes_dropped, writes_done, oob;
 	uint32 hw_rev_id;		/* NBIO strap ATI_REV_ID (soc21 adev->rev_id) */
 	bool gfx;			/* setting gfx_bringup and the 3D path not stopped (psp.c) */
+	bool user_dma;			/* setting gpu3d_user_dma (default false): SUBMIT on engine DMA offered */
 	uint8* gfx_carve;		/* the GFX staging window (GFX_CARVE_OFFSET), uncached */
 	dcn_host_ops ops;
 };
@@ -92,8 +93,9 @@ void host_wr32(void* h, uint32 dword, uint32 v, const char* who);
  * mask replace the register's) is atomic against the IH top half; false: refused */
 /* IH_RB_RPTR / IH_RB_CNTL; CP_RB0_WPTR(_HI), SDMA0 queue 0 RB_WPTR(_HI); GCVM_L2_PROTECTION_FAULT_CNTL
  * bit 0 only (step 6, the VM fault handler); RUN_RESET (step 9 L1, whole-register writes only):
- * gfx_reset_runtime_allows */
-enum { RUN_IH, RUN_GFX, RUN_VM, RUN_RESET };
+ * gfx_reset_runtime_allows; RUN_SDMA_RESET (step 10 SDMA L1, whole-register writes only):
+ * gfx_sdma_reset_runtime_allows */
+enum { RUN_IH, RUN_GFX, RUN_VM, RUN_RESET, RUN_SDMA_RESET };
 bool host_run_wr32(int cls, uint32 dword, uint32 mask, uint32 v);
 /* step 7 (U1 read-back, class RUN_BANK = gfx_bank_runtime_allows): under the run-time lock, select
  * VMID vmid's bank (GRBM_GFX_CNTL = vmid << 4), read the n registers (dwords), select 0 again; false:
@@ -193,6 +195,14 @@ bool gfx_seq_done(uint64 seq);
  * no sLock); true: the ring tests passed, the fence is at the last seq emitted and every pending kernel
  * job went to gpu3d_kjob_done; false: the ring is dead (L3), nothing pending was completed */
 bool gfx_reset(void);
+/* step 10: SDMA0 queue 0 at run time, as the gfx ring above. sdma_vmjob: one SUBMIT job (gpu3d_sdma_vmjob; j
+ * NULL: no IB), never waits for space (B_WOULD_BLOCK), retired on the SDMA trap IV or the 1 ms poll through
+ * gpu3d_kjob_done; B_NO_INIT also once sdma_reset failed. sdma_reset: SDMA0 soft reset and S8 again (the
+ * caller holds sEmitLock, no sLock); false: the queue is dead, the gfx ring is not affected */
+status_t sdma_vmjob(const struct gpu3d_vmjob* j, void* arg, uint64* seq);
+void sdma_ring_hang(uint64 seq);
+bool sdma_seq_done(uint64 seq);
+bool sdma_reset(void);
 /* step 6: GCVM_L2_PROTECTION_FAULT_STATUS (the dummy read first) and, when it is not 0, the fault
  * decoded, cleared and handed to gpu3d_vm_fault (the polled fallback of the IH handler) */
 uint32 gfx_vm_fault_status(void);

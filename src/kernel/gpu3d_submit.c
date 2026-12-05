@@ -16,8 +16,8 @@ g3s_copy(const struct g3s_ops* o, struct g3s_req* r)
 	/* row 1: reserved, flags, engine and ring (the context is checked in g3s_resolve) */
 	if (s->reserved != 0 || (s->flags & ~GPU3D_SUBMIT_NONBLOCK) != 0 || s->ring != 0)
 		return B_BAD_VALUE;
-	if (s->engine != GPU3D_ENGINE_GFX)	/* COMPUTE and DMA exist but are not up (steps 10, 13) */
-		return s->engine == GPU3D_ENGINE_COMPUTE || s->engine == GPU3D_ENGINE_DMA ? B_UNSUPPORTED : B_BAD_VALUE;
+	if (s->engine != GPU3D_ENGINE_GFX && s->engine != GPU3D_ENGINE_DMA)	/* COMPUTE: not up (step 13) */
+		return s->engine == GPU3D_ENGINE_COMPUTE ? B_UNSUPPORTED : B_BAD_VALUE;
 	if (s->context < 0)	/* row 1: handles are >= 0 (whether it is live: g3s_resolve) */
 		return B_BAD_VALUE;
 	/* row 2: counts, then every array copied in once */
@@ -54,10 +54,11 @@ g3s_copy(const struct g3s_ops* o, struct g3s_req* r)
 		} else
 			return B_BAD_VALUE;
 	}
-	/* row 4: each IB's alignment, size and flags (its VA range in g3s_resolve) */
+	/* row 4: each IB's alignment (the engine's ib_start_alignment), size and flags (its VA range in g3s_resolve) */
+	uint64 align = s->engine == GPU3D_ENGINE_DMA ? G3S_DMA_IB_ALIGN : G3S_IB_ALIGN;
 	for (uint32 i = 0; i < r->nib; i++) {
 		const struct gpu3d_amdgpu_ib* b = &r->ib[i];
-		if (b->va % G3S_IB_ALIGN != 0 || b->size_bytes == 0 || b->size_bytes % 4 != 0
+		if (b->va % align != 0 || b->size_bytes == 0 || b->size_bytes % 4 != 0
 			|| b->size_bytes > G3S_IB_MAX || (b->flags & ~G3S_IB_FLAGS) != 0)
 			return B_BAD_VALUE;
 	}
@@ -111,10 +112,13 @@ status_t
 g3s_resolve(const struct g3s_ops* o, const struct g3s_env* e, struct g3s_req* r)
 {
 	const struct gpu3d_submit* s = &r->s;
-	/* row 1: the 3D state, the engine, the context */
+	/* row 1: the engine offered (step 10: a user SDMA IB's POLL_REGMEM VM_INVALIDATION writes
+	 * GCVM_INVALIDATE_ENGn_REQ (U1, haiku780), so DMA is off unless gpu3d_user_dma), the 3D state, the context */
+	if (e->dma_off && s->engine == GPU3D_ENGINE_DMA)
+		return B_UNSUPPORTED;
 	if (e->dead)
 		return B_NOT_ALLOWED;
-	if (!e->gfx_up)
+	if (!e->up)
 		return B_UNSUPPORTED;
 	if (e->no_ctx)
 		return B_BAD_VALUE;

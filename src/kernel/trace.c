@@ -725,7 +725,8 @@ host_run_wr32(int cls, uint32 dword, uint32 mask, uint32 v)
 {
 	bool ok = cls == RUN_IH ? gfx_ih_runtime_allows(dword * 4) : cls == RUN_GFX ? gfx_run_allows(dword * 4)
 		: cls == RUN_VM ? gfx_vm_runtime_allows(dword * 4) && mask == 1
-		: cls == RUN_RESET && gfx_reset_runtime_allows(dword * 4, v) && mask == ~0u;
+		: cls == RUN_RESET ? gfx_reset_runtime_allows(dword * 4, v) && mask == ~0u
+		: cls == RUN_SDMA_RESET && gfx_sdma_reset_runtime_allows(dword * 4, v) && mask == ~0u;
 	if (gHost.mmio == NULL || !ok)
 		return false;
 	cpu_status cs = disable_interrupts();

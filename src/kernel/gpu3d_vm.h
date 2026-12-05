@@ -79,7 +79,6 @@ struct gpu3d_vm {
 	uint32 n, cap, max;	/* max: mapping pieces allowed */
 	uint32 tables;		/* tables held (root included) */
 	uint64 tlb_seq;		/* bumped by every PTE change */
-	uint64 flushed_seq;	/* the tlb_seq the GPU was last flushed at (caller's) */
 	uint32 vmid;		/* the caller's last VMID (gpu3d_vmid_get) */
 };
 

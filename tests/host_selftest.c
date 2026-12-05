@@ -1904,7 +1904,7 @@ gfx_ring_cases(void)
 	gc &= gfx_gate_allows(GFX_GATE_RING, CP_INT_CNTL_RING0) && !gfx_gate_allows(GFX_GATE_IH, CP_INT_CNTL_RING0)
 		&& gfx_gate_allows(GFX_GATE_IH, IH_RB_CNTL) && !gfx_gate_allows(GFX_GATE_SDMA, IH_RB_CNTL)
 		&& !gfx_gate_allows(GFX_GATE_IH, IH_CHICKEN) && !gfx_gate_allows(GFX_GATE_IH, SDMA0_CNTL);
-	check(gc && total == 34 + 77 + 18 + 34 + 21 + 13, "gfx gates: 197 GC/OSSSYS registers in five stage"
+	check(gc && total == 34 + 77 + 18 + 34 + 21 + 13 + 2, "gfx gates: 199 GC/OSSSYS registers in five stage"
 		" lists; display, PSP, SMU, MMHUB, IH_CHICKEN and the other stages' registers refused");
 	/* step 6: VMIDs 1-15 CNTL/START/END (header offsets, U16) and engine 0's range in GATE_GC_HUB,
 	 * never a PT base (the ring writes those) nor the next register after each run; SH_MEM_BASES in
@@ -1916,7 +1916,10 @@ gfx_ring_cases(void)
 		&& !gfx_gate_allows(GFX_GATE_HUB, 0x0a6cc) && !gfx_gate_allows(GFX_GATE_HUB, 0x0a554)
 		&& !gfx_gate_allows(GFX_GATE_HUB, 0x0a554 + 14 * 8 + 4) && !gfx_gate_allows(GFX_GATE_HUB, GCVM_INVALIDATE_ENG0_REQ)
 		&& gfx_gate_allows(GFX_GATE_HUB, 0x0a4bc) && gfx_gate_allows(GFX_GATE_HUB, 0x0a4c0)
-		&& !gfx_gate_allows(GFX_GATE_HUB, 0x0a4c4) && gfx_gate_allows(GFX_GATE_GC, SH_MEM_BASES)
+		&& gfx_gate_allows(GFX_GATE_HUB, 0x0a4c4) && gfx_gate_allows(GFX_GATE_HUB, 0x0a4c8)	/* step 10: engine 1 */
+		&& !gfx_gate_allows(GFX_GATE_HUB, 0x0a4cc) && gfx_gate_allows(GFX_GATE_GC, SH_MEM_BASES)
+		&& GCVM_INVALIDATE_ENG0_ADDR_RANGE_LO32 + 8 * GPU3D_SDMA_INV_ENG == GCVM_INVALIDATE_ENG1_ADDR_RANGE_LO32
+		&& GCVM_INVALIDATE_ENG1_ADDR_RANGE_LO32 == (0x1260 + 0x16d1) * 4
 		&& !gfx_gate_allows(GFX_GATE_HUB, SH_MEM_BASES) && GCVM_CONTEXT1_CNTL == GCVM_CONTEXT0_CNTL + 4
 		&& GCVM_INVALIDATE_ENG0_REQ + 17 * 4 == GCVM_INVALIDATE_ENG17_REQ
 		&& GCVM_INVALIDATE_ENG0_ACK + 17 * 4 == GCVM_INVALIDATE_ENG17_ACK
@@ -1962,6 +1965,26 @@ gfx_ring_cases(void)
 	check(gc, "step 9 RUN_RESET: the S7 ring registers + GRBM_SOFT_RESET (CP|GFX|CPF|CPC|CPG only),"
 		" CP_SOFT_RESET_CNTL, RLC_SAFE_MODE, CP_DEBUG; not CP_VMID_RESET / CP_GFX_INDEX_MUTEX; no VM, SH_MEM,"
 		" SDMA, IH, display or MMHUB register; offsets from gc_11_0_0_offset.h");
+	/* step 10: RUN_SDMA_RESET = GATE_SDMA's list + SDMA0_FREEZE + SDMA0_QUEUE0_PREEMPT + GRBM_SOFT_RESET with the
+	 * value 0 or SOFT_RESET_SDMA0 only */
+	uint32 sdmaHits = 0, sdmaN;
+	gfx_gate_list(GFX_GATE_SDMA, &sdmaN);
+	for (uint32 b = 0; b < 0x80000; b += 4)
+		sdmaHits += gfx_sdma_reset_runtime_allows(b, 0);
+	gc = sdmaHits == sdmaN + 3 && gfx_sdma_reset_runtime_allows(SDMA0_F32_CNTL, 0x2001)
+		&& gfx_sdma_reset_runtime_allows(GRBM_SOFT_RESET, GRBM_SOFT_RESET_SDMA0)
+		&& !gfx_sdma_reset_runtime_allows(GRBM_SOFT_RESET, GRBM_SOFT_RESET_CP_GFX)
+		&& !gfx_sdma_reset_runtime_allows(GRBM_SOFT_RESET, GRBM_SOFT_RESET_SDMA0 | 1u << 2)
+		&& !gfx_sdma_reset_runtime_allows(GRBM_SOFT_RESET, 1u << 24)	/* SDMA1 */
+		&& !gfx_sdma_reset_runtime_allows(CP_ME_CNTL, 0) && !gfx_sdma_reset_runtime_allows(RLC_SAFE_MODE, 0)
+		&& !gfx_sdma_reset_runtime_allows(RLC_CNTL, 0) && !gfx_sdma_reset_runtime_allows(CP_RB0_BASE, 0)
+		&& !gfx_sdma_reset_runtime_allows(GCVM_CONTEXT1_CNTL, 0) && !gfx_sdma_reset_runtime_allows(IH_RB_CNTL, 0)
+		&& !gfx_sdma_reset_runtime_allows(0x0d6d4, 0) && !gfx_sdma_reset_runtime_allows(0x69fa4, 0)
+		&& !gfx_reset_runtime_allows(SDMA0_FREEZE, 0) && !gfx_reset_runtime_allows(GRBM_SOFT_RESET, GRBM_SOFT_RESET_SDMA0)
+		&& SDMA0_FREEZE == (0x1260 + 0x002b) * 4 && SDMA0_QUEUE0_PREEMPT == (0x1260 + 0x00b0) * 4
+		&& GRBM_SOFT_RESET_SDMA0 == 1u << 23;
+	check(gc, "step 10 RUN_SDMA_RESET: the S8 SDMA registers + SDMA0_FREEZE + SDMA0_QUEUE0_PREEMPT + GRBM_SOFT_RESET"
+		" (0 or SOFT_RESET_SDMA0 only); no CP, RLC, VM, IH, display or MMHUB register; RUN_RESET takes no SDMA one");
 	/* GATE_IH's SMN pair: the index only to the three NBIO IH registers, the data only behind them */
 	check(gfx_ih_nbio_allows(PCIE_INDEX2_REG, SMN_BIF_BX1_INTERRUPT_CNTL, 0)
 		&& gfx_ih_nbio_allows(PCIE_INDEX2_REG, SMN_BIF_BX1_INTERRUPT_CNTL2, 0)
@@ -2620,6 +2643,44 @@ gpu3d_vm_cases(void)
 		" a PT base only ACQUIRE_MEM, the SPM VMID, the IB and the fence; the VMID-restore IB (step 7: WRITE_DATA"
 		" SH_MEM_CONFIG 0xc00c and SH_MEM_BASES 0x20001000, 10 dwords at 0xffffffbf0000, a VA no VA_OP reaches)"
 		" first at the job's VMID; 16 IBs (step 7) in order, each with the VMID, in one 256-dword frame");
+
+	/* step 10: the SDMA frame (sdma_v6_0.c emit_pipeline_sync / vm_flush / mem_sync / ib / fence) */
+	j = (struct gpu3d_vmjob){ .vmid = 3, .pt_base = 0x770000001ull, .nib = 1, .ib_va = { 0x123456789000ull },
+		.ib_dw = { 6 } };
+	ok = true;
+	for (uint64 w = 0x900; w < 0x900 + 64; w += 3) {
+		n = gpu3d_sdma_vmjob(p, w, &j, 0x8004a03040ull, 0x1ffffffffull, 0x200000000ull);
+		uint32 k = 16 + 5, nop = (uint32)((2 - (w + k)) & 7);
+		ok &= (w + n) % 16 == 0 && n <= 256 && p[0] == (8 | 3u << 28 | 1u << 31) && p[1] == 0x04a03040 && p[2] == 0x80
+			&& p[3] == 0xffffffff && p[4] == ~0u && p[5] == (0xfffu << 16 | 4)
+			&& p[6] == (14 | 0xfu << 28) && p[7] == 0x2953 + 6 && p[8] == 0x70000001
+			&& p[9] == (14 | 0xfu << 28) && p[10] == 0x2954 + 6 && p[11] == 7
+			&& p[12] == (8 | 4u << 8 | 1u << 16 | 0x1fu << 24) && p[13] == (8 | 0x1fu << 19) && p[14] == ~0u
+			&& p[15] == (8 | 0x1fu << 16)
+			&& p[16] == 17 && p[18] == 0xc3a10000u && p[19] == 0 && p[20] == 0
+			&& p[k + nop] == (4 | 3u << 16) && p[k + nop + 1] == 0x56789000 && p[k + nop + 2] == 0x1234
+			&& p[k + nop + 3] == 6 && (w + k + nop + 6) % 8 == 0
+			&& p[k + nop + 6] == (5 | 3u << 16) && p[k + nop + 7] == 0x04a03040 && p[k + nop + 9] == 0
+			&& p[k + nop + 10] == 6 && p[k + nop + 11] == 0;
+	}
+	j.pt_base = 0;	/* no bind: GCR, IB, fence */
+	n = gpu3d_sdma_vmjob(p, 0x10, &j, 0x8004a03040ull, 1, 2);
+	ok &= p[0] == 17 && p[5 + (uint32)((2 - (0x10 + 5)) & 7)] == (4 | 3u << 16) && n == 32;
+	n = gpu3d_sdma_vmjob(p, 0x10, NULL, 0x8004a03040ull, 1, 0x100000002ull);	/* a dependency job */
+	ok &= n == 16 && p[0] == (5 | 3u << 16) && p[3] == 2 && p[4] == 6 && p[6] == 0;
+	j.pt_base = 0x770000001ull;	/* the largest: bind, 16 IBs */
+	j.nib = GPU3D_VMJOB_IBS;
+	for (uint32 i = 0; i < GPU3D_VMJOB_IBS; i++) {
+		j.ib_va[i] = 0x100000000ull + i * 0x100;
+		j.ib_dw[i] = 8 + i;
+	}
+	for (uint64 w = 0; w < 16; w++)
+		ok &= gpu3d_sdma_vmjob(p, w, &j, 0x8004a03040ull, 1, 2) <= 256;
+	check(ok, "gpu3d SDMA job frame (step 10): POLL_REGMEM on the fence until the previous seq, SRBM_WRITE of"
+		" GCVM_CONTEXT3_PAGE_TABLE_BASE_ADDR_LO32/HI32 (dwords 0x2959/0x295a), VM_INVALIDATION on invalidate engine"
+		" 1 (req 0xf80008, ack 8), GCR_REQ 0x0c3a1, INDIRECT with VMID 3 << 16 (PRIV 0) ending on an 8-dword"
+		" boundary, FENCE + TRAP, padded to 16; without a PT base GCR, IB, fence; a dependency job fence + trap"
+		" only; the largest (bind, 16 IBs) <= 256 dwords");
 }
 
 /*
@@ -2745,7 +2806,16 @@ gpu3d_submit_cases(void)
 	SU_CASE(1, "NONBLOCK accepted", u->s.flags = GPU3D_SUBMIT_NONBLOCK, B_OK);
 	SU_CASE(1, "ring 1", u->s.ring = 1, B_BAD_VALUE);
 	SU_CASE(1, "engine COMPUTE", u->s.engine = GPU3D_ENGINE_COMPUTE, B_UNSUPPORTED);
-	SU_CASE(1, "engine DMA", u->s.engine = GPU3D_ENGINE_DMA, B_UNSUPPORTED);
+	/* step 10: DMA ring 0 is up; its IBs 256-byte aligned (ib[0] at 0x100000000 is, ib[1] at +0x20 is not) */
+	SU_CASE(1, "engine DMA (one 256-byte aligned IB)", (u->s.engine = GPU3D_ENGINE_DMA, u->ch[0].size = 16), B_OK);
+	SU_CASE(1, "engine DMA ring 1", (u->s.engine = GPU3D_ENGINE_DMA, u->ch[0].size = 16, u->s.ring = 1), B_BAD_VALUE);
+	SU_CASE(4, "engine DMA, IB 32-byte but not 256-byte aligned", u->s.engine = GPU3D_ENGINE_DMA, B_BAD_VALUE);
+	SU_CASE(4, "engine DMA, IB at +0x80", (u->s.engine = GPU3D_ENGINE_DMA, u->ch[0].size = 16, u->ib[0].va += 0x80),
+		B_BAD_VALUE);
+	SU_CASE(4, "engine DMA, IB size 6", (u->s.engine = GPU3D_ENGINE_DMA, u->ch[0].size = 16, u->ib[0].size_bytes = 6),
+		B_BAD_VALUE);
+	SU_CASE(2, "engine DMA, chunk_count 0 (a dependency job)", (u->s.engine = GPU3D_ENGINE_DMA, u->s.chunk_count = 0,
+		u->s.bo_count = 0), B_OK);
 	SU_CASE(1, "engine 7", u->s.engine = 7, B_BAD_VALUE);
 	e.no_ctx = true;
 	SU_CASE(1, "context 1 (not a live context of the client)", u->s.context = 1, B_BAD_VALUE);
@@ -2754,9 +2824,13 @@ gpu3d_submit_cases(void)
 	e.dead = true;
 	SU_CASE(1, "3D dead / ring hung", (void)0, B_NOT_ALLOWED);
 	e.dead = false;
-	e.gfx_up = false;
+	e.dma_off = true;	/* step 10: gpu3d_user_dma false (the default) */
+	SU_CASE(1, "engine DMA with user DMA off", (u->s.engine = GPU3D_ENGINE_DMA, u->ch[0].size = 16), B_UNSUPPORTED);
+	SU_CASE(1, "engine GFX with user DMA off", (void)0, B_OK);
+	e.dma_off = false;
+	e.up = false;
 	SU_CASE(1, "engine not up", (void)0, B_UNSUPPORTED);
-	e.gfx_up = true;
+	e.up = true;
 	e.lost = true;
 	SU_CASE(1, "context lost", (void)0, B_CANCELED);
 	e.lost = false;

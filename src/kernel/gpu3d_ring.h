@@ -60,6 +60,15 @@ struct gpu3d_vmjob {
 };
 uint32 gpu3d_gfx_vmjob(uint32* p, uint64 wptr, const struct gpu3d_vmjob* j, uint64 fence_mc, uint64 prev_seq,
 	uint64 seq);
+/* step 10 (Linux's sdma_v6_0_ring_emit_pipeline_sync / _vm_flush / _mem_sync / _ib / _fence, sdma_v6_0.c:
+ * 270-394, 1130-1215): a job of j on SDMA0 queue 0 at ring position wptr. With pt_base: POLL_REGMEM until the
+ * 32-bit fence at fence_mc equals prev_seq (the job before), SRBM_WRITE of GCVM_CONTEXTn_PAGE_TABLE_BASE_ADDR_LO32/
+ * HI32, the VM_INVALIDATION packet on invalidate engine GPU3D_SDMA_INV_ENG (REQ = 1 << vmid | the L2/L1 bits,
+ * wait for ACK 1 << vmid). With IBs: GCR_REQ (GL2/GLM/GL1/GLV/GLK/GLI invalidate, GL2 write-back), each IB an
+ * INDIRECT with the VMID (PRIV 0: a user IB). Always FENCE of the low 32 bits of seq and TRAP. j NULL or nib 0:
+ * no IB (a dependency job). restore_va is ignored (no CP bank on this engine). Returns the dwords (<= 256). */
+uint32 gpu3d_sdma_vmjob(uint32* p, uint64 wptr, const struct gpu3d_vmjob* j, uint64 fence_mc, uint64 prev_seq,
+	uint64 seq);
 /* step 7 (U1): the per-VMID registers a user IB can change for its own VMID (the hostile suite: WRITE_DATA
  * to SH_MEM_CONFIG retires and lands in the bank of the IB's VMID; a write from the ring lands in VMID
  * 0's, and a GRBM_GFX_CNTL select from the ring does not redirect it). So the driver's values, as

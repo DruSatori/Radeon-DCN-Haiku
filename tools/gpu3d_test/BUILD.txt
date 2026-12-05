@@ -5,8 +5,11 @@ submit* and hang* also write the dev commands gpu3d, gpu3d-fence, gpu3d-bo, gpu3
   gcc -O2 -Wall -Iinclude -o gpu3d_test tools/gpu3d_test/gpu3d_test.c
   ./gpu3d_test info | cycles <n> | neg | hold <s> | fence | bo | bo-neg | vm | vm-iso | vm-fault | vm-neg
                | hostile [N|N+|chain|wait] | hostile-submit [...] | submit | submit-neg | submit-loop <n>
-               | hang-matrix <n> | hang-kill | bank-carry | ctx | wait-idle | cap-map [node]
-  ./gpu3d_test soak <seconds> [clients [depth]]   (step 8 exit test; children are soak-child teams)
+               | hang-matrix <n> | hang-kill | bank-carry | ctx | wait-idle | cap-map
+               | dma | dma-xeng <n> | dma-neg | dma-hang <n> | dma-inject | dma-hostile [N|N+] [node]
+  ./gpu3d_test soak <seconds> [clients [depth [dma]]]   (step 8 exit test; children are soak-child teams;
+               step 10: dma 1 (default) adds a DMA copy per batch)
+  ./gpu3d_test sched-cpu <seconds>   (the gpu3d scheduler thread's CPU, beside a load)
 hostile* read registers back with gfx_survey -r, which must sit next to gpu3d_test (tools/gfx_survey).
 A job that hangs the ring (a privileged register write stops the CP, an infinite wait) is reset by the
 driver's L1 recovery 2 s later (step 9); only a failed reset (3D DEAD) needs a reboot.

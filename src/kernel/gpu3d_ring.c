@@ -139,3 +139,47 @@ gpu3d_gfx_vmjob(uint32* p, uint64 wptr, const struct gpu3d_vmjob* j, uint64 fenc
 	n += pm4_release_mem64(p + n, fence_mc, seq, true);
 	return n + pm4_pad(p + n, (uint32)wptr + n);
 }
+
+uint32
+gpu3d_sdma_vmjob(uint32* p, uint64 wptr, const struct gpu3d_vmjob* j, uint64 fence_mc, uint64 prev_seq,
+	uint64 seq)
+{
+	uint32 n = 0;
+	if (j != NULL && j->pt_base != 0) {
+		/* pipeline sync: POLL_REGMEM (8), FUNC 3 (equal), MEM_POLL; retry 0xfff, interval 4 */
+		p[n++] = 8 | 3u << 28 | 1u << 31;
+		p[n++] = (uint32)fence_mc & ~3u;
+		p[n++] = (uint32)(fence_mc >> 32);
+		p[n++] = (uint32)prev_seq;
+		p[n++] = ~0u;
+		p[n++] = 0xfffu << 16 | 4;
+		/* SRBM_WRITE (14), BYTE_EN 0xf: the PT base of the VMID (dword register offsets) */
+		static const uint32 kReg[2] = { GCVM_CONTEXT0_PT_BASE_LO32 / 4, GCVM_CONTEXT0_PT_BASE_HI32 / 4 };
+		for (int i = 0; i < 2; i++) {
+			p[n++] = 14 | 0xfu << 28;
+			p[n++] = kReg[i] + 2 * j->vmid;
+			p[n++] = i == 0 ? (uint32)j->pt_base : (uint32)(j->pt_base >> 32);
+		}
+		/* POLL_REGMEM SUB_OP VM_INVALIDATION (4), GFX_ENG_ID, MM_ENG_ID 0x1f (none): gfxhub_v3_0_get_invalidate_req */
+		p[n++] = 8 | 4u << 8 | (uint32)GPU3D_SDMA_INV_ENG << 16 | 0x1fu << 24;
+		p[n++] = 1u << j->vmid | 0x1fu << 19;
+		p[n++] = ~0u;
+		p[n++] = 1u << j->vmid | 0x1fu << 16;
+	}
+	if (j != NULL && j->nib > 0) {
+		/* GCR_REQ (17): GL2_INV | GL2_WB | GLM_INV | GL1_INV | GLV_INV | GLK_INV | GLI_INV(1), whole range */
+		const uint32 gcr = 1u << 14 | 1u << 15 | 1u << 5 | 1u << 9 | 1u << 8 | 1u << 7 | 1u;
+		p[n++] = 17;
+		p[n++] = 0;
+		p[n++] = (gcr & 0xffff) << 16;
+		p[n++] = gcr >> 16;
+		p[n++] = 0;
+		for (uint32 i = 0; i < j->nib; i++) {
+			n += sdma_ib(p + n, (uint32)wptr + n, j->ib_va[i], j->ib_dw[i]);
+			p[n - 6] |= (j->vmid & 0xf) << 16;	/* SDMA_PKT_INDIRECT_HEADER_VMID */
+		}
+	}
+	n += sdma_fence(p + n, fence_mc, (uint32)seq);
+	n += sdma_trap(p + n);
+	return n + sdma_pad(p + n, (uint32)wptr + n);
+}

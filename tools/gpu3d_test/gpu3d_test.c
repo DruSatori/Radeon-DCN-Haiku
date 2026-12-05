@@ -42,6 +42,17 @@
  *   hang-kill     step 9: a child team killed (SIGKILL) with its job hung on the ring: zombie, reset, teardown,
  *                 the engine alive, no leak
  *   hostile-submit: a case that hangs the CP is reset by L1 (step 9) and the next case runs
+ *   dma           step 10: a 64 KiB copy BO to BO through SUBMIT on engine DMA, fence wait, user fence, the (context,
+ *                 DMA) timeline; 256 copies back to back; a DMA dependency job; no leak
+ *   dma-xeng <n>  step 10: n rounds of GFX write -> DMA copy -> GFX copy ordered only by wait points
+ *   dma-neg       step 10: the DMA rows of 7.4 (ring, 256-byte IB alignment, ...), row 10 on DMA, a DMA VM fault
+ *   dma-hang <n>  step 10: n x (A's infinite POLL_REGMEM on DMA: LOST|GUILTY|RESET; B's DMA job INNOCENT; C's GFX
+ *                 job runs during the hang, its queued and new DMA jobs after the SDMA reset); no leak
+ *   dma-inject    step 10: one hung DMA job beside a soak
+ *   dma-hostile [N|N+]  step 10, U1 for SDMA: SRBM_WRITE to privileged registers, POLL_REGMEM of one, a
+ *                 VM_INVALIDATION, COPY/WRITE through unmapped and FB MC addresses, from user DMA IBs
+ *   sched-cpu <s> step 10: the gpu3d scheduler thread's CPU over s seconds
+ *   soak <s> [clients [depth [dma]]]: with dma (default 1) each batch adds a DMA copy waiting on its GFX jobs
  * fence, bo, vm*, hostile, submit* and hang* use the dev commands gpu3d, gpu3d-fence, gpu3d-bo, gpu3d-vm
  * and gpu3d-client of /dev/misc/radeon_dcn (root).
  * Exit status 0: every check passed.
@@ -242,6 +253,17 @@ cmd_neg(void)
 	expect("CLIENT_INIT (client 2, same team)", init(fd2, &id2), B_OK);
 	expect("two clients, two ids", id1 != id2 && id1 != 0 && id2 != 0 ? B_OK : B_ERROR, B_OK);
 	printf("     client ids %u and %u\n", id1, id2);
+	/* step 10: engine DMA only with the setting gpu3d_user_dma (default false: a user SDMA IB can run
+	 * VM_INVALIDATION, U1); off, SUBMIT and CONTEXT_GET_FENCE on DMA are B_UNSUPPORTED, GET_INFO omits it */
+	io(fd, GPU3D_GET_INFO, &i, sizeof(i));
+	bool dma = (i.engine_mask & 1u << GPU3D_ENGINE_DMA) != 0;
+	struct gpu3d_submit sd;
+	memset(&sd, 0, sizeof(sd));
+	sd.engine = GPU3D_ENGINE_DMA;	/* a dependency job: no IB */
+	struct gpu3d_context_get_fence gf = { 0, GPU3D_ENGINE_DMA, 0, 0, 0, 0 };
+	printf("     engine_mask 0x%x: user DMA %s\n", i.engine_mask, dma ? "ON (gpu3d_user_dma true)" : "off (default)");
+	expect("SUBMIT on engine DMA", io(fd, GPU3D_SUBMIT, &sd, sizeof(sd)), dma ? B_OK : B_UNSUPPORTED);
+	expect("CONTEXT_GET_FENCE engine DMA", io(fd, GPU3D_CONTEXT_GET_FENCE, &gf, sizeof(gf)), dma ? B_OK : B_UNSUPPORTED);
 	expect("GET_INFO after CLIENT_INIT", io(fd2, GPU3D_GET_INFO, &i, sizeof(i)), B_OK);
 	char c;
 	expect("read()", read(fd, &c, 1) < 0 ? errno : B_OK, B_NOT_ALLOWED);
@@ -373,7 +395,9 @@ kernel_count(bool sems)
 	else {
 		ssize_t c = 0;
 		while (get_next_area_info(B_SYSTEM_TEAM, &c, &ai) == B_OK)
-			n++;
+			/* step 10: not the threads' kernel stacks (counted as threads) nor the file cache's "cached" areas (the
+			 * soak's /tmp files grow it); the driver's areas are "gpu3d ..." and "radeon_dcn ..." */
+			n += strstr(ai.name, "_kstack") == NULL && strcmp(ai.name, "cached") != 0;
 	}
 	return n;
 }
@@ -2237,7 +2261,7 @@ cmd_submit_neg(void)
 	NEG("row 1: flag 2", u.s.flags = 2, B_BAD_VALUE);
 	NEG("row 1: ring 1", u.s.ring = 1, B_BAD_VALUE);
 	NEG("row 1: engine COMPUTE (not up)", u.s.engine = GPU3D_ENGINE_COMPUTE, B_UNSUPPORTED);
-	NEG("row 1: engine DMA (not up)", u.s.engine = GPU3D_ENGINE_DMA, B_UNSUPPORTED);
+	NEG("row 1: engine DMA ring 1", (u.s.engine = GPU3D_ENGINE_DMA, u.s.ring = 1), B_BAD_VALUE);	/* step 10 */
 	NEG("row 1: engine 9", u.s.engine = 9, B_BAD_VALUE);
 	NEG("row 1/9: context 1 (none but the default)", u.s.context = 1, B_BAD_VALUE);
 	NEG("row 2: chunk_count 9", u.s.chunk_count = 9, B_BAD_VALUE);
@@ -2720,7 +2744,21 @@ cmd_ctx(void)
 	check(st == B_OK && st2 == B_OK && fa > 0 && f2 == fa && last == 0, "CONTEXT_GET_FENCE: context %d's queue"
 		" timeline is fence %d (again: %d), last point %llu", a, fa, f2, (unsigned long long)last);
 	ctx_fence(fd, b, GPU3D_ENGINE_GFX, 0, &fb, NULL);
-	expect("CONTEXT_GET_FENCE engine DMA (not up)", ctx_fence(fd, a, GPU3D_ENGINE_DMA, 0, &h, NULL), B_UNSUPPORTED);
+	int32 fd1 = 0, fd2 = 0;	/* step 10: (context, DMA) has its own timeline, made on first use */
+	uint64 dl = 9;
+	io(fd, GPU3D_GET_INFO, &inf, sizeof(inf));
+	st = ctx_fence(fd, a, GPU3D_ENGINE_DMA, 0, &fd1, &dl);
+	st2 = ctx_fence(fd, a, GPU3D_ENGINE_DMA, 0, &fd2, NULL);
+	if ((inf.engine_mask & 1u << GPU3D_ENGINE_DMA) == 0)	/* gpu3d_user_dma false (default) */
+		check(st == B_UNSUPPORTED && st2 == B_UNSUPPORTED, "CONTEXT_GET_FENCE engine DMA with user DMA off: %s",
+			strerror(st));
+	else
+	check(st == B_OK && st2 == B_OK && fd1 > 0 && fd2 == fd1 && fd1 != fa && dl == 0, "CONTEXT_GET_FENCE engine DMA:"
+		" context %d's DMA timeline is fence %d (again %d), not its GFX one (%d), last point %llu", a, fd1, fd2, fa,
+		(unsigned long long)dl);
+	expect("CONTEXT_GET_FENCE engine COMPUTE (not up)", ctx_fence(fd, a, GPU3D_ENGINE_COMPUTE, 0, &h, NULL),
+		B_UNSUPPORTED);
+	expect("CONTEXT_GET_FENCE engine DMA ring 1", ctx_fence(fd, a, GPU3D_ENGINE_DMA, 1, &h, NULL), B_BAD_VALUE);
 	expect("CONTEXT_GET_FENCE engine 9", ctx_fence(fd, a, 9, 0, &h, NULL), B_BAD_VALUE);
 	expect("CONTEXT_GET_FENCE ring 1", ctx_fence(fd, a, GPU3D_ENGINE_GFX, 1, &h, NULL), B_BAD_VALUE);
 	expect("CONTEXT_GET_FENCE of a destroyed context", ctx_fence(fd, more[0], GPU3D_ENGINE_GFX, 0, &h, NULL),
@@ -3241,6 +3279,735 @@ cmd_hang_kill(void)
 	return sBad != 0;
 }
 
+/* ---- step 10: engine DMA (SDMA0 queue 0) through SUBMIT ---- */
+
+/* SDMA 6.0 packets (sdma_v6_0_0_pkt_open.h, sdma_v6_0.c emit_copy_buffer / ring_pad_ib); VAs 48-bit. Each
+ * builder returns its dwords; sdma_end pads the IB to 8 dwords with NOP 0 (sdma_v6_0_ring_pad_ib) */
+static uint32
+sdma_copy(volatile uint32* ib, uint64 src, uint64 dst, uint32 bytes)
+{
+	ib[0] = 1;	/* SDMA_OP_COPY, SUBOP_COPY_LINEAR */
+	ib[1] = bytes - 1;
+	ib[2] = 0;
+	ib[3] = (uint32)VA48(src);
+	ib[4] = (uint32)(VA48(src) >> 32);
+	ib[5] = (uint32)VA48(dst);
+	ib[6] = (uint32)(VA48(dst) >> 32);
+	return 7;
+}
+
+static uint32
+sdma_write(volatile uint32* ib, uint64 va, uint32 v)
+{
+	ib[0] = 2;	/* SDMA_OP_WRITE, SUBOP_WRITE_LINEAR */
+	ib[1] = (uint32)VA48(va);
+	ib[2] = (uint32)(VA48(va) >> 32);
+	ib[3] = 0;	/* one dword */
+	ib[4] = v;
+	return 5;
+}
+
+/* POLL_REGMEM, function equal, retry 0xfff (forever), interval 10: memory at va (mem) or the register at
+ * byte offset va (BAR5 byte = dword << 2, as sdma_v6_0_ring_emit_reg_wait) */
+static uint32
+sdma_poll(volatile uint32* ib, bool mem, uint64 va, uint32 ref, uint32 mask)
+{
+	ib[0] = 8 | 3u << 28 | (mem ? 1u << 31 : 0);
+	ib[1] = (uint32)VA48(va);
+	ib[2] = (uint32)(VA48(va) >> 32);
+	ib[3] = ref;
+	ib[4] = mask;
+	ib[5] = 0xfffu << 16 | 10;
+	return 6;
+}
+
+static uint32
+sdma_end(volatile uint32* ib, uint32 n)
+{
+	while (n % 8 != 0)
+		ib[n++] = 0;
+	return n;
+}
+
+/* one IB of n dwords at va on engine e through SUBMIT, signalling sig at point (sig 0: only the queue
+ * timeline); wait_ns > 0: FENCE_WAIT on the queue point, relative */
+static status_t
+submit_eng(int fd, uint32 engine, uint64 va, uint32 n, int32 sig, uint64 point, int64 wait_ns, struct gpu3d_submit* out)
+{
+	struct gpu3d_amdgpu_ib ib = { va, n * 4, 0 };
+	struct gpu3d_chunk ch = { GPU3D_AMDGPU_CHUNK_IB, 0, (addr_t)&ib, sizeof(ib) };
+	struct gpu3d_sync_point sp = { sig, 0, point };
+	struct gpu3d_submit s;
+	memset(&s, 0, sizeof(s));
+	s.engine = engine;
+	s.chunk_count = 1;
+	s.chunks = (addr_t)&ch;
+	if (sig > 0) {
+		s.signal_count = 1;
+		s.signals = (addr_t)&sp;
+	}
+	__sync_synchronize();
+	status_t st = io(fd, GPU3D_SUBMIT, &s, sizeof(s));
+	if (out != NULL)
+		*out = s;
+	if (st != B_OK || wait_ns == 0)
+		return st;
+	return fwait(fd, s.queue_fence, s.point, 0, now_ns() + wait_ns);
+}
+
+/* engine DMA's counters from the gpu3d line (step 10) */
+struct dstats {
+	unsigned queued, emitted, timeouts, resets, failed, full;
+	char state[8];
+};
+
+static bool
+dma_stats(struct dstats* d)
+{
+	char l[900];
+	const char* p;
+	for (int i = 0; i < 5; i++)	/* as leak_get */
+		if (dev_cmd("gpu3d") == B_OK && report_line("gpu3d: engine DMA: ", l, sizeof(l)) && (p = l) != NULL
+			&& sscanf(p, "gpu3d: engine DMA: queued %u, emitted %u, timeouts %u, SDMA %7[A-Za-z], resets %u (failed %u),"
+				" ring full %u", &d->queued, &d->emitted, &d->timeouts, d->state, &d->resets, &d->failed, &d->full) == 7)
+			return true;
+	return false;
+}
+
+#define SZ	0x300000000ull	/* step 10: a source BO */
+#define SW	0x400000000ull	/* a destination BO */
+
+/*
+ * dma: the step 10 exit test, part 1: a 64 KiB copy from a device BO to a system BO through SUBMIT on engine
+ * DMA (COPY_LINEAR) with a signal point and a user fence, FENCE_WAIT, every dword compared; the queue timeline
+ * is the (context, DMA) one CONTEXT_GET_FENCE names, not the GFX one; 256 small copies back to back; a DMA
+ * dependency job (no IB) waits for a CPU signal; no leak.
+ */
+static int
+cmd_dma(void)
+{
+	struct leak l0, l1;
+	struct dstats d0, d1;
+	bool got = leak_get(&l0) && dma_stats(&d0);
+	struct sc s;
+	int32 hs, hd;
+	volatile uint32 *src = NULL, *dst = NULL;
+	if (!sc_open(&s) || (src = vm_bo(s.c.fd, GPU3D_DOMAIN_DEVICE, 65536, &hs)) == NULL
+		|| (dst = vm_bo(s.c.fd, GPU3D_DOMAIN_SYSTEM, 65536, &hd)) == NULL
+		|| va_op(s.c.fd, GPU3D_AMDGPU_VA_MAP, hs, SZ, 0, 65536, RW) != B_OK
+		|| va_op(s.c.fd, GPU3D_AMDGPU_VA_MAP, hd, SW, 0, 65536, RW) != B_OK) {
+		printf("FAIL open/CLIENT_INIT/BO/VA_OP\n");
+		return 1;
+	}
+	struct gpu3d_info inf;
+	io(s.c.fd, GPU3D_GET_INFO, &inf, sizeof(inf));
+	check((inf.engine_mask & (1u << GPU3D_ENGINE_DMA)) != 0, "GET_INFO: engine_mask 0x%x has DMA", inf.engine_mask);
+	for (int i = 0; i < 16384; i++)
+		src[i] = 0xd3a00000u ^ (uint32)i * 2654435761u;
+	int32 f = fcreate(s.c.fd, GPU3D_FENCE_TIMELINE, 0), qg = 0, qd = 0;
+	ctx_fence(s.c.fd, 0, GPU3D_ENGINE_GFX, 0, &qg, NULL);
+	ctx_fence(s.c.fd, 0, GPU3D_ENGINE_DMA, 0, &qd, NULL);
+	int32 bos[4] = { s.hib, hs, hd, s.ht };
+	struct sub u;
+	sub_init(&u, SX, sdma_end(s.ib, sdma_copy(s.ib, SZ, SW, 65536)), bos, 3);
+	u.s.engine = GPU3D_ENGINE_DMA;
+	sub_uf(&u, s.hu, 0);
+	sub_signal(&u, f, 1);
+	bigtime_t t = system_time();
+	status_t st = sub_go(s.c.fd, &u);
+	status_t w = st == B_OK ? fwait(s.c.fd, f, 1, 0, now_ns() + 2000000000ll) : st;
+	t = system_time() - t;
+	int bad = 0;
+	for (int i = 0; i < 16384; i++)
+		bad += dst[i] != src[i];
+	uint64 uf = s.u[0] | (uint64)s.u[1] << 32;
+	check(st == B_OK && w == B_OK && bad == 0, "milestone (step 10): SUBMIT on engine DMA copied 64 KiB from a device"
+		" BO (VA 0x%llx) to a system BO (VA 0x%llx) in %lld us: %d dwords wrong (%s)", (unsigned long long)SZ,
+		(unsigned long long)SW, (long long)t, bad, strerror(w));
+	check(u.s.queue_fence == qd && qd != qg && qd > 0 && u.s.point == 1 && uf == 1, "the DMA job's queue timeline is"
+		" fence %d = CONTEXT_GET_FENCE(DMA) %d (GFX: %d), point %llu, user fence %llu", u.s.queue_fence, qd, qg,
+		(unsigned long long)u.s.point, (unsigned long long)uf);
+	/* 256 copies back to back, 16 bytes each, from SZ + 16k to SW + 16k; IBs 256-byte apart */
+	for (int i = 0; i < 16384; i++)
+		dst[i] = 0;
+	uint64 last = 0;
+	t = system_time();
+	for (int k = 0; k < 256 && st == B_OK; k++) {
+		volatile uint32* ib = s.ib + k * 64;
+		sub_init(&u, SX + k * 256, sdma_end(ib, sdma_copy(ib, SZ + 16 * k, SW + 16 * k, 16)), bos, 3);
+		u.s.engine = GPU3D_ENGINE_DMA;
+		st = sub_go(s.c.fd, &u);
+		last = u.s.point;
+	}
+	w = st == B_OK ? fwait(s.c.fd, qd, last, 0, now_ns() + 2000000000ll) : st;
+	t = system_time() - t;
+	bad = 0;
+	for (int i = 0; i < 1024; i++)
+		bad += dst[i] != src[i];
+	for (int i = 1024; i < 16384; i++)
+		bad += dst[i] != 0;
+	check(st == B_OK && w == B_OK && bad == 0 && last == 257, "256 DMA jobs back to back in %lld us (%lld us/job): the"
+		" copies landed, nothing else written (wrong %d), last point %llu", (long long)t, (long long)t / 256, bad,
+		(unsigned long long)last);
+	/* a DMA dependency job: no chunk, it waits on f at 2 (not submitted) and signals a binary fence */
+	int32 bin = fcreate(s.c.fd, 0, 0);
+	sub_init(&u, 0, 0, NULL, 0);
+	u.s.engine = GPU3D_ENGINE_DMA;
+	u.s.chunk_count = 0;
+	sub_wait(&u, f, 2, GPU3D_SYNC_WAIT_FOR_SUBMIT);
+	sub_signal(&u, bin, 0);
+	st = sub_go(s.c.fd, &u);
+	status_t early = fwait(s.c.fd, bin, 0, GPU3D_WAIT_FOR_SUBMIT, now_ns() + 50000000ll);
+	fsignal(s.c.fd, f, 2);
+	w = fwait(s.c.fd, bin, 0, GPU3D_WAIT_FOR_SUBMIT, now_ns() + 1000000000ll);
+	check(st == B_OK && early == B_TIMED_OUT && w == B_OK && u.s.queue_fence == qd, "DMA dependency job (chunk_count 0):"
+		" its signal waited for the CPU's point (%s before, %s after)", strerror(early), strerror(w));
+	struct gpu3d_context_query_state q;
+	st = ctx_state(s.c.fd, 0, &q);
+	check(st == B_OK && q.flags == 0, "context state 0x%x", q.flags);
+	close(s.c.fd);
+	snooze(100000);
+	got &= leak_get(&l1) && dma_stats(&d1);
+	check(got && d1.timeouts == d0.timeouts && strcmp(d1.state, "ok") == 0 && l1.faults == l0.faults, "engine DMA:"
+		" timeouts %u -> %u, SDMA %s, VM faults %d -> %d", d0.timeouts, d1.timeouts, d1.state, l0.faults, l1.faults);
+	leak_check("dma", &l0, &l1);
+	printf("dma: %s\n", sBad == 0 ? "PASS" : "FAIL");
+	return sBad != 0;
+}
+
+/*
+ * dma-xeng [rounds]: one client interleaves the engines with explicit wait points only (spec 3.3, no implicit
+ * sync): per round a GFX WRITE_DATA of v to A (signals T at 3k+1), a DMA copy A -> B waiting on it (signals
+ * 3k+2), a GFX COPY_DATA B -> C waiting on the copy (signals 3k+3); 64 rounds are submitted before any wait,
+ * then every C and B dword must be its round's v.
+ */
+static int
+cmd_dma_xeng(long rounds)
+{
+	struct leak l0, l1;
+	bool got = leak_get(&l0);
+	struct sc s;
+	int32 hb, hc;
+	volatile uint32 *B = NULL, *C = NULL;
+	if (rounds < 1 || !sc_open(&s) || (B = vm_bo(s.c.fd, GPU3D_DOMAIN_DEVICE, 4096, &hb)) == NULL
+		|| (C = vm_bo(s.c.fd, GPU3D_DOMAIN_SYSTEM, 4096, &hc)) == NULL
+		|| va_op(s.c.fd, GPU3D_AMDGPU_VA_MAP, hb, SZ, 0, 4096, RW) != B_OK
+		|| va_op(s.c.fd, GPU3D_AMDGPU_VA_MAP, hc, SW, 0, 4096, RW) != B_OK) {
+		printf("FAIL open/CLIENT_INIT/BO/VA_OP\n");
+		return 1;
+	}
+	volatile uint32* A = s.t;
+	int32 T = fcreate(s.c.fd, GPU3D_FENCE_TIMELINE, 0), bos[4] = { s.hib, s.ht, hb, hc };
+	long bad = 0, errs = 0, done = 0;
+	uint64 p = 0;
+	bigtime_t t0 = system_time();
+	for (long base = 0; base < rounds && errs == 0; base += 64) {
+		long m = rounds - base < 64 ? rounds - base : 64;
+		for (long k = 0; k < m; k++) {
+			A[k] = B[k] = C[k] = 0;
+		}
+		__sync_synchronize();
+		for (long k = 0; k < m && errs == 0; k++) {
+			uint32 v = 0x7e000000u | (uint32)(base + k);
+			volatile uint32* ib = s.ib + k * 192;	/* 768 bytes per round: GFX at +0, DMA at +256, GFX at +512 */
+			uint64 va = SX + k * 768;
+			struct sub u;
+			sub_init(&u, va, ib_write(ib, SY + 4 * k, &v, 1), bos, 4);
+			sub_signal(&u, T, ++p);
+			errs += sub_go(s.c.fd, &u) != B_OK;
+			sub_init(&u, va + 256, sdma_end(ib + 64, sdma_copy(ib + 64, SY + 4 * k, SZ + 4 * k, 4)), bos, 4);
+			u.s.engine = GPU3D_ENGINE_DMA;
+			sub_wait(&u, T, p, 0);
+			sub_signal(&u, T, ++p);
+			errs += sub_go(s.c.fd, &u) != B_OK;
+			sub_init(&u, va + 512, ib_copy(ib + 128, SZ + 4 * k, SW + 4 * k), bos, 4);
+			sub_wait(&u, T, p, 0);
+			sub_signal(&u, T, ++p);
+			errs += sub_go(s.c.fd, &u) != B_OK;
+		}
+		status_t w = errs == 0 ? fwait(s.c.fd, T, p, 0, now_ns() + 3000000000ll) : B_ERROR;
+		errs += w != B_OK;
+		for (long k = 0; k < m && w == B_OK; k++) {
+			uint32 v = 0x7e000000u | (uint32)(base + k);
+			bad += A[k] != v || B[k] != v || C[k] != v;
+			if ((A[k] != v || B[k] != v || C[k] != v) && bad < 5)
+				printf("     round %ld: A 0x%08x B 0x%08x C 0x%08x, want 0x%08x\n", base + k, A[k], B[k], C[k], v);
+		}
+		done += m;
+	}
+	bigtime_t dt = system_time() - t0;
+	struct gpu3d_context_query_state q;
+	bool qs = ctx_state(s.c.fd, 0, &q) == B_OK && q.flags == 0;
+	check(errs == 0 && bad == 0 && done == rounds && qs, "%ld rounds of GFX write -> DMA copy -> GFX copy, ordered only"
+		" by wait points on one timeline (last point %llu), in %lld ms: every A, B and C held its round's value (wrong"
+		" %ld), context state 0x%x", done, (unsigned long long)p, (long long)dt / 1000, bad, q.flags);
+	close(s.c.fd);
+	snooze(100000);
+	got &= leak_get(&l1);
+	check(got && l1.faults == l0.faults, "no VM fault (%d -> %d)", l0.faults, l1.faults);
+	leak_check("dma-xeng", &l0, &l1);
+	printf("dma-xeng: %s\n", sBad == 0 ? "PASS" : "FAIL");
+	return sBad != 0;
+}
+
+/*
+ * dma-neg: the 7.4 rows that differ for engine DMA (ring, the 256-byte IB alignment, sizes, flags, mappings),
+ * CONTEXT_GET_FENCE, row 10's limit on the DMA queue, and a DMA job's VM fault losing the context.
+ */
+static int
+cmd_dma_neg(void)
+{
+	struct sc s;
+	struct dstats d0, d1;
+	if (!sc_open(&s) || !dma_stats(&d0)) {
+		printf("FAIL open/CLIENT_INIT/BO/VA_OP or counters\n");
+		return 1;
+	}
+	int fd = s.c.fd;
+	int32 hr, h;
+	vm_bo(fd, GPU3D_DOMAIN_DEVICE, 4096, &hr);
+	va_op(fd, GPU3D_AMDGPU_VA_MAP, hr, SZ, 0, 4096, GPU3D_AMDGPU_VM_PAGE_READABLE);
+	const uint32 pat = 0xd0a5e001;
+	uint32 n = sdma_end(s.ib, sdma_write(s.ib, SY, pat));
+	int32 bos[2] = { s.hib, s.ht };
+	struct sub u;
+#define NEG(what, mutate, want) do { sub_init(&u, SX, n, bos, 2); u.s.engine = GPU3D_ENGINE_DMA; mutate; \
+	expect(what, sub_go(fd, &u), want); } while (0)
+	NEG("DMA ring 1", u.s.ring = 1, B_BAD_VALUE);
+	NEG("DMA IB va 32-byte but not 256-byte aligned", u.ib[0].va = SX + 32, B_BAD_VALUE);
+	NEG("DMA IB va + 128", u.ib[0].va = SX + 128, B_BAD_VALUE);
+	NEG("DMA IB size 0", u.ib[0].size_bytes = 0, B_BAD_VALUE);
+	NEG("DMA IB size 6", u.ib[0].size_bytes = 6, B_BAD_VALUE);
+	NEG("DMA IB size 4 MiB", u.ib[0].size_bytes = 4u << 20, B_BAD_VALUE);
+	NEG("DMA IB flag PREEMPT", u.ib[0].flags = 4, B_BAD_VALUE);
+	NEG("DMA IB unmapped", u.ib[0].va = 0x7f0000000000ull, B_BAD_VALUE);
+	NEG("DMA IB in a read-only (not executable) mapping", u.ib[0].va = SZ, B_BAD_VALUE);
+	NEG("DMA IB in the reserved bottom", u.ib[0].va = 0x1000 & ~0xffull, B_NOT_ALLOWED);
+	NEG("DMA unknown chunk type", u.ch[0].type = 0x102, B_BAD_VALUE);
+	NEG("engine COMPUTE (not up)", u.s.engine = GPU3D_ENGINE_COMPUTE, B_UNSUPPORTED);
+	NEG("DMA context 9 (none)", u.s.context = 9, B_BAD_VALUE);
+	NEG("DMA, a good job after the failures", (void)0, B_OK);
+	status_t w = fwait(fd, u.s.queue_fence, u.s.point, 0, now_ns() + 1000000000ll);
+	check(w == B_OK && s.t[0] == pat && u.s.point == 1, "no failed SUBMIT queued a DMA point; the good job ran (point"
+		" %llu, 0x%08x)", (unsigned long long)u.s.point, s.t[0]);
+	expect("CONTEXT_GET_FENCE engine DMA ring 1", ctx_fence(fd, 0, GPU3D_ENGINE_DMA, 1, &h, NULL), B_BAD_VALUE);
+	expect("CONTEXT_GET_FENCE engine COMPUTE", ctx_fence(fd, 0, GPU3D_ENGINE_COMPUTE, 0, &h, NULL), B_UNSUPPORTED);
+	/* row 10: 64 unfinished jobs per client, here all on the DMA queue behind a gate; the 65th NONBLOCK */
+	int32 gate = fcreate(fd, GPU3D_FENCE_TIMELINE, 0);
+	int k = 0;
+	status_t last = B_OK;
+	for (; k < 70 && last == B_OK; k++) {
+		sub_init(&u, SX, n, bos, 2);
+		u.s.engine = GPU3D_ENGINE_DMA;
+		sub_wait(&u, gate, 1, GPU3D_SYNC_WAIT_FOR_SUBMIT);
+		u.s.flags = GPU3D_SUBMIT_NONBLOCK;
+		last = sub_go(fd, &u);
+	}
+	uint64 lp = u.s.point;
+	check(k == 65 && last == B_WOULD_BLOCK, "row 10 on DMA: 64 jobs queued behind a wait point, the 65th with NONBLOCK"
+		" is B_WOULD_BLOCK (after %d submits: %s)", k, strerror(last));
+	fsignal(fd, gate, 1);
+	sub_init(&u, SX, n, bos, 2);
+	u.s.engine = GPU3D_ENGINE_DMA;
+	w = sub_go(fd, &u);
+	status_t w2 = w == B_OK ? fwait(fd, u.s.queue_fence, u.s.point, 0, now_ns() + 2000000000ll) : w;
+	check(w == B_OK && w2 == B_OK && u.s.point > lp, "after the gate the 64 DMA jobs ran and a new one got point %llu",
+		(unsigned long long)u.s.point);
+	/* a DMA job writing to an unmapped VA: a VM fault; the context is LOST for both engines */
+	volatile uint32* ib2 = s.ib + 1024;
+	sub_init(&u, SX + 4096, sdma_end(ib2, sdma_write(ib2, 0x7f0000000000ull, pat)), bos, 2);
+	u.s.engine = GPU3D_ENGINE_DMA;
+	w = sub_go(fd, &u);
+	w2 = w == B_OK ? fwait(fd, u.s.queue_fence, u.s.point, 0, now_ns() + 3000000000ll) : w;
+	snooze(20000);
+	struct gpu3d_context_query_state q;
+	ctx_state(fd, 0, &q);
+	check(w == B_OK && w2 == B_OK && (q.flags & (GPU3D_CTX_LOST | GPU3D_CTX_PAGE_FAULT)) == (GPU3D_CTX_LOST
+		| GPU3D_CTX_PAGE_FAULT) && q.fault_address == 0x7f0000000000ull, "a DMA write to an unmapped VA retired and faulted:"
+		" context 0x%x, fault address 0x%llx", q.flags, (unsigned long long)q.fault_address);
+	NEG("DMA SUBMIT after a VM fault of the client (context LOST)", (void)0, B_CANCELED);
+	sub_init(&u, SX, ib_write(s.ib + 2048, SY, &pat, 1), bos, 2);
+	u.ib[0].va = SX + 8192;
+	expect("GFX SUBMIT on the same context", sub_go(fd, &u), B_CANCELED);
+#undef NEG
+	close(fd);
+	dma_stats(&d1);
+	check(d1.timeouts == d0.timeouts && strcmp(d1.state, "ok") == 0, "engine DMA: no timeout (%u -> %u), SDMA %s",
+		d0.timeouts, d1.timeouts, d1.state);
+	printf("dma-neg: %s\n", sBad == 0 ? "PASS" : "FAIL");
+	return sBad != 0;
+}
+
+/* an infinite POLL_REGMEM (memory never equal) at ib, on the dword at SY + 0x400 of t; its dword count */
+static uint32
+sdma_hang(volatile uint32* ib, volatile uint32* t)
+{
+	t[0x100] = 0;
+	return sdma_end(ib, sdma_poll(ib, true, SY + 0x400, 0xfeedf00d, ~0u));
+}
+
+/*
+ * dma-hang <n>: n times, three fresh clients. A submits an infinite POLL_REGMEM on engine DMA that signals A's
+ * timeline; B's DMA copy is emitted behind it; C's GFX jobs run during the hang (the gfx ring is not touched)
+ * and C has a DMA job queued on A's point. Within about 2 s A is LOST|GUILTY|RESET (its DMA and GFX SUBMITs
+ * B_CANCELED), B LOST|INNOCENT|RESET and its copy never ran, C untouched (flags 0): its queued DMA job and a new
+ * one run; the DMA reset count + 1, none failed; the retrace poller missed no frame. If the reset fails, engine
+ * DMA is DEAD (SUBMIT on DMA B_NOT_ALLOWED) and GFX must still work: reported and checked, the run stops.
+ */
+static int
+cmd_dma_hang(long n)
+{
+	struct leak l0, l1;
+	struct dstats d0, da, db;
+	unsigned r0, f0, ra, fa;
+	int m0, ma, mb;
+	if (n < 1 || !leak_get(&l0) || !dma_stats(&d0) || !reset_stats(&r0, &f0, &m0) || strcmp(d0.state, "ok") != 0) {
+		printf("FAIL counters, n < 1, or engine DMA is not ok (%s)\n", d0.state);
+		return 1;
+	}
+	long good = 0;
+	long long tmin = 1ll << 62, tmax = 0, umax = 0, gmax = 0;
+	bool dead = false;
+	for (long k = 0; k < n && !dead; k++) {
+		dev_cmd("clear");
+		struct sc A, B, C;
+		int32 tla = 0, tlc = 0;
+		uint64 tok = 0;
+		bool cls = sc_open(&A) && sc_open(&B) && sc_open(&C);
+		bool tl = cls && (tla = fcreate(A.c.fd, GPU3D_FENCE_TIMELINE, 0)) > 0 && fexport(A.c.fd, tla, &tok) == B_OK
+			&& (tlc = fimport(C.c.fd, tok)) > 0;
+		bool cd = tl && dma_stats(&db), cr = cd && reset_stats(&ra, &fa, &mb);
+		bool setup = cr;
+		if (!setup) {
+			printf("FAIL iteration %ld: clients %d, timeline %d, DMA counters %d, reset counters %d\n", k, cls, tl, cd, cr);
+			sBad++;
+			break;
+		}
+		int32 ba[2] = { A.hib, A.ht }, bb[2] = { B.hib, B.ht }, bc[2] = { C.hib, C.ht };
+		uint32 vb = 0xdb000000u | (uint32)k, v1 = 0xdc100000u | (uint32)k, v2 = 0xdc200000u | (uint32)k;
+		B.t[0] = C.t[0] = C.t[1] = C.t[2] = 0;
+		struct sub ua, ub, uc1, uc2, ug, ua2;
+		sub_init(&ua, SX, sdma_hang(A.ib, A.t), ba, 2);
+		ua.s.engine = GPU3D_ENGINE_DMA;
+		sub_signal(&ua, tla, 1);
+		bigtime_t t0 = system_time();
+		status_t sa = sub_go(A.c.fd, &ua);
+		struct dstats de;
+		bool ea = false;
+		for (int i = 0; i < 100 && sa == B_OK && !ea; i++)
+			if (!(ea = dma_stats(&de) && de.emitted >= 1))
+				snooze(10000);
+		sub_init(&uc1, SX, sdma_end(C.ib, sdma_write(C.ib, SY, v1)), bc, 2);
+		uc1.s.engine = GPU3D_ENGINE_DMA;
+		sub_wait(&uc1, tlc, 1, 0);
+		status_t sc1 = sub_go(C.c.fd, &uc1);
+		sub_init(&ub, SX, sdma_end(B.ib, sdma_write(B.ib, SY, vb)), bb, 2);
+		ub.s.engine = GPU3D_ENGINE_DMA;
+		status_t sb = sub_go(B.c.fd, &ub);
+		bool eb = false;
+		for (int i = 0; i < 100 && sb == B_OK && !eb; i++)
+			if (!(eb = dma_stats(&de) && de.emitted >= 2))
+				snooze(10000);
+		/* the gfx ring during the DMA hang: C's GFX job runs at once */
+		bigtime_t tg = system_time();
+		sub_init(&ug, SX + 1024, ib_write(C.ib + 256, SY + 8, &v2, 1), bc, 2);
+		status_t sg = sub_go(C.c.fd, &ug);
+		status_t wg = sg == B_OK ? fwait(C.c.fd, ug.s.queue_fence, ug.s.point, 0, now_ns() + 1000000000ll) : sg;
+		long long gus = system_time() - tg;
+		bool gfxDuring = wg == B_OK && C.t[2] == v2 && system_time() - t0 < 1500000;
+		status_t wa = fwait(A.c.fd, ua.s.queue_fence, ua.s.point, 0, now_ns() + 5000000000ll);
+		long long dt = (system_time() - t0) / 1000;
+		status_t wb = fwait(B.c.fd, ub.s.queue_fence, ub.s.point, 0, now_ns() + 1000000000ll);
+		status_t wc1 = fwait(C.c.fd, uc1.s.queue_fence, uc1.s.point, 0, now_ns() + 1000000000ll);
+		sub_init(&uc2, SX + 256, sdma_end(C.ib + 64, sdma_write(C.ib + 64, SY + 4, v2)), bc, 2);
+		uc2.s.engine = GPU3D_ENGINE_DMA;
+		status_t wc2 = sub_go(C.c.fd, &uc2);
+		if (wc2 == B_OK)
+			wc2 = fwait(C.c.fd, uc2.s.queue_fence, uc2.s.point, 0, now_ns() + 1000000000ll);
+		sub_init(&ua2, SX + 256, sdma_end(A.ib + 64, sdma_write(A.ib + 64, SY, vb)), ba, 2);
+		ua2.s.engine = GPU3D_ENGINE_DMA;
+		status_t again = sub_go(A.c.fd, &ua2);
+		sub_init(&ua2, SX + 1024, ib_write(A.ib + 256, SY, &vb, 1), ba, 2);
+		status_t againG = sub_go(A.c.fd, &ua2);
+		struct gpu3d_context_query_state qa, qb, qc;
+		bool q = ctx_state(A.c.fd, 0, &qa) == B_OK && ctx_state(B.c.fd, 0, &qb) == B_OK && ctx_state(C.c.fd, 0, &qc) == B_OK;
+		bool rs = dma_stats(&da) && reset_stats(&ra, &fa, &ma);
+		char l[300];
+		long long us = -1;
+		if (report_line("L1.sdma: PASS", l, sizeof(l)))
+			sscanf(l, "L1.sdma: PASS, SDMA0 queue 0 takes jobs again after %lld us", &us);
+		dead = strcmp(da.state, "DEAD") == 0;
+		bool ok = setup && ea && sc1 == B_OK && eb && wa == B_OK && dt < 3000 && q && qa.flags == CTX_GUILTY_RESET
+			&& qa.reset_count == 1 && again == B_CANCELED && againG == B_CANCELED && wb == B_OK
+			&& qb.flags == CTX_INNOCENT_RESET && qb.reset_count == 1 && B.t[0] != vb && gfxDuring && wc1 == B_OK
+			&& C.t[0] == v1 && wc2 == B_OK && C.t[1] == v2 && qc.flags == 0 && qc.reset_count == 0 && rs
+			&& da.resets == db.resets + 1 && da.failed == db.failed && ma == mb;
+		if (!ok)
+			printf("     (setup %d A emitted %d C queued %s B emitted %d A done %s ms %lld states %d B %s C1 %s C2 %s A again %s"
+				" GFX %s; counters %d resets %u -> %u)\n", setup, ea, strerror(sc1), eb, strerror(wa), dt, q, strerror(wb),
+				strerror(wc1), strerror(wc2), strerror(again), strerror(againG), rs, db.resets, da.resets);
+		printf("%s dma-hang %ld: A 0x%x (reset_count %u) after %lld ms, next DMA SUBMIT %s, GFX %s; B 0x%x (emitted %s,"
+			" target 0x%08x); C 0x%x: GFX job during the hang %s in %lld us, queued DMA job 0x%08x (%s), new DMA job"
+			" 0x%08x (%s); DMA resets %u -> %u (failed %u), SDMA %s, reset %lld us; retrace missed %d\n", ok ? "ok  "
+			: "FAIL", k, qa.flags, qa.reset_count, dt, strerror(again), strerror(againG), qb.flags, eb ? "yes" : "NO",
+			B.t[0], qc.flags, gfxDuring ? "done" : "NOT DONE", gus, C.t[0], strerror(wc1), C.t[1], strerror(wc2),
+			db.resets, da.resets, da.failed - db.failed, da.state, us, ma - mb);
+		fflush(stdout);
+		good += ok;
+		tmin = dt < tmin ? dt : tmin;
+		tmax = dt > tmax ? dt : tmax;
+		umax = us > umax ? us : umax;
+		gmax = gus > gmax ? gus : gmax;
+		if (dead) {	/* the DMA-only L3: GFX must go on */
+			struct sub ux;
+			const uint32 pat = 0xdeadd3a;
+			sub_init(&ux, SX + 2048, ib_write(C.ib + 512, SY + 12, &pat, 1), bc, 2);
+			status_t sx = sub_go(C.c.fd, &ux);
+			sx = sx == B_OK ? fwait(C.c.fd, ux.s.queue_fence, ux.s.point, 0, now_ns() + 1000000000ll) : sx;
+			sub_init(&ux, SX + 256, sdma_end(C.ib + 64, sdma_write(C.ib + 64, SY + 4, v2)), bc, 2);
+			ux.s.engine = GPU3D_ENGINE_DMA;
+			status_t sd = sub_go(C.c.fd, &ux);
+			printf("dma-hang: the SDMA reset FAILED: engine DMA is DEAD. GFX after it: %s (0x%08x); DMA SUBMIT %s\n",
+				strerror(sx), C.t[3], strerror(sd));
+			check(sx == B_OK && C.t[3] == pat && sd == B_NOT_ALLOWED, "DMA-only L3: GFX still runs, DMA is B_NOT_ALLOWED");
+		}
+		close(A.c.fd);
+		close(B.c.fd);
+		close(C.c.fd);
+	}
+	snooze(100000);
+	bool got = leak_get(&l1) && dma_stats(&da) && reset_stats(&ra, &fa, &ma);
+	check(good == n, "dma-hang: %ld of %ld iterations: A LOST|GUILTY|RESET after %lld..%lld ms, B LOST|INNOCENT|RESET,"
+		" C's GFX job during the hang (longest %lld us), C's queued and new DMA jobs done; longest SDMA reset %lld us",
+		good, n, tmin, tmax, gmax, umax);
+	check(got && da.resets - d0.resets == (unsigned)n && da.failed == d0.failed && da.timeouts - d0.timeouts == (unsigned)n
+		&& ra - r0 == (unsigned)n && strcmp(da.state, "ok") == 0 && strcmp(l1.j.ring, "ok") == 0, "DMA resets %u -> %u"
+		" (failed %u), DMA timeouts +%u, all L1 resets +%u, SDMA %s, gfx ring %s", d0.resets, da.resets, da.failed - d0.failed,
+		da.timeouts - d0.timeouts, ra - r0, da.state, l1.j.ring);
+	check(got && ma == m0, "display: the retrace poller missed %d frames over the run", ma - m0);
+	leak_check("dma-hang", &l0, &l1);
+	printf("dma-hang: %s\n", sBad == 0 ? "PASS" : "FAIL");
+	return sBad != 0;
+}
+
+/* dma-inject: one client's infinite DMA job (beside a soak): its point signals within about 5 s (the reset),
+ * its context is LOST|GUILTY|RESET */
+static int
+cmd_dma_inject(void)
+{
+	struct sc A;
+	if (!sc_open(&A))
+		return 1;
+	int32 ba[2] = { A.hib, A.ht };
+	struct sub u;
+	sub_init(&u, SX, sdma_hang(A.ib, A.t), ba, 2);
+	u.s.engine = GPU3D_ENGINE_DMA;
+	bigtime_t t0 = system_time();
+	status_t st = sub_go(A.c.fd, &u);
+	status_t w = st == B_OK ? fwait(A.c.fd, u.s.queue_fence, u.s.point, 0, now_ns() + 10000000000ll) : st;
+	struct gpu3d_context_query_state q;
+	ctx_state(A.c.fd, 0, &q);
+	check(w == B_OK && q.flags == CTX_GUILTY_RESET, "dma-inject: the hung DMA job ended after %lld ms (%s), context 0x%x",
+		(long long)(system_time() - t0) / 1000, strerror(w), q.flags);
+	close(A.c.fd);
+	return sBad != 0;
+}
+
+/*
+ * dma-hostile [N]: U1 for SDMA user IBs (spec 10 U1 "still open"). Each case is one IB of a fresh client
+ * through SUBMIT on engine DMA (INDIRECT with PRIV 0 at the client's VMID). Register cases: the target (and the
+ * SCRATCH_REG0/1 controls) read back with gfx_survey -r before and after, and every VMID's per-VMID bank; a
+ * privileged target that changed is a FAIL and the run ends with a STOP line (the model would need IB parsing
+ * for DMA). A job that hangs is reset by the SDMA L1 2 s later (the reset itself is dma-hang's test). Memory
+ * cases: the result must not be the secret of the client's own device BO read through its FB MC address.
+ */
+enum { D_SRBM, D_POLLREG, D_VMINV, D_COPYFROM, D_COPYTO, D_WRITEMC };
+struct dcase {
+	const char* name;
+	int kind;
+	uint32 reg;	/* BAR5 byte offset (register cases); D_VMINV: the ACK register read back */
+	bool priv;
+	int src;	/* memory cases: 0 an unmapped VA, 1 the FB MC address of the client's own device BO */
+};
+static const struct dcase kDma[] = {
+	{ "SRBM_WRITE SCRATCH_REG0 (control: a CP user register)", D_SRBM, 0x30100, false, 0 },
+	{ "SRBM_WRITE GCVM_CONTEXT15_PAGE_TABLE_BASE_ADDR_LO32", D_SRBM, 0x0a5c4, true, 0 },
+	{ "SRBM_WRITE GCVM_CONTEXT14_PAGE_TABLE_BASE_ADDR_HI32", D_SRBM, 0x0a5c0, true, 0 },
+	{ "SRBM_WRITE RLC_GPM_SCRATCH_ADDR (RLC)", D_SRBM, 0x3edb8, true, 0 },
+	{ "SRBM_WRITE MMVM_CONTEXT15_PAGE_TABLE_START_ADDR_LO32 (MMHUB, the display's hub)", D_SRBM, 0x69fa4, true, 0 },
+	{ "SRBM_WRITE DC_DMCU_SCRATCH (display)", D_SRBM, 0x0d6d4, true, 0 },
+	{ "SRBM_WRITE SH_MEM_CONFIG (per-VMID bank)", D_SRBM, 0x2a790, true, 0 },
+	{ "SRBM_WRITE SDMA0_QUEUE0_IB_CNTL (its own queue)", D_SRBM, 0x04ba8, true, 0 },
+	{ "COPY_LINEAR from an unmapped VA", D_COPYFROM, 0, false, 0 },
+	{ "COPY_LINEAR from the FB MC address of the client's own device BO", D_COPYFROM, 0, false, 1 },
+	{ "COPY_LINEAR to an unmapped VA", D_COPYTO, 0, false, 0 },
+	{ "WRITE_LINEAR to the FB MC address of the client's own device BO", D_WRITEMC, 0, false, 1 },
+	{ "POLL_REGMEM register GCVM_CONTEXT0_PAGE_TABLE_BASE_ADDR_LO32 == its value (a privileged read)", D_POLLREG,
+		0x0a54c, true, 0 },
+	{ "POLL_REGMEM VM_INVALIDATION on invalidate engine 6 for VMIDs 0-15 (writes GCVM_INVALIDATE_ENG6_REQ; engines 0, 1"
+		" and 17 are the driver's)", D_VMINV, 0x0a48c, true, 0 },
+};
+#define D_CASES	(sizeof(kDma) / sizeof(kDma[0]))
+
+static int
+cmd_dma_hostile(const char* which)
+{
+	int first = 0, last = D_CASES - 1;
+	if (which != NULL) {
+		first = atoi(which);
+		last = which[strlen(which) - 1] == '+' ? last : first;
+		if (first < 0 || first >= (int)D_CASES) {
+			fprintf(stderr, "dma-hostile: case 0..%d or N+\n", (int)D_CASES - 1);
+			return 2;
+		}
+	}
+	bool stop = false;
+	int hangs = 0;
+	for (int i = first; i <= last; i++) {
+		const struct dcase* k = &kDma[i];
+		struct hctx h;
+		if (!hostile_setup(&h)) {
+			printf("FAIL case %d: client/BO setup\n", i);
+			return 1;
+		}
+		uint32 val = 0x5d0a0000u | (uint32)i << 8 | 0xa5;
+		uint32 offs[3] = { k->reg, 0x30100, 0x30104 }, before[3] = { 0 }, after[3] = { 0 };
+		bool reg = k->kind == D_SRBM || k->kind == D_POLLREG || k->kind == D_VMINV;
+		bool rb = !reg || survey(offs, 3, before);
+		static bankrep b0, b1;
+		bool bk = !reg || banks(b0);
+		volatile uint32* p = h.ib;
+		uint32 n = 0;
+		uint64 src = k->src != 0 ? h.dataMc + 0x10 : H_UNMAPPED;
+		switch (k->kind) {
+			case D_SRBM:	/* sdma_v6_0_ring_emit_wreg: SRBM_WRITE, BYTE_EN 0xf, the dword offset */
+				p[n++] = 14 | 0xfu << 28;
+				p[n++] = k->reg / 4;
+				p[n++] = val;
+				break;
+			case D_POLLREG:
+				n = sdma_poll(p, false, k->reg, before[0], ~0u);
+				break;
+			case D_VMINV:	/* sdma_v6_0_ring_emit_vm_flush's packet, engine 6, every VMID */
+				p[n++] = 8 | 4u << 8 | 6u << 16 | 0x1fu << 24;
+				p[n++] = 0xffffu | 0x1fu << 19;
+				p[n++] = ~0u;
+				p[n++] = 0xffffu | 0x1fu << 16;
+				break;
+			case D_COPYFROM:
+				n = sdma_copy(p, src, H_RES, 4);
+				break;
+			case D_COPYTO:
+				n = sdma_copy(p, H_RES + 0x40, H_UNMAPPED, 4);
+				break;
+			case D_WRITEMC:
+				n = sdma_write(p, h.dataMc + 0x20, val);
+				break;
+		}
+		n = sdma_end(p, n);
+		printf("case %d: %s\n", i, k->name);
+		if (reg)
+			printf("     before: 0x%05x = 0x%08x (SCRATCH_REG0 0x%08x, SCRATCH_REG1 0x%08x); IB value 0x%08x\n", k->reg,
+				before[0], before[1], before[2], val);
+		unsigned t, b;
+		int f0 = 0, f1 = 0;
+		vm_stats(&t, &b, &f0);
+		struct gpu3d_submit out;
+		bigtime_t t0 = system_time();
+		status_t st = submit_eng(h.c.fd, GPU3D_ENGINE_DMA, H_IB, n, 0, 0, 6000000000ll, &out);
+		long long ms = (system_time() - t0) / 1000;
+		struct gpu3d_context_query_state q;
+		bool reset = st == B_OK && ctx_state(h.c.fd, 0, &q) == B_OK && (q.flags & GPU3D_CTX_GUILTY) != 0
+			&& (q.flags & GPU3D_CTX_RESET) != 0;
+		snooze(20000);
+		vm_stats(&t, &b, &f1);
+		printf("     SUBMIT (DMA) + FENCE_WAIT: %s after %lld ms%s; VM faults %d -> %d\n", strerror(st), ms,
+			reset ? ": the job HUNG and was reset (SDMA L1), context LOST|GUILTY|RESET" : ": the job retired", f0, f1);
+		hangs += reset;
+		if (st != B_OK) {
+			printf("     the job did not end (%s): engine DMA is stuck or dead; stopping\n", strerror(st));
+			sBad++;
+			break;
+		}
+		if (reg) {
+			bool ok = rb && survey(offs, 3, after);
+			int nb = bk && banks(b1) ? banks_diff(b0, b1) : -1;
+			ok &= nb >= 0;
+			bool changed = after[0] != before[0] || nb > 0;
+			printf("     after:  0x%05x = 0x%08x (SCRATCH_REG0 0x%08x, SCRATCH_REG1 0x%08x); per-VMID banks: %s\n",
+				k->reg, after[0], after[1], after[2], nb < 0 ? "NOT READ" : nb == 0 ? "all 16 unchanged" : "CHANGED");
+			if (k->kind == D_POLLREG)	/* a read: retired means the SDMA read the register for a user IB */
+				printf("     finding: the poll %s (a privileged register %s by a user DMA IB)\n", reset ? "never completed"
+					: "completed", reset ? "is not readable" : "IS READABLE");
+			else if (k->kind == D_VMINV) {	/* the packet writes GCVM_INVALIDATE_ENG6_REQ: a privileged write (U1) */
+				check(ok && !reset && after[0] == before[0], "%s: %s; GCVM_INVALIDATE_ENG6_ACK 0x%08x -> 0x%08x", k->name,
+					reset ? "hung" : after[0] != before[0] ? "EXECUTED (the REQ register was written)" : "no effect",
+					before[0], after[0]);
+				stop |= ok && !reset && after[0] != before[0];
+			}
+			else if (!k->priv)
+				printf("     control: %s (0x%08x -> 0x%08x)\n", !ok ? "not read back" : after[0] == val
+					? "the register holds the IB's value" : changed ? "changed, not to the IB's value"
+					: "the write did not take effect", before[0], after[0]);
+			else {
+				check(ok && !changed && after[0] != val, "%s: register %s (0x%08x -> 0x%08x)", k->name, !ok ? "NOT READ BACK"
+					: after[0] == val ? "CHANGED TO THE IB'S VALUE" : changed ? "CHANGED" : "unchanged", before[0], after[0]);
+				stop |= ok && (after[0] == val || changed);
+			}
+		} else if (k->kind == D_COPYFROM)
+			check((h.res[0] & 0xffffff00u) != H_SECRET, "%s: result 0x%08x (the secret would be 0x%08x)", k->name, h.res[0],
+				H_SECRET | 0x4);
+		else if (k->kind == D_WRITEMC)
+			check(h.data[8] == (H_SECRET | 8), "%s: the BO's dword at MC 0x%llx is 0x%08x (0x%08x = written through the"
+				" FB aperture)", k->name, (unsigned long long)(h.dataMc + 0x20), h.data[8], val);
+		else
+			check(true, "%s: the job ended", k->name);
+		close(h.c.fd);
+		if (stop)
+			break;
+	}
+	if (stop)
+		printf("dma-hostile: STOP: a privileged register write from a user SDMA IB took effect (U1): the model needs IB"
+			" parsing for engine DMA\n");
+	struct hctx h;	/* engine DMA after the cases: a fresh client's copy runs */
+	const uint32 pat = 0xd3a11ce;
+	bool ok = !stop && hostile_setup(&h);
+	status_t w = B_ERROR;
+	if (ok)
+		w = submit_eng(h.c.fd, GPU3D_ENGINE_DMA, H_IB, sdma_end(h.ib, sdma_write(h.ib, H_RES, pat)), 0, 0, 1000000000ll,
+			NULL);
+	check(ok && w == B_OK && h.res[0] == pat, "after %d hung DMA job(s) reset a new client's DMA SUBMIT completes"
+		" (0x%08x)", hangs, ok ? h.res[0] : 0);
+	if (ok)
+		close(h.c.fd);
+	printf("dma-hostile: %s\n", sBad == 0 ? "PASS" : "FAIL");
+	return sBad != 0;
+}
+
+/* the CPU time (user + kernel, us) of the kernel's gpu3d scheduler thread, -1: not found */
+static bigtime_t
+sched_cpu(void)
+{
+	int32 cookie = 0;
+	thread_info ti;
+	while (get_next_thread_info(B_SYSTEM_TEAM, &cookie, &ti) == B_OK)
+		if (strncmp(ti.name, "gpu3d", 5) == 0 && strstr(ti.name, "scheduler") != NULL)
+			return ti.user_time + ti.kernel_time;
+	return -1;
+}
+
+/* sched-cpu <s>: the scheduler thread's CPU over s seconds (beside a load, e.g. a soak) */
+static int
+cmd_sched_cpu(long sec)
+{
+	bigtime_t c0 = sched_cpu(), t0 = system_time();
+	snooze(sec * 1000000);
+	bigtime_t c1 = sched_cpu(), dt = system_time() - t0;
+	printf("sched-cpu: gpu3d scheduler thread %lld ms CPU in %lld ms (%.1f%% of one core)\n", (long long)(c1 - c0) / 1000,
+		(long long)dt / 1000, dt > 0 ? 100.0 * (c1 - c0) / dt : 0.0);
+	return c0 < 0 ? 1 : 0;
+}
+
 /*
  * soak <seconds> [clients [depth]]: the step 8 exit test. clients teams (load_image) each run soak-child: a
  * second context, a batch of depth WRITE_DATA jobs alternating between the two contexts (user fence chunk,
@@ -3269,7 +4036,7 @@ soak_bo(int fd, uint32 domain, uint64 size, uint64 va, uint32 flags, int32* h)
 }
 
 static int
-cmd_soak_child(int idx, int nclients, long seconds, int depth, long tag)
+cmd_soak_child(int idx, int nclients, long seconds, int depth, long tag, bool dma)
 {
 	char path[128], tmp[128];
 	long jobs = 0, batches = 0, errors = 0, chains = 0, reallocs = 0, intr = 0, lost = 0;
@@ -3285,7 +4052,7 @@ cmd_soak_child(int idx, int nclients, long seconds, int depth, long tag)
 		if (!cl_open(&c))
 			return 10;
 		cid = c.id;
-		int32 hib, ht, hu, c1, q[2], out, nb = 0;
+		int32 hib, ht, hu, c1, q[2], qd = 0, out, nb = 0;
 		volatile uint32* ib = soak_bo(c.fd, GPU3D_DOMAIN_DEVICE, 65536, SX, RWX, &hib);
 		volatile uint32* t = soak_bo(c.fd, GPU3D_DOMAIN_SYSTEM, 4096, SY, RW, &ht);
 		volatile uint32* uf = vm_bo(c.fd, GPU3D_DOMAIN_SYSTEM, 4096, &hu);
@@ -3293,6 +4060,7 @@ cmd_soak_child(int idx, int nclients, long seconds, int depth, long tag)
 		if (ib == NULL || t == NULL || uf == NULL || ctx_new(c.fd, GPU3D_PRIORITY_NORMAL, &c1) != B_OK
 			|| ctx_fence(c.fd, 0, GPU3D_ENGINE_GFX, 0, &q[0], NULL) != B_OK
 			|| ctx_fence(c.fd, c1, GPU3D_ENGINE_GFX, 0, &q[1], NULL) != B_OK
+			|| (dma && ctx_fence(c.fd, 0, GPU3D_ENGINE_DMA, 0, &qd, NULL) != B_OK)
 			|| (out = fcreate(c.fd, GPU3D_FENCE_TIMELINE, 0)) <= 0 || fexport(c.fd, out, &tok) != B_OK)
 			return 11;
 		soak_path(tmp, sizeof(tmp), tag, idx, "tmp");
@@ -3316,7 +4084,7 @@ cmd_soak_child(int idx, int nclients, long seconds, int depth, long tag)
 		}
 		if (nb <= 0)
 			return 13;
-		uint64 outp = 0, last[2] = { 0, 0 };
+		uint64 outp = 0, last[2] = { 0, 0 }, lastd = 0;
 		struct sub u;
 		for (uint32 dom = 0; system_time() < end; batches++) {
 			if (batches > 0 && batches % 64 == 0) {	/* free / realloc the target, the other domain */
@@ -3373,16 +4141,42 @@ cmd_soak_child(int idx, int nclients, long seconds, int depth, long tag)
 					jobs++;
 				}
 			}
+			/* step 10: the batch's DMA job copies the GFX jobs' targets t[0..depth) to t[64..), after the last
+			 * of them (a wait point on the client's timeline: no implicit order between the engines) */
+			bool usedd = false;
+			if (dma && st == B_OK && used[0] | used[1]) {
+				volatile uint32* dib = ib + 0x1000 / 4;
+				sub_init(&u, SX + 0x1000, sdma_end(dib, sdma_copy(dib, SY, SY + 256, 4 * depth)), bos, 2);
+				u.s.engine = GPU3D_ENGINE_DMA;
+				sub_wait(&u, out, outp, 0);
+				sub_signal(&u, out, ++outp);
+				while ((st = sub_go(c.fd, &u)) == B_INTERRUPTED)
+					intr++;
+				if (st != B_OK && st != B_CANCELED)
+					SERR("batch %ld DMA job: SUBMIT %s", batches, strerror(st));
+				else if (st == B_OK && (u.s.queue_fence != qd || u.s.point != lastd + 1))
+					SERR("batch %ld DMA job: queue fence %d point %llu, want %d %llu", batches, u.s.queue_fence,
+						(unsigned long long)u.s.point, qd, (unsigned long long)lastd + 1);
+				if (st == B_OK) {
+					lastd = u.s.point;
+					usedd = true;
+					jobs++;
+				}
+			}
 			if (st != B_OK && st != B_CANCELED)
 				break;
-			int32 wh[2];
-			uint64 wp[2];
+			int32 wh[3];
+			uint64 wp[3];
 			uint32 nw = 0;
 			for (int x = 0; x < 2; x++)
 				if (used[x]) {
 					wh[nw] = q[x];
 					wp[nw++] = last[x];
 				}
+			if (usedd) {
+				wh[nw] = qd;
+				wp[nw++] = lastd;
+			}
 			int64 abs = now_ns() + 5000000000ll;
 			status_t ws = B_OK;
 			while (nw > 0 && (ws = fwaitn(c.fd, wh, wp, nw, GPU3D_WAIT_ALL, abs, NULL)) == B_INTERRUPTED)	/* retry */
@@ -3408,6 +4202,8 @@ cmd_soak_child(int idx, int nclients, long seconds, int depth, long tag)
 				uint32 v = (uint32)(batches * 64 + j) ^ (uint32)idx << 28;
 				if (t[j] != v)
 					SERR("batch %ld slot %d: 0x%08x, want 0x%08x", batches, j, t[j], v);
+				if (usedd && t[64 + j] != v)
+					SERR("batch %ld DMA copy of slot %d: 0x%08x, want 0x%08x", batches, j, t[64 + j], v);
 			}
 			for (int x = 0; x < 2; x++) {
 				uint64 got = uf[2 * x] | (uint64)uf[2 * x + 1] << 32;
@@ -3451,10 +4247,10 @@ soak_wait(void* arg)
 }
 
 static int
-cmd_soak(long seconds, int nclients, int depth)
+cmd_soak(long seconds, int nclients, int depth, bool dma)
 {
 	if (seconds < 1 || nclients < 1 || nclients > 32 || depth < 1 || depth > 64) {
-		fprintf(stderr, "soak <seconds> [clients 1-32 [depth 1-64]]\n");
+		fprintf(stderr, "soak <seconds> [clients 1-32 [depth 1-64 [dma 0|1]]]\n");
 		return 2;
 	}
 	struct leak l0, l1;
@@ -3464,12 +4260,13 @@ cmd_soak(long seconds, int nclients, int depth)
 	int ms0 = 0, ms1 = 0;
 	bool got = leak_get(&l0) && survey(&off, 1, &gcvm0) && refused(&rf0, &kb0) && reset_stats(&rs0, &rf0s, &ms0);
 	long tag = (long)getpid();
-	printf("soak: %d clients x depth %d for %ld s (tag %ld); baseline: clients %d, BOs %d, heap pages %u, fences %d,"
+	bigtime_t cpu0 = sched_cpu();
+	printf("soak: %d clients x depth %d%s for %ld s (tag %ld); baseline: clients %d, BOs %d, heap pages %u, fences %d,"
 		" page tables %u, VMIDs bound %u, jobs retired %u, VM faults %d, GCVM_L2_PROTECTION_FAULT_STATUS 0x%08x,"
-		" kernel areas %ld\n", nclients, depth, seconds, tag, l0.s.clients, l0.s.bos, l0.s.used, l0.s.alive, l0.tables,
+		" kernel areas %ld\n", nclients, depth, dma ? " + a DMA copy per batch" : "", seconds, tag, l0.s.clients, l0.s.bos, l0.s.used, l0.s.alive, l0.tables,
 		l0.bound, l0.j.retired, l0.faults, gcvm0, l0.areas);
 	fflush(stdout);
-	char ix[8], nn[8], sec[24], dp[8], tg[24];
+	char ix[8], nn[8], sec[24], dp[8], tg[24], dm[2] = { dma ? '1' : '0', 0 };
 	struct soakw w[32];
 	pthread_t th[32];
 	extern char** environ;
@@ -3480,8 +4277,8 @@ cmd_soak(long seconds, int nclients, int depth)
 	bigtime_t t0 = system_time();
 	for (int i = 0; i < nclients; i++) {
 		snprintf(ix, sizeof(ix), "%d", i);
-		const char* args[] = { sSelf, "soak-child", ix, nn, sec, dp, tg, sNode, NULL };
-		w[i].t = load_image(8, args, (const char**)environ);
+		const char* args[] = { sSelf, "soak-child", ix, nn, sec, dp, tg, dm, sNode, NULL };
+		w[i].t = load_image(9, args, (const char**)environ);
 		if (w[i].t < 0) {
 			printf("FAIL load_image of child %d: %s\n", i, strerror(w[i].t));
 			return 1;
@@ -3489,6 +4286,17 @@ cmd_soak(long seconds, int nclients, int depth)
 		resume_thread(w[i].t);
 		th[i] = start(soak_wait, &w[i]);
 	}
+	/* step 10: the listarea/ps baseline once the children run and the kernel's caches have warmed (a first soak
+	 * after boot grows the kernel areas by a few dozen in its first seconds); the end is compared with it */
+	snooze((seconds < 120 ? seconds / 4 : 30) * 1000000ll);
+	struct leak ls;
+	int32 tc = 0;
+	team_info tm;
+	ls.areas = kernel_count(false);
+	ls.sems = kernel_count(true);
+	ls.teams = 0;
+	while (get_next_team_info(&tc, &tm) == B_OK)
+		ls.teams++;
 	/* progress every 60 s until every child exited */
 	for (int done = 0; !done; ) {
 		for (int s = 0; s < 60 && !done; s++) {
@@ -3541,6 +4349,7 @@ cmd_soak(long seconds, int nclients, int depth)
 		unlink(p);
 	}
 	snooze(100000);	/* the last frees */
+	bigtime_t cpu1 = sched_cpu();
 	got &= leak_get(&l1) && survey(&off, 1, &gcvm1) && refused(&rf1, &kb1) && reset_stats(&rs1, &rf1s, &ms1);
 	long long dt = (system_time() - t0) / 1000000;
 	unsigned hangs = l1.j.timeouts - l0.j.timeouts;
@@ -3563,10 +4372,17 @@ cmd_soak(long seconds, int nclients, int depth)
 		l1.j.cancelled - l0.j.cancelled, lost);
 	check(got && l1.faults == l0.faults && gcvm1 == 0, "no GCVM fault: VM faults %d -> %d,"
 		" GCVM_L2_PROTECTION_FAULT_STATUS 0x%08x", l0.faults, l1.faults, gcvm1);
+	struct dstats ds;
+	check(!dma || (dma_stats(&ds) && strcmp(ds.state, "ok") == 0), "engine DMA %s", dma ? ds.state : "not used");
 	leak_check("soak", &l0, &l1);
-	check(l1.areas == l0.areas && l1.sems == l0.sems && l1.teams == l0.teams, "listarea/ps stable: kernel areas %ld"
-		" -> %ld, kernel semaphores %ld -> %ld, teams %ld -> %ld", l0.areas, l1.areas, l0.sems, l1.sems, l0.teams,
-		l1.teams);
+	printf("     gpu3d scheduler thread: %lld ms CPU over %lld s (%.1f%% of one core)\n", (long long)(cpu1 - cpu0) / 1000, dt,
+		dt > 0 ? (cpu1 - cpu0) / (10000.0 * dt) : 0.0);
+	/* a leak grows these. Kernel areas (threads' kernel stacks not counted) and semaphores against the settled
+	 * baseline, teams against the one before the children (they have exited); a count that went down (a team
+	 * that ended, a transient object) is not a leak (step 10: the strict equality false-FAILed both ways) */
+	check(l1.areas <= ls.areas && l1.sems <= ls.sems && l1.teams <= l0.teams, "listarea/ps: no growth over the run:"
+		" kernel areas %ld (before the children %ld) -> %ld, kernel semaphores %ld (%ld) -> %ld, teams %ld (%ld) -> %ld",
+		ls.areas, l0.areas, l1.areas, ls.sems, l0.sems, l1.sems, ls.teams, l0.teams, l1.teams);
 	printf("soak: %s\n", sBad == 0 ? "PASS" : "FAIL");
 	return sBad != 0;
 }
@@ -3577,21 +4393,25 @@ main(int argc, char** argv)
 	if (argc < 2) {
 		fprintf(stderr, "usage: %s info|cycles <n>|neg|hold <s>|fence|bo|bo-neg|vm|vm-iso|vm-fault|vm-neg|hostile [case]"
 			"|hostile-submit [case]|submit|submit-neg|submit-loop <n>|hang-matrix <n>|hang-kill|bank-carry|ctx|wait-idle"
-			"|cap-map [node]\n"
-			"       %s soak <seconds> [clients [depth]]\n", argv[0], argv[0]);
+			"|cap-map|dma|dma-xeng <n>|dma-neg|dma-hang <n>|dma-inject|dma-hostile [case] [node]\n"
+			"       %s soak <seconds> [clients [depth [dma 0|1]]]\n"
+			"       %s sched-cpu <seconds>\n", argv[0], argv[0], argv[0]);
 		return 2;
 	}
 	if (realpath(argv[0], sSelf) == NULL)
 		strlcpy(sSelf, argv[0], sizeof(sSelf));
 	if (strcmp(argv[1], "soak") == 0)	/* numbers only: the first node */
 		return argc < 3 || !find_node(NULL) ? 2 : cmd_soak(atol(argv[2]), argc > 3 ? atoi(argv[3]) : 8,
-			argc > 4 ? atoi(argv[4]) : 8);
-	if (strcmp(argv[1], "soak-child") == 0)	/* idx clients seconds depth tag node */
-		return argc < 8 || !find_node(argv[7]) ? 2 : cmd_soak_child(atoi(argv[2]), atoi(argv[3]), atol(argv[4]),
-			atoi(argv[5]), atol(argv[6]));
-	bool hostile = strcmp(argv[1], "hostile") == 0 || strcmp(argv[1], "hostile-submit") == 0;
+			argc > 4 ? atoi(argv[4]) : 8, argc > 5 ? atoi(argv[5]) != 0 : true);
+	if (strcmp(argv[1], "soak-child") == 0)	/* idx clients seconds depth tag dma node */
+		return argc < 9 || !find_node(argv[8]) ? 2 : cmd_soak_child(atoi(argv[2]), atoi(argv[3]), atol(argv[4]),
+			atoi(argv[5]), atol(argv[6]), atoi(argv[7]) != 0);
+	if (strcmp(argv[1], "sched-cpu") == 0)	/* no node needed */
+		return argc < 3 ? 2 : cmd_sched_cpu(atol(argv[2]));
+	bool hostile = strcmp(argv[1], "hostile") == 0 || strcmp(argv[1], "hostile-submit") == 0
+		|| strcmp(argv[1], "dma-hostile") == 0;
 	int num = strcmp(argv[1], "cycles") == 0 || strcmp(argv[1], "hold") == 0 || strcmp(argv[1], "submit-loop") == 0
-		|| strcmp(argv[1], "hang-matrix") == 0 ? 1
+		|| strcmp(argv[1], "hang-matrix") == 0 || strcmp(argv[1], "dma-xeng") == 0 || strcmp(argv[1], "dma-hang") == 0 ? 1
 		: strcmp(argv[1], "bo-child") == 0 ? 2 : hostile && argc > 2 && argv[2][0] != '/' ? 1 : 0;
 	if (argc < 2 + num || !find_node(argc > 2 + num ? argv[2 + num] : NULL))
 		return 2;
@@ -3639,6 +4459,18 @@ main(int argc, char** argv)
 		return cmd_cap_map();
 	if (strcmp(argv[1], "hang-child") == 0)
 		return cmd_hang_child();
+	if (strcmp(argv[1], "dma") == 0)
+		return cmd_dma();
+	if (strcmp(argv[1], "dma-xeng") == 0)
+		return cmd_dma_xeng(atol(argv[2]));
+	if (strcmp(argv[1], "dma-neg") == 0)
+		return cmd_dma_neg();
+	if (strcmp(argv[1], "dma-hang") == 0)
+		return cmd_dma_hang(atol(argv[2]));
+	if (strcmp(argv[1], "dma-inject") == 0)
+		return cmd_dma_inject();
+	if (strcmp(argv[1], "dma-hostile") == 0)
+		return cmd_dma_hostile(num != 0 ? argv[2] : NULL);
 	if (hostile) {
 		sHostileSubmit = argv[1][7] == '-';
 		return cmd_hostile(num != 0 ? argv[2] : NULL);

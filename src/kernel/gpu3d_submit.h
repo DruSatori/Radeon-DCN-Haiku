@@ -2,7 +2,7 @@
  * Copyright 2026 Druware. Distributed under the terms of the MIT License.
  *
  * Phase 3.4 step 7 (docs/3D-KERNEL-INTERFACE.md 3.3 "Submit", 4.1, 7.4): the GPU3D_SUBMIT validator for
- * engine GFX ring 0, portable C (gpu3d_dev.c; the host self-test drives every 7.4 row through it).
+ * engine GFX ring 0 (step 10: and DMA ring 0, its IBs 256-byte aligned), portable C (gpu3d_dev.c; the host self-test drives every 7.4 row through it).
  * Two phases, all before any job exists, no side effect on failure:
  *   g3s_copy     the header's static fields and the copy-in of the four arrays and the chunk payloads
  *                (rows 1-5 as far as they need no object, row 6-8 flags); no lock needed
@@ -25,6 +25,7 @@
 #define G3S_MAX_BOS	256		/* gpu3d_info.max_bos */
 #define G3S_MAX_POINTS	256		/* waits, and signals, per SUBMIT (gpu3d_info.max_sync_points) */
 #define G3S_IB_ALIGN	32		/* HW_IP_INFO ib_start_alignment of GFX (amdgpu_kms.c) */
+#define G3S_DMA_IB_ALIGN 256		/* step 10: of DMA (amdgpu_kms.c:497); IB_SIZE is 20 bits there too */
 #define G3S_IB_MAX	(0xfffffu * 4)	/* INDIRECT_BUFFER IB_SIZE: 20 bits of dwords */
 #define G3S_IB_FLAGS	(GPU3D_AMDGPU_IB_FLAG_TC_WB_NOT_INVALIDATE | GPU3D_AMDGPU_IB_FLAG_EMIT_MEM_SYNC)
 
@@ -37,11 +38,12 @@ struct g3s_ops {
 };
 
 struct g3s_env {
-	bool dead;		/* 3D disabled or the ring hung: B_NOT_ALLOWED */
-	bool gfx_up;		/* the gfx ring is live (else B_UNSUPPORTED) */
+	bool dead;		/* 3D disabled, or the request's engine dead: B_NOT_ALLOWED */
+	bool up;		/* the request's engine's ring is live (else B_UNSUPPORTED) */
 	bool lost;		/* the context is lost: B_CANCELED */
 	const struct gpu3d_vm* vm;
 	bool no_ctx;		/* the context handle names no live context of the client: B_BAD_VALUE */
+	bool dma_off;		/* step 10: engine DMA not offered to clients (setting gpu3d_user_dma false) */
 };
 
 struct g3s_req {

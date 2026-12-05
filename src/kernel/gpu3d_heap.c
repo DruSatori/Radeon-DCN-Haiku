@@ -77,3 +77,36 @@ gpu3d_heap_free(struct gpu3d_heap* h, uint32 first, uint32 n)
 	h->used -= n;
 	return true;
 }
+
+bool
+g3_charge_get(struct g3_charge** list, const void* owner, uint64 size, uint64* used, uint64 cap)
+{
+	struct g3_charge* k = *list;
+	while (k != NULL && k->owner != owner)
+		k = k->next;
+	if (k == NULL) {
+		if (*used + size < *used || *used + size > cap || (k = malloc(sizeof(*k))) == NULL)
+			return false;
+		*k = (struct g3_charge){ *list, owner, 0 };
+		*list = k;
+		*used += size;
+	}
+	k->n++;
+	return true;
+}
+
+void
+g3_charge_put(struct g3_charge** list, const void* owner, uint64 size, uint64* used)
+{
+	struct g3_charge** p = list;
+	while (*p != NULL && (*p)->owner != owner)
+		p = &(*p)->next;
+	if (*p == NULL)
+		return;
+	if (--(*p)->n == 0) {
+		struct g3_charge* k = *p;
+		*p = k->next;
+		free(k);
+		*used -= size;
+	}
+}

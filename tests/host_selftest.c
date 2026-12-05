@@ -2303,6 +2303,30 @@ gpu3d_heap_cases(void)
 	gpu3d_heap_fini(&h);
 	check(ok, "gpu3d heap: contiguous first fit (a freed hole is reused by a run that fits, a bigger run goes"
 		" past it), alignment honoured, no run -> -1, size 0 and a non-power-of-two alignment refused");
+	/* K2: the client cap counts every BO the client keeps alive. Cap 10 pages, 4-page BOs: map-then-close
+	 * (the handle goes, the mapping stays) must not free the charge; the third BO is refused */
+	{
+		struct g3_charge* bo[3] = { NULL, NULL, NULL };
+		int cl, other;
+		uint64 used = 0, used2 = 0, cap = 10;
+		bool k = g3_charge_get(&bo[0], &cl, 4, &used, cap)	/* handle */
+			&& g3_charge_get(&bo[0], &cl, 4, &used, UINT64_MAX) && used == 4;	/* VM mapping: no new charge */
+		g3_charge_put(&bo[0], &cl, 4, &used);	/* BO_CLOSE: the mapping keeps it */
+		k &= used == 4 && g3_charge_get(&bo[1], &cl, 4, &used, cap) && g3_charge_get(&bo[1], &cl, 4, &used,
+			UINT64_MAX);
+		g3_charge_put(&bo[1], &cl, 4, &used);
+		k &= used == 8 && !g3_charge_get(&bo[2], &cl, 4, &used, cap) && bo[2] == NULL && used == 8;
+		k &= g3_charge_get(&bo[0], &other, 4, &used2, cap) && used2 == 4;	/* an importer pays too */
+		g3_charge_put(&bo[0], &other, 4, &used2);
+		g3_charge_put(&bo[0], &cl, 4, &used);	/* the mapping goes: the charge returns */
+		g3_charge_put(&bo[0], &cl, 4, &used);	/* no charge left: no-op */
+		k &= used == 4 && used2 == 0 && bo[0] == NULL && g3_charge_get(&bo[2], &cl, 4, &used, cap) && used == 8;
+		g3_charge_put(&bo[1], &cl, 4, &used);
+		g3_charge_put(&bo[2], &cl, 4, &used);
+		k &= used == 0 && bo[1] == NULL && bo[2] == NULL;
+		check(k, "gpu3d client caps (K2): a mapped BO stays charged after its handle closed, map-then-close"
+			" past the cap is refused, the charge returns with the last reference, an importer is charged too");
+	}
 	uint32 p[256];
 	ok = true;
 	for (uint64 w = 0x900; w < 0x900 + 512; w += 37) {
@@ -2700,7 +2724,10 @@ gpu3d_submit_cases(void)
 	SU_CASE(1, "engine COMPUTE", u->s.engine = GPU3D_ENGINE_COMPUTE, B_UNSUPPORTED);
 	SU_CASE(1, "engine DMA", u->s.engine = GPU3D_ENGINE_DMA, B_UNSUPPORTED);
 	SU_CASE(1, "engine 7", u->s.engine = 7, B_BAD_VALUE);
-	SU_CASE(1, "context 1 (not the client's)", u->s.context = 1, B_BAD_VALUE);
+	e.no_ctx = true;
+	SU_CASE(1, "context 1 (not a live context of the client)", u->s.context = 1, B_BAD_VALUE);
+	e.no_ctx = false;
+	SU_CASE(1, "context 3 (a live context of the client)", u->s.context = 3, B_OK);
 	e.dead = true;
 	SU_CASE(1, "3D dead / ring hung", (void)0, B_NOT_ALLOWED);
 	e.dead = false;
@@ -2782,8 +2809,11 @@ gpu3d_submit_cases(void)
 		u->w[0].point = 6, u->w[0].flags = GPU3D_SYNC_WAIT_FOR_SUBMIT), B_BAD_VALUE);
 	SU_CASE(8, "binary waited and signalled", (u->w[0].fence = 4, u->w[0].point = 0, u->g[1].fence = 4),
 		B_BAD_VALUE);
-	/* row 9: the default context only (CONTEXT_CREATE is B_UNSUPPORTED) */
-	SU_CASE(9, "context 5", u->s.context = 5, B_BAD_VALUE);
+	/* row 9 / row 1: a context handle the client does not have (step 8: no_ctx from the driver), a
+	 * negative one (refused by g3s_copy, whatever the driver says) */
+	e.no_ctx = true;
+	SU_CASE(9, "context 5 (destroyed)", u->s.context = 5, B_BAD_VALUE);
+	e.no_ctx = false;
 	SU_CASE(9, "context -1", u->s.context = -1, B_BAD_VALUE);
 #undef SU_CASE
 	char what[700];

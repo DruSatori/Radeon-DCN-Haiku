@@ -26,4 +26,21 @@ int64 gpu3d_heap_alloc(struct gpu3d_heap* h, uint32 n, uint32 align);
 /* false (and nothing freed) unless [first, first + n) is wholly allocated */
 bool gpu3d_heap_free(struct gpu3d_heap* h, uint32 first, uint32 n);
 
+/*
+ * Step 8, review K2: per-client byte caps over every reference a client keeps on a BO (handle, VM mapping,
+ * unfinished job, deferred release), not over handles only: a mapping or a job keeps a BO alive after
+ * BO_CLOSE. Each object carries a list of (owner, references); an owner's first reference charges size to
+ * *used, its last one returns it. Under the caller's lock.
+ */
+struct g3_charge {
+	struct g3_charge* next;
+	const void* owner;
+	int32 n;
+};
+/* one more reference of owner: a first one is refused when *used + size > cap (UINT64_MAX: no cap) or
+ * without memory (false) */
+bool g3_charge_get(struct g3_charge** list, const void* owner, uint64 size, uint64* used, uint64 cap);
+/* one reference of owner less; the last returns the charge. An owner without a charge: no-op */
+void g3_charge_put(struct g3_charge** list, const void* owner, uint64 size, uint64* used);
+
 #endif	/* RDCN_GPU3D_HEAP_H */

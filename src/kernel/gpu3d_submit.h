@@ -9,8 +9,9 @@
  *   g3s_resolve  rows 1 and 4-8 against the client's objects: the 3D state and the context, the IBs
  *                against the VM's executable mappings, the user-fence BO, the BO list (deduplicated),
  *                the wait and signal points; called with the client's bo_lock and the gpu3d lock held
- * Row 9 (priority): only the default context exists (CONTEXT_CREATE is B_UNSUPPORTED), so any other
- * context handle is B_BAD_VALUE. Row 10 (job limits) is the caller's (the queue lives there).
+ * Row 1's context: a negative handle is refused here, whether the handle names a live context of the
+ * client is the caller's (step 8: g3s_env.no_ctx). Row 9 (priority): CONTEXT_CREATE grants LOW or
+ * NORMAL only, so no job can ask for more. Row 10 (job limits) is the caller's (the queue lives there).
  */
 #ifndef RDCN_GPU3D_SUBMIT_H
 #define RDCN_GPU3D_SUBMIT_H
@@ -38,8 +39,9 @@ struct g3s_ops {
 struct g3s_env {
 	bool dead;		/* 3D disabled or the ring hung: B_NOT_ALLOWED */
 	bool gfx_up;		/* the gfx ring is live (else B_UNSUPPORTED) */
-	bool lost;		/* the default context is lost: B_CANCELED */
+	bool lost;		/* the context is lost: B_CANCELED */
 	const struct gpu3d_vm* vm;
+	bool no_ctx;		/* the context handle names no live context of the client: B_BAD_VALUE */
 };
 
 struct g3s_req {

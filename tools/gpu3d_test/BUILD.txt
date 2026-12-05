@@ -5,9 +5,10 @@ submit* and hang also write the dev commands gpu3d, gpu3d-fence, gpu3d-bo, gpu3d
   gcc -O2 -Wall -Iinclude -o gpu3d_test tools/gpu3d_test/gpu3d_test.c
   ./gpu3d_test info | cycles <n> | neg | hold <s> | fence | bo | bo-neg | vm | vm-iso | vm-fault | vm-neg
                | hostile [N|N+|chain|wait] | hostile-submit [...] | submit | submit-neg | submit-loop <n>
-               | hang | bank-carry [node]
+               | hang | bank-carry | ctx | wait-idle | cap-map [node]
+  ./gpu3d_test soak <seconds> [clients [depth]]   (step 8 exit test; children are soak-child teams)
 hostile* read registers back with gfx_survey -r, which must sit next to gpu3d_test (tools/gfx_survey).
 A hostile case that hangs the ring (a privileged register write stops the CP) and hang leave the gfx
 ring hung until a reboot.
-(bo-child <token> <domain> and hang-child are the second teams bo and hang start with load_image.)
+(bo-child <token> <domain>, hang-child and soak-child are the second teams bo and hang start with load_image.)
 Exit status: 0 = every check passed, 1 = a check failed, 2 = usage or no node.

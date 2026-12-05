@@ -145,8 +145,8 @@ _Static_assert(sizeof(struct gpu3d_context_create) == 16 && sizeof(struct gpu3d_
 struct gpu3d_bo_create {
 	uint64	size;			/* in: bytes; out: rounded up to the page size */
 	uint64	alignment;		/* in: power of two >= page size, or 0 */
-	uint32	domains;		/* in: acceptable GPU3D_DOMAIN_*, preferred first bit set lowest;
-					 * out: the single domain it was placed in */
+	uint32	domains;		/* in: acceptable GPU3D_DOMAIN_* (amdgpu tries DEVICE first, then SYSTEM;
+					 * the bit order is not a preference); out: the single domain it was placed in */
 	uint32	flags;			/* in: GPU3D_BO_* | driver bits */
 	int32	handle;			/* out */
 	area_id	area;			/* out: CPU mapping in the caller's team, or -1 */

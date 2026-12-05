@@ -31,6 +31,11 @@
  *   submit-loop <n>  step 7: n jobs through SUBMIT (100000 for the exit test)
  *   bank-carry    step 7, U1: a user IB's SH_MEM_CONFIG/BASES writes land in its VMID's bank; the next
  *                 client given that VMID finds the driver's values again (the restore IB of every job)
+ *   ctx           step 8: CONTEXT_CREATE/DESTROY/QUERY_STATE/GET_FENCE, chains between two contexts and two
+ *                 clients, a destroyed context's queued job, the state after a VM fault
+ *   wait-idle     step 8: BO_WAIT_IDLE on listed, user-fence, unlisted and VM_ALWAYS_VALID BOs, timeouts
+ *   cap-map       step 8 (review K2): the per-client cap counts BOs a mapping keeps alive after BO_CLOSE
+ *   soak <s> [clients [depth]]  step 8 exit test: clients teams (default 8) for s seconds (see cmd_soak)
  *   hang          step 7: a child team's infinite WAIT_REG_MEM times out (LOST), the child exits, its
  *                 client stays a zombie holding VMID, tables and BOs; a new client gets other ones;
  *                 the ring refuses jobs (reboot afterwards)
@@ -207,8 +212,9 @@ cmd_neg(void)
 		B_BAD_ADDRESS);
 	expect("CLIENT_INIT (client 1)", init(fd, &id1), B_OK);
 	expect("CLIENT_INIT again", init(fd, &id2), B_NOT_ALLOWED);
-	expect("CONTEXT_CREATE after CLIENT_INIT (not in step 2)", io(fd, GPU3D_CONTEXT_CREATE, &cc,
-		sizeof(cc)), B_UNSUPPORTED);
+	expect("CONTEXT_CREATE after CLIENT_INIT (step 8)", io(fd, GPU3D_CONTEXT_CREATE, &cc, sizeof(cc)), B_OK);
+	expect("AMDGPU_INFO after CLIENT_INIT (not implemented yet)", io(fd, GPU3D_AMDGPU_INFO, &i, sizeof(i)),
+		B_UNSUPPORTED);
 	expect("second file: CONTEXT_CREATE before its CLIENT_INIT", io(fd2, GPU3D_CONTEXT_CREATE, &cc,
 		sizeof(cc)), B_NO_INIT);
 	expect("CLIENT_INIT (client 2, same team)", init(fd2, &id2), B_OK);
@@ -2566,14 +2572,803 @@ cmd_bank_carry(void)
 	return sBad != 0;
 }
 
+/* ---- step 8: contexts, BO_WAIT_IDLE, caps, the soak ---- */
+
+static status_t
+ctx_new(int fd, uint32 prio, int32* h)
+{
+	struct gpu3d_context_create a = { 0, prio, 0, 0 };
+	status_t st = io(fd, GPU3D_CONTEXT_CREATE, &a, sizeof(a));
+	*h = st == B_OK ? a.handle : -1;
+	return st;
+}
+
+static status_t
+ctx_del(int fd, int32 h)
+{
+	struct gpu3d_context_destroy a = { h, 0 };
+	return io(fd, GPU3D_CONTEXT_DESTROY, &a, sizeof(a));
+}
+
+static status_t
+ctx_state(int fd, int32 h, struct gpu3d_context_query_state* q)
+{
+	memset(q, 0, sizeof(*q));
+	q->context = h;
+	return io(fd, GPU3D_CONTEXT_QUERY_STATE, q, sizeof(*q));
+}
+
+static status_t
+ctx_fence(int fd, int32 h, uint32 engine, uint32 ring, int32* f, uint64* last)
+{
+	struct gpu3d_context_get_fence a = { h, engine, ring, 0, 0, 0 };
+	status_t st = io(fd, GPU3D_CONTEXT_GET_FENCE, &a, sizeof(a));
+	*f = a.fence;
+	if (last != NULL)
+		*last = a.last_point;
+	return st;
+}
+
+static status_t
+wait_idle(int fd, int32 h, uint32 flags, int64 abs, uint32* busy)
+{
+	struct gpu3d_bo_wait_idle a = { h, flags, abs, 7, 0 };
+	status_t st = io(fd, GPU3D_BO_WAIT_IDLE, &a, sizeof(a));
+	if (busy != NULL)
+		*busy = a.busy;
+	return st;
+}
+
+static int32
+fexport(int fd, int32 h, uint64* tok)
+{
+	struct gpu3d_fence_export a = { h, 0, 0 };
+	status_t st = io(fd, GPU3D_FENCE_EXPORT, &a, sizeof(a));
+	*tok = a.share_id;
+	return st;
+}
+
+static int32
+fimport(int fd, uint64 tok)
+{
+	struct gpu3d_fence_import a = { tok, 0, 0 };
+	return io(fd, GPU3D_FENCE_IMPORT, &a, sizeof(a)) == B_OK ? a.handle : 0;
+}
+
+/* the emissions the scheduler had refused (ring full, kernel-job slots), from the gpu3d line */
+static bool
+refused(unsigned* rf, unsigned* kb)
+{
+	char l[800];
+	const char* p;
+	for (int i = 0; i < 5; i++)	/* as leak_get */
+		if (dev_cmd("gpu3d") == B_OK && report_line("gpu3d: clients", l, sizeof(l))
+			&& (p = strstr(l, "emissions refused: ring full ")) != NULL
+			&& sscanf(p, "emissions refused: ring full %u, kernel-job slots %u", rf, kb) == 2)
+			return true;
+	return false;
+}
+
+/* the leak counters of the gpu3d line plus the kernel team's areas, semaphores, threads and the team count */
+struct leak {
+	struct stats s;
+	struct jstats j;
+	unsigned tables, bound;
+	int faults;
+	long areas, sems, threads, teams;
+};
+
+static bool
+leak_get(struct leak* l)
+{
+	int32 cookie = 0;
+	thread_info ti;
+	team_info tm;
+	l->threads = l->teams = 0;
+	while (get_next_thread_info(B_SYSTEM_TEAM, &cookie, &ti) == B_OK)
+		l->threads++;
+	cookie = 0;
+	while (get_next_team_info(&cookie, &tm) == B_OK)
+		l->teams++;
+	l->areas = kernel_count(false);
+	l->sems = kernel_count(true);
+	/* a concurrent "clear" of the report (the soak's modeset loop) can drop a line between the command
+	 * and its read: try again */
+	for (int i = 0; i < 5; i++)
+		if (stats(&l->s) && vm_stats(&l->tables, &l->bound, &l->faults) && job_stats(&l->j))
+			return true;
+	return false;
+}
+
+/* the driver's objects back at the baseline (clients, fences, BOs, heap, GTT, page tables, VMIDs, zombies) */
+static void
+leak_check(const char* what, const struct leak* a, const struct leak* b)
+{
+	check(b->s.clients == a->s.clients && b->s.alive == a->s.alive && b->s.bos == a->s.bos && b->s.used == a->s.used
+		&& b->s.gtt == a->s.gtt && b->tables == a->tables && b->bound == a->bound && b->j.zombies == 0
+		&& b->j.queued == 0 && b->j.emitted == 0, "%s: no leak: clients %d -> %d, fence objects %d -> %d, BOs %d -> %d,"
+		" heap pages %u -> %u, GTT %llu -> %llu, page tables %u -> %u, VMIDs bound %u -> %u, zombies %u, queued %u,"
+		" emitted %u", what, a->s.clients, b->s.clients, a->s.alive, b->s.alive, a->s.bos, b->s.bos, a->s.used,
+		b->s.used, a->s.gtt, b->s.gtt, a->tables, b->tables, a->bound, b->bound, b->j.zombies, b->j.queued,
+		b->j.emitted);
+	printf("     kernel areas %ld -> %ld, kernel semaphores %ld -> %ld, kernel threads %ld -> %ld, teams %ld -> %ld\n",
+		a->areas, b->areas, a->sems, b->sems, a->threads, b->threads, a->teams, b->teams);
+}
+
+/* sub_init on a context */
+static void
+sub_ctx(struct sub* u, int32 ctx, uint64 va, uint32 n, const int32* bo, uint32 nbo)
+{
+	sub_init(u, va, n, bo, nbo);
+	u->s.context = ctx;
+}
+
+/*
+ * ctx: CONTEXT_* (spec 3.2-3.3) and the signal/wait chains of step 8: two contexts of one client (a job
+ * waiting on the other context's queue timeline; a 200-round ping-pong submitted up front), two clients
+ * (exported timelines, a shared BO, 100 rounds), a destroyed context whose queued job still runs, the
+ * state after a VM fault, no leak.
+ */
+static int
+cmd_ctx(void)
+{
+	struct leak l0, l1;
+	bool got = leak_get(&l0);
+	struct sc s;
+	if (!sc_open(&s)) {
+		printf("FAIL open/CLIENT_INIT/BO/VA_OP\n");
+		return 1;
+	}
+	int fd = s.c.fd;
+	struct gpu3d_info inf;
+	io(fd, GPU3D_GET_INFO, &inf, sizeof(inf));
+	check((inf.features & GPU3D_FEAT_MULTI_CONTEXT) != 0, "GET_INFO: FEAT_MULTI_CONTEXT");
+	/* CONTEXT_CREATE / DESTROY validation and the per-client limit (16 with the default) */
+	struct gpu3d_context_create cc = { 1, 1, 0, 0 };
+	expect("CONTEXT_CREATE flags 1", io(fd, GPU3D_CONTEXT_CREATE, &cc, sizeof(cc)), B_BAD_VALUE);
+	cc = (struct gpu3d_context_create){ 0, 1, 0, 1 };
+	expect("CONTEXT_CREATE reserved 1", io(fd, GPU3D_CONTEXT_CREATE, &cc, sizeof(cc)), B_BAD_VALUE);
+	expect("CONTEXT_CREATE length 8", io(fd, GPU3D_CONTEXT_CREATE, &cc, 8), B_BAD_VALUE);
+	int32 a, b, h;
+	expect("CONTEXT_CREATE priority 4", ctx_new(fd, 4, &h), B_BAD_VALUE);
+	expect("CONTEXT_CREATE priority HIGH (privileged)", ctx_new(fd, GPU3D_PRIORITY_HIGH, &h), B_NOT_ALLOWED);
+	expect("CONTEXT_CREATE priority REALTIME (privileged)", ctx_new(fd, GPU3D_PRIORITY_REALTIME, &h), B_NOT_ALLOWED);
+	expect("CONTEXT_CREATE priority LOW", ctx_new(fd, GPU3D_PRIORITY_LOW, &a), B_OK);
+	expect("CONTEXT_CREATE priority NORMAL", ctx_new(fd, GPU3D_PRIORITY_NORMAL, &b), B_OK);
+	int32 more[16];
+	int k = 0;
+	status_t st = B_OK;
+	while (k < 16 && (st = ctx_new(fd, 1, &more[k])) == B_OK)
+		k++;
+	check(a > 0 && b > 0 && a != b && k == 13 && st == B_NO_MEMORY, "contexts %d and %d; 13 more, the 17th is"
+		" B_NO_MEMORY (16 per client with the default): %d, %s", a, b, k, strerror(st));
+	for (int i = 0; i < k; i++)
+		ctx_del(fd, more[i]);
+	expect("CONTEXT_DESTROY of the default context", ctx_del(fd, GPU3D_CONTEXT_DEFAULT), B_BAD_VALUE);
+	expect("CONTEXT_DESTROY 99", ctx_del(fd, 99), B_BAD_VALUE);
+	expect("CONTEXT_DESTROY of a destroyed context", ctx_del(fd, more[0]), B_BAD_VALUE);
+	struct gpu3d_context_destroy cd = { a, 1 };
+	expect("CONTEXT_DESTROY reserved 1", io(fd, GPU3D_CONTEXT_DESTROY, &cd, sizeof(cd)), B_BAD_VALUE);
+	/* QUERY_STATE, GET_FENCE */
+	struct gpu3d_context_query_state q;
+	st = ctx_state(fd, a, &q);
+	check(st == B_OK && q.flags == 0 && q.reset_count == 0 && q.fault_address == 0, "CONTEXT_QUERY_STATE of a"
+		" new context: flags 0x%x, reset_count %u (%s)", q.flags, q.reset_count, strerror(st));
+	expect("CONTEXT_QUERY_STATE 99", ctx_state(fd, 99, &q), B_BAD_VALUE);
+	memset(&q, 0, sizeof(q));
+	q.context = a;
+	q.reserved2 = 1;
+	expect("CONTEXT_QUERY_STATE reserved2 1", io(fd, GPU3D_CONTEXT_QUERY_STATE, &q, sizeof(q)), B_BAD_VALUE);
+	int32 fa, fb, f2;
+	uint64 last = 9;
+	st = ctx_fence(fd, a, GPU3D_ENGINE_GFX, 0, &fa, &last);
+	status_t st2 = ctx_fence(fd, a, GPU3D_ENGINE_GFX, 0, &f2, NULL);
+	check(st == B_OK && st2 == B_OK && fa > 0 && f2 == fa && last == 0, "CONTEXT_GET_FENCE: context %d's queue"
+		" timeline is fence %d (again: %d), last point %llu", a, fa, f2, (unsigned long long)last);
+	ctx_fence(fd, b, GPU3D_ENGINE_GFX, 0, &fb, NULL);
+	expect("CONTEXT_GET_FENCE engine DMA (not up)", ctx_fence(fd, a, GPU3D_ENGINE_DMA, 0, &h, NULL), B_UNSUPPORTED);
+	expect("CONTEXT_GET_FENCE engine 9", ctx_fence(fd, a, 9, 0, &h, NULL), B_BAD_VALUE);
+	expect("CONTEXT_GET_FENCE ring 1", ctx_fence(fd, a, GPU3D_ENGINE_GFX, 1, &h, NULL), B_BAD_VALUE);
+	expect("CONTEXT_GET_FENCE of a destroyed context", ctx_fence(fd, more[0], GPU3D_ENGINE_GFX, 0, &h, NULL),
+		B_BAD_VALUE);
+	int32 bos[2] = { s.hib, s.ht };
+	const uint32 pat = 0x8c0de001;
+	uint32 n = ib_write(s.ib, SY, &pat, 1);
+	struct sub u;
+	sub_ctx(&u, more[0], SX, n, bos, 2);
+	expect("SUBMIT on a destroyed context", sub_go(fd, &u), B_BAD_VALUE);
+	sub_ctx(&u, 16, SX, n, bos, 2);
+	expect("SUBMIT on context 16", sub_go(fd, &u), B_BAD_VALUE);
+	/* two contexts: A copies word 0 to word 1 after B's point 1, B writes word 0 */
+	n = ib_copy(s.ib + 0x40 / 4, SY, SY + 4);
+	sub_ctx(&u, a, SX + 0x40, n, bos, 2);
+	sub_wait(&u, fb, 1, GPU3D_SYNC_WAIT_FOR_SUBMIT);
+	st = sub_go(fd, &u);
+	int32 qa = u.s.queue_fence;
+	uint64 pa = u.s.point;
+	snooze(100000);
+	status_t qs;
+	uint64 held = fquery(fd, fa, 0, &qs);
+	n = ib_write(s.ib + 0x80 / 4, SY, &pat, 1);
+	sub_ctx(&u, b, SX + 0x80, n, bos, 2);
+	st2 = sub_go(fd, &u);
+	status_t w = st == B_OK ? fwait(fd, fa, pa, 0, now_ns() + 1000000000ll) : st;
+	check(st == B_OK && st2 == B_OK && qa == fa && u.s.queue_fence == fb && held == 0 && w == B_OK && s.t[0] == pat
+		&& s.t[1] == pat, "two contexts: A's job waiting on B's queue timeline did not run for 100 ms (A at %llu),"
+		" ran after B's job: A copied 0x%08x (queue fences %d/%d = GET_FENCE)", (unsigned long long)held, s.t[1], qa,
+		u.s.queue_fence);
+	/* ping-pong, 200 rounds submitted up front: A_k writes k to word 2, waits B at k-1; B_k waits A at k and
+	 * copies word 2 to word 16 + k. Every copy holds its k only if each job ran after the one it waits for */
+	const int R = 200;
+	uint64 a0 = fquery(fd, fa, GPU3D_QUERY_LAST_QUEUED, &qs), b0 = fquery(fd, fb, GPU3D_QUERY_LAST_QUEUED, &qs);
+	long errs = 0;
+	for (int r = 1; r <= R; r++) {
+		uint32 v = (uint32)r;
+		uint32 off = 0x1000 + (uint32)r * 64;
+		n = ib_write(s.ib + off / 4, SY + 8, &v, 1);
+		sub_ctx(&u, a, SX + off, n, bos, 2);
+		if (r > 1)
+			sub_wait(&u, fb, b0 + r - 1, GPU3D_SYNC_WAIT_FOR_SUBMIT);
+		errs += sub_go(fd, &u) != B_OK;
+		n = ib_copy(s.ib + (off + 32) / 4, SY + 8, SY + 64 + 4 * r);
+		sub_ctx(&u, b, SX + off + 32, n, bos, 2);
+		sub_wait(&u, fa, a0 + r, GPU3D_SYNC_WAIT_FOR_SUBMIT);
+		errs += sub_go(fd, &u) != B_OK;
+	}
+	w = fwait(fd, fb, b0 + R, 0, now_ns() + 5000000000ll);
+	long wrong = 0;
+	for (int r = 1; r <= R; r++)
+		wrong += s.t[16 + r] != (uint32)r;
+	check(errs == 0 && w == B_OK && wrong == 0, "two contexts, %d ping-pong rounds submitted up front (each job"
+		" waits on the other context's previous point): every round saw its own value (wrong %ld, SUBMIT errors %ld,"
+		" final wait %s)", R, wrong, errs, strerror(w));
+	/* a destroyed context's queued job still runs; its slot is reused only after that */
+	int32 gate = fcreate(fd, GPU3D_FENCE_TIMELINE, 0), c3;
+	ctx_new(fd, 1, &c3);
+	const uint32 pat3 = 0x8c0de003;
+	n = ib_write(s.ib + 0x100 / 4, SY + 12, &pat3, 1);
+	sub_ctx(&u, c3, SX + 0x100, n, bos, 2);
+	sub_wait(&u, gate, 1, GPU3D_SYNC_WAIT_FOR_SUBMIT);
+	st = sub_go(fd, &u);
+	int32 q3 = u.s.queue_fence;
+	uint64 p3 = u.s.point;
+	status_t d = ctx_del(fd, c3);
+	int32 c4 = -1, c5 = -1;
+	status_t n4 = ctx_new(fd, 1, &c4);
+	bool before = s.t[3] == 0;
+	fsignal(fd, gate, 1);
+	w = fwait(fd, q3, p3, 0, now_ns() + 1000000000ll);
+	ctx_del(fd, c4);
+	ctx_new(fd, 1, &c5);
+	check(st == B_OK && d == B_OK && n4 == B_OK && c4 != c3 && before && w == B_OK && s.t[3] == pat3 && c5 == c3,
+		"CONTEXT_DESTROY with a queued job: the job ran after the gate (0x%08x), its queue point signalled; the slot"
+		" %d was not reused while it was unfinished (new %d), then was (%d)", s.t[3], c3, c4, c5);
+	ctx_del(fd, c5);
+	/* two clients: a shared BO at SY2 in both VMs, exported timelines; A_k writes k (signals ta@k, waits tb at
+	 * k-1), B_k waits ta@k and copies word 0 to word 1 + k (signals tb@k) */
+	struct sc s2;
+	if (!sc_open(&s2)) {
+		printf("FAIL second client\n");
+		return 1;
+	}
+	const uint64 SY2 = 0x280000000ull;
+	struct gpu3d_bo_create bc;
+	int32 hs = bo_new(fd, 4096, GPU3D_DOMAIN_SYSTEM, GPU3D_BO_SHAREABLE | GPU3D_BO_CPU_MAP, &bc);
+	volatile uint32* sh = (volatile uint32*)(addr_t)bc.address;
+	struct gpu3d_bo_export be = { hs, 0, 0, -1, 0, 0 };
+	io(fd, GPU3D_BO_EXPORT, &be, sizeof(be));
+	struct gpu3d_bo_import bi = { be.share_id, 0, 0, 0, 0, 0 };
+	io(s2.c.fd, GPU3D_BO_IMPORT, &bi, sizeof(bi));
+	int32 ta = fcreate(fd, GPU3D_FENCE_TIMELINE, 0), tb = fcreate(s2.c.fd, GPU3D_FENCE_TIMELINE, 0);
+	uint64 tok_a, tok_b;
+	fexport(fd, ta, &tok_a);
+	fexport(s2.c.fd, tb, &tok_b);
+	int32 ta2 = fimport(s2.c.fd, tok_a), tb1 = fimport(fd, tok_b);
+	bool setup = hs > 0 && sh != NULL && bi.handle > 0 && ta2 > 0 && tb1 > 0
+		&& va_op(fd, GPU3D_AMDGPU_VA_MAP, hs, SY2, 0, 4096, RW) == B_OK
+		&& va_op(s2.c.fd, GPU3D_AMDGPU_VA_MAP, bi.handle, SY2, 0, 4096, RW) == B_OK;
+	const int R2 = 100;
+	errs = 0;
+	int32 abos[3] = { s.hib, s.ht, hs }, bbos[3] = { s2.hib, s2.ht, bi.handle };
+	for (int r = 1; r <= R2 && setup; r++) {
+		uint32 v = (uint32)r, off = 0x4000 + (uint32)r * 32;
+		n = ib_write(s.ib + off / 4, SY2, &v, 1);
+		sub_init(&u, SX + off, n, abos, 3);
+		sub_signal(&u, ta, r);
+		if (r > 1)
+			sub_wait(&u, tb1, r - 1, GPU3D_SYNC_WAIT_FOR_SUBMIT);
+		errs += sub_go(fd, &u) != B_OK;
+		n = ib_copy(s2.ib + off / 4, SY2, SY2 + 4 + 4 * r);
+		sub_init(&u, SX + off, n, bbos, 3);
+		sub_wait(&u, ta2, r, GPU3D_SYNC_WAIT_FOR_SUBMIT);
+		sub_signal(&u, tb, r);
+		errs += sub_go(s2.c.fd, &u) != B_OK;
+	}
+	w = setup ? fwait(fd, tb1, R2, 0, now_ns() + 5000000000ll) : B_ERROR;
+	wrong = 0;
+	for (int r = 1; r <= R2 && setup; r++)
+		wrong += sh[1 + r] != (uint32)r;
+	check(setup && errs == 0 && w == B_OK && wrong == 0, "two clients (exported timelines, a shared BO): %d rounds"
+		" A writes / B copies, each waiting on the other's previous point: wrong %ld, SUBMIT errors %ld, final wait"
+		" (through the imported fence) %s", R2, wrong, errs, strerror(w));
+	close(s2.c.fd);
+	/* a VM fault: every context of the client LOST|GUILTY|PAGE_FAULT with the address; a second query keeps
+	 * LOST only; SUBMIT is B_CANCELED */
+	n = ib_write(s.ib + 0x200 / 4, 0x7f0000000000ull, &pat, 1);
+	sub_ctx(&u, b, SX + 0x200, n, bos, 2);
+	st = sub_go(fd, &u);
+	w = st == B_OK ? fwait(fd, u.s.queue_fence, u.s.point, 0, now_ns() + 1000000000ll) : st;
+	snooze(20000);
+	struct gpu3d_context_query_state q1, q2, q0;
+	status_t r1 = ctx_state(fd, b, &q1), r2 = ctx_state(fd, b, &q2), r0 = ctx_state(fd, 0, &q0);
+	uint32 bad = GPU3D_CTX_LOST | GPU3D_CTX_GUILTY | GPU3D_CTX_PAGE_FAULT;
+	check(st == B_OK && r1 == B_OK && r2 == B_OK && r0 == B_OK && (q1.flags & bad) == bad && q1.fault_address != 0
+		&& q2.flags == GPU3D_CTX_LOST && (q0.flags & bad) == bad, "VM fault on context %d: state 0x%x at 0x%llx, then"
+		" 0x%x (only LOST stays); the default context 0x%x", b, q1.flags, (unsigned long long)q1.fault_address, q2.flags,
+		q0.flags);
+	sub_ctx(&u, a, SX, ib_write(s.ib, SY, &pat, 1), bos, 2);
+	expect("SUBMIT on a context of the faulted client (LOST)", sub_go(fd, &u), B_CANCELED);
+	close(fd);
+	got &= leak_get(&l1);
+	check(got, "counters read");
+	leak_check("ctx", &l0, &l1);
+	printf("ctx: %s\n", sBad == 0 ? "PASS" : "FAIL");
+	return sBad != 0;
+}
+
+struct later1 {
+	int fd;
+	int32 f;
+	uint64 p;
+	bigtime_t delay;
+};
+
+static void*
+signal_later(void* arg)
+{
+	struct later1* l = arg;
+	snooze(l->delay);
+	fsignal(l->fd, l->f, l->p);
+	return NULL;
+}
+
+/*
+ * wait-idle: BO_WAIT_IDLE (spec 3.3 (f)) on BOs a gated job lists (bos and the user fence), an unlisted BO,
+ * a VM_ALWAYS_VALID BO, timeouts, the validation; no leak.
+ */
+static int
+cmd_wait_idle(void)
+{
+	struct leak l0, l1;
+	bool got = leak_get(&l0);
+	struct sc s;
+	if (!sc_open(&s)) {
+		printf("FAIL open/CLIENT_INIT/BO/VA_OP\n");
+		return 1;
+	}
+	int fd = s.c.fd;
+	int32 hn, hav;
+	vm_bo(fd, GPU3D_DOMAIN_SYSTEM, 4096, &hn);
+	struct gpu3d_bo_create c;
+	hav = bo_new(fd, 4096, GPU3D_DOMAIN_SYSTEM, GPU3D_AMDGPU_BO_VM_ALWAYS_VALID, &c);
+	int32 gate = fcreate(fd, GPU3D_FENCE_TIMELINE, 0);
+	const uint32 pat = 0x1d1e0001;
+	uint32 n = ib_write(s.ib, SY, &pat, 1);
+	int32 bos[2] = { s.hib, s.ht };
+	struct sub u;
+	sub_init(&u, SX, n, bos, 2);
+	sub_uf(&u, s.hu, 0);
+	sub_wait(&u, gate, 1, GPU3D_SYNC_WAIT_FOR_SUBMIT);
+	status_t st = sub_go(fd, &u);
+	uint32 busy = 9;
+	expect("job queued (gated)", st, B_OK);
+	status_t w = wait_idle(fd, s.ht, GPU3D_CPU_ACCESS_READ, 0, &busy);
+	check(w == B_TIMED_OUT && busy == 1, "BO_WAIT_IDLE poll (timeout in the past) of a listed BO: %s, busy %u",
+		strerror(w), busy);
+	w = wait_idle(fd, s.hu, GPU3D_CPU_ACCESS_WRITE, 0, &busy);
+	check(w == B_TIMED_OUT && busy == 1, "BO_WAIT_IDLE poll of the user-fence BO: %s, busy %u", strerror(w), busy);
+	w = wait_idle(fd, hav, 0, 0, &busy);
+	check(w == B_TIMED_OUT && busy == 1, "BO_WAIT_IDLE poll of a VM_ALWAYS_VALID BO (not listed) while the client"
+		" has a job: %s, busy %u", strerror(w), busy);
+	w = wait_idle(fd, hn, 0, 0, &busy);
+	check(w == B_OK && busy == 0, "BO_WAIT_IDLE of a BO no job lists: %s, busy %u", strerror(w), busy);
+	bigtime_t t = system_time();
+	w = wait_idle(fd, s.ht, 0, now_ns() + 100000000ll, &busy);
+	t = system_time() - t;
+	check(w == B_TIMED_OUT && busy == 1 && t >= 95000 && t < 150000, "BO_WAIT_IDLE 100 ms: %s after %lld us, busy %u",
+		strerror(w), (long long)t, busy);
+	struct gpu3d_bo_wait_idle a = { s.ht, 0x10, 0, 0, 0 };
+	expect("BO_WAIT_IDLE flags 0x10", io(fd, GPU3D_BO_WAIT_IDLE, &a, sizeof(a)), B_BAD_VALUE);
+	a = (struct gpu3d_bo_wait_idle){ s.ht, 0, 0, 0, 1 };
+	expect("BO_WAIT_IDLE reserved 1", io(fd, GPU3D_BO_WAIT_IDLE, &a, sizeof(a)), B_BAD_VALUE);
+	expect("BO_WAIT_IDLE handle 99", wait_idle(fd, 99, 0, 0, NULL), B_BAD_VALUE);
+	expect("BO_WAIT_IDLE length 16", io(fd, GPU3D_BO_WAIT_IDLE, &a, 16), B_BAD_VALUE);
+	/* infinite wait; another thread opens the gate in 200 ms */
+	struct later1 l = { fd, gate, 1, 200000 };
+	pthread_t th = start(signal_later, &l);
+	t = system_time();
+	w = wait_idle(fd, s.ht, GPU3D_CPU_ACCESS_WRITE, INT64_MAX, &busy);
+	t = system_time() - t;
+	pthread_join(th, NULL);
+	uint64 uf = s.u[0] | (uint64)s.u[1] << 32;
+	check(w == B_OK && busy == 0 && t >= 150000 && s.t[0] == pat && uf == u.s.point, "BO_WAIT_IDLE (infinite) returned"
+		" %lld ms after the wait began, when the gated job had run (0x%08x, user fence %llu): %s, busy %u",
+		(long long)t / 1000, s.t[0], (unsigned long long)uf, strerror(w), busy);
+	w = wait_idle(fd, hav, 0, now_ns() + 1000000000ll, &busy);
+	check(w == B_OK && busy == 0, "the VM_ALWAYS_VALID BO is idle once the client's jobs finished: %s", strerror(w));
+	close(fd);
+	got &= leak_get(&l1);
+	check(got, "counters read");
+	leak_check("wait-idle", &l0, &l1);
+	printf("wait-idle: %s\n", sBad == 0 ? "PASS" : "FAIL");
+	return sBad != 0;
+}
+
+/*
+ * cap-map (review K2): the per-client cap (50 % of the device heap) counts BOs a VM mapping keeps alive after
+ * BO_CLOSE: map-then-close BOs of a third of the cap each; the third one is refused (B_NO_MEMORY); once
+ * the mappings are cleared the charge returns and the BO is accepted; no leak.
+ */
+static int
+cmd_cap_map(void)
+{
+	struct leak l0, l1;
+	bool got = leak_get(&l0);
+	struct cl c;
+	if (!cl_open(&c)) {
+		printf("FAIL open/CLIENT_INIT\n");
+		return 1;
+	}
+	struct gpu3d_info inf;
+	io(c.fd, GPU3D_GET_INFO, &inf, sizeof(inf));
+	uint64 cap = inf.domain_size[1] / 2, size = (cap / 3 + 2 * 4096) & ~4095ull;
+	const uint64 VA = 0x1000000000ull;
+	status_t st[4];
+	int32 h[4];
+	for (int i = 0; i < 3; i++) {
+		struct gpu3d_bo_create a;
+		h[i] = bo_new(c.fd, size, GPU3D_DOMAIN_DEVICE, 0, &a);
+		/* one page mapped: the mapping alone keeps the whole BO alive */
+		st[i] = h[i] > 0 ? va_op(c.fd, GPU3D_AMDGPU_VA_MAP, h[i], VA + i * size, 0, 4096, RW) : B_NO_MEMORY;
+		if (h[i] > 0)
+			bo_close(c.fd, h[i]);
+	}
+	check(st[0] == B_OK && st[1] == B_OK && st[2] == B_NO_MEMORY, "cap %llu MiB, BOs of %llu MiB: map then close"
+		" two (%s, %s); the third is refused although no handle is open: %s", (unsigned long long)(cap >> 20),
+		(unsigned long long)(size >> 20), strerror(st[0]), strerror(st[1]), strerror(st[2]));
+	status_t cl = va_op(c.fd, GPU3D_AMDGPU_VA_CLEAR, 0, VA, 0, 2 * size, 0);
+	struct gpu3d_bo_create a;
+	h[3] = bo_new(c.fd, size, GPU3D_DOMAIN_DEVICE, 0, &a);
+	check(cl == B_OK && h[3] > 0, "after VA_OP CLEAR of the two mappings the charge returned: a BO of the same size"
+		" is accepted (%s, handle %d)", strerror(cl), h[3]);
+	close(c.fd);
+	got &= leak_get(&l1);
+	check(got, "counters read");
+	leak_check("cap-map", &l0, &l1);
+	printf("cap-map: %s\n", sBad == 0 ? "PASS" : "FAIL");
+	return sBad != 0;
+}
+
+/*
+ * soak <seconds> [clients [depth]]: the step 8 exit test. clients teams (load_image) each run soak-child: a
+ * second context, a batch of depth WRITE_DATA jobs alternating between the two contexts (user fence chunk,
+ * signal points on an exported timeline), every 4th batch's first job waiting on the previous client's
+ * timeline (a cross-client chain), FENCE_WAIT ALL, verify, the target BO reallocated every 64 batches and
+ * the IB BO every 256. The parent prints the job counters every 60 s and at the end the totals, GCVM fault
+ * status, and the leak counters against the baseline. The driver's report holds 512 KiB and then drops new
+ * lines: whatever runs beside a long soak (the modeset loop) must "clear" it now and then.
+ */
+#define SOAK_TMP	"/tmp/gpu3d_soak"
+
+static void
+soak_path(char* p, size_t n, long tag, int idx, const char* ext)
+{
+	snprintf(p, n, SOAK_TMP ".%ld.%d.%s", tag, idx, ext);
+}
+
+/* a BO with its CPU mapping, mapped in the VM at va */
+static volatile uint32*
+soak_bo(int fd, uint32 domain, uint64 size, uint64 va, uint32 flags, int32* h)
+{
+	volatile uint32* p = vm_bo(fd, domain, size, h);
+	if (p == NULL || va_op(fd, GPU3D_AMDGPU_VA_MAP, *h, va, 0, size, flags) != B_OK)
+		return NULL;
+	return p;
+}
+
+static int
+cmd_soak_child(int idx, int nclients, long seconds, int depth, long tag)
+{
+	char path[128], tmp[128];
+	struct cl c;
+	long jobs = 0, batches = 0, errors = 0, chains = 0, reallocs = 0, intr = 0;
+	bigtime_t maxlat = 0;
+#define SERR(...) do { if (errors++ < 10) { printf("soak-child %d: ", idx); printf(__VA_ARGS__); printf("\n"); \
+	fflush(stdout); } } while (0)
+	if (!cl_open(&c))
+		return 10;
+	int32 hib, ht, hu, c1, q[2], out, nb = 0;
+	volatile uint32* ib = soak_bo(c.fd, GPU3D_DOMAIN_DEVICE, 65536, SX, RWX, &hib);
+	volatile uint32* t = soak_bo(c.fd, GPU3D_DOMAIN_SYSTEM, 4096, SY, RW, &ht);
+	volatile uint32* uf = vm_bo(c.fd, GPU3D_DOMAIN_SYSTEM, 4096, &hu);
+	uint64 tok;
+	if (ib == NULL || t == NULL || uf == NULL || ctx_new(c.fd, GPU3D_PRIORITY_NORMAL, &c1) != B_OK
+		|| ctx_fence(c.fd, 0, GPU3D_ENGINE_GFX, 0, &q[0], NULL) != B_OK
+		|| ctx_fence(c.fd, c1, GPU3D_ENGINE_GFX, 0, &q[1], NULL) != B_OK
+		|| (out = fcreate(c.fd, GPU3D_FENCE_TIMELINE, 0)) <= 0 || fexport(c.fd, out, &tok) != B_OK)
+		return 11;
+	soak_path(tmp, sizeof(tmp), tag, idx, "tmp");
+	soak_path(path, sizeof(path), tag, idx, "tok");
+	FILE* f = fopen(tmp, "w");
+	if (f == NULL)
+		return 12;
+	fprintf(f, "%llx\n", (unsigned long long)tok);
+	fclose(f);
+	rename(tmp, path);
+	soak_path(path, sizeof(path), tag, (idx + nclients - 1) % nclients, "tok");
+	for (int i = 0; i < 300 && nb <= 0; i++) {	/* the previous client's timeline, up to 30 s */
+		unsigned long long nt;
+		f = fopen(path, "r");
+		if (f != NULL && fscanf(f, "%llx", &nt) == 1)
+			nb = fimport(c.fd, nt);
+		if (f != NULL)
+			fclose(f);
+		if (nb <= 0)
+			snooze(100000);
+	}
+	if (nb <= 0)
+		return 13;
+	uint64 outp = 0, last[2] = { 0, 0 };
+	struct sub u;
+	bigtime_t end = system_time() + seconds * 1000000ll;
+	for (uint32 dom = 0; system_time() < end; batches++) {
+		if (batches > 0 && batches % 64 == 0) {	/* free / realloc the target, the other domain */
+			int32 nh;
+			dom ^= 1;
+			bool ok = va_op(c.fd, GPU3D_AMDGPU_VA_UNMAP, ht, SY, 0, 4096, 0) == B_OK && bo_close(c.fd, ht) == B_OK;
+			t = ok ? soak_bo(c.fd, dom ? GPU3D_DOMAIN_DEVICE : GPU3D_DOMAIN_SYSTEM, 4096, SY, RW, &nh) : NULL;
+			if (t == NULL || !all_zero(t, 4096)) {
+				SERR("batch %ld: target realloc failed or not zero", batches);
+				break;
+			}
+			ht = nh;
+			reallocs++;
+			if (batches % 256 == 0) {
+				ok = va_op(c.fd, GPU3D_AMDGPU_VA_UNMAP, hib, SX, 0, 65536, 0) == B_OK && bo_close(c.fd, hib) == B_OK;
+				ib = ok ? soak_bo(c.fd, GPU3D_DOMAIN_DEVICE, 65536, SX, RWX, &nh) : NULL;
+				if (ib == NULL) {
+					SERR("batch %ld: IB realloc failed", batches);
+					break;
+				}
+				hib = nh;
+				reallocs++;
+			}
+		}
+		int32 bos[2] = { hib, ht };
+		bool used[2] = { false, false };
+		bigtime_t t0 = system_time();
+		status_t st = B_OK;
+		for (int j = 0; j < depth && st == B_OK; j++) {
+			int x = j & 1;
+			uint32 v = (uint32)(batches * 64 + j) ^ (uint32)idx << 28;
+			uint32 n = ib_write(ib + j * 8, SY + 4 * j, &v, 1);
+			sub_ctx(&u, x ? c1 : 0, SX + j * 32, n, bos, 2);
+			sub_uf(&u, hu, 8 * x);
+			sub_signal(&u, out, ++outp);
+			if (j == 0 && batches % 4 == 0) {	/* the cross-client chain: a point the previous client queued */
+				status_t qs;
+				uint64 p = fquery(c.fd, nb, GPU3D_QUERY_LAST_QUEUED, &qs);
+				if (qs == B_OK && p > 0) {
+					sub_wait(&u, nb, p, 0);
+					chains++;
+				}
+			}
+			while ((st = sub_go(c.fd, &u)) == B_INTERRUPTED)	/* spec 3.1: retry */
+				intr++;
+			if (st != B_OK)
+				SERR("batch %ld job %d: SUBMIT %s", batches, j, strerror(st));
+			else if (u.s.queue_fence != q[x] || u.s.point != last[x] + 1)
+				SERR("batch %ld job %d: queue fence %d point %llu, want %d %llu", batches, j, u.s.queue_fence,
+					(unsigned long long)u.s.point, q[x], (unsigned long long)last[x] + 1);
+			if (st == B_OK) {
+				last[x] = u.s.point;
+				used[x] = true;
+				jobs++;
+			}
+		}
+		if (st != B_OK)
+			break;
+		int32 wh[2];
+		uint64 wp[2];
+		uint32 nw = 0;
+		for (int x = 0; x < 2; x++)
+			if (used[x]) {
+				wh[nw] = q[x];
+				wp[nw++] = last[x];
+			}
+		int64 abs = now_ns() + 5000000000ll;
+		while ((st = fwaitn(c.fd, wh, wp, nw, GPU3D_WAIT_ALL, abs, NULL)) == B_INTERRUPTED)	/* spec 3.1: retry */
+			intr++;
+		bigtime_t lat = system_time() - t0;
+		maxlat = lat > maxlat ? lat : maxlat;
+		if (st != B_OK) {
+			SERR("batch %ld: FENCE_WAIT %s", batches, strerror(st));
+			break;
+		}
+		for (int j = 0; j < depth; j++) {
+			uint32 v = (uint32)(batches * 64 + j) ^ (uint32)idx << 28;
+			if (t[j] != v)
+				SERR("batch %ld slot %d: 0x%08x, want 0x%08x", batches, j, t[j], v);
+		}
+		for (int x = 0; x < 2; x++) {
+			uint64 got = uf[2 * x] | (uint64)uf[2 * x + 1] << 32;
+			if (used[x] && got != last[x])
+				SERR("batch %ld context %d: user fence %llu, want %llu", batches, x, (unsigned long long)got,
+					(unsigned long long)last[x]);
+		}
+	}
+	struct gpu3d_context_query_state qs0, qs1;
+	if (ctx_state(c.fd, 0, &qs0) != B_OK || ctx_state(c.fd, c1, &qs1) != B_OK || qs0.flags != 0 || qs1.flags != 0)
+		SERR("context state 0x%x / 0x%x at the end", qs0.flags, qs1.flags);
+	ctx_del(c.fd, c1);
+	close(c.fd);
+	soak_path(path, sizeof(path), tag, idx, "res");
+	soak_path(tmp, sizeof(tmp), tag, idx, "tmp");
+	f = fopen(tmp, "w");
+	if (f == NULL)
+		return 14;
+	fprintf(f, "%ld %ld %ld %lld %ld %ld %u %ld\n", jobs, batches, errors, (long long)maxlat, chains, reallocs, c.id,
+		intr);
+	fclose(f);
+	rename(tmp, path);
+	return errors != 0;
+#undef SERR
+}
+
+struct soakw {
+	thread_id t;
+	status_t ex;
+};
+
+static void*
+soak_wait(void* arg)
+{
+	struct soakw* w = arg;
+	w->ex = -1;
+	wait_for_thread(w->t, &w->ex);
+	return NULL;
+}
+
+static int
+cmd_soak(long seconds, int nclients, int depth)
+{
+	if (seconds < 1 || nclients < 1 || nclients > 32 || depth < 1 || depth > 64) {
+		fprintf(stderr, "soak <seconds> [clients 1-32 [depth 1-64]]\n");
+		return 2;
+	}
+	struct leak l0, l1;
+	uint32 off = 0xa0a0, gcvm0 = ~0u, gcvm1 = ~0u;
+	unsigned rf0 = 0, kb0 = 0, rf1 = 0, kb1 = 0;
+	bool got = leak_get(&l0) && survey(&off, 1, &gcvm0) && refused(&rf0, &kb0);
+	long tag = (long)getpid();
+	printf("soak: %d clients x depth %d for %ld s (tag %ld); baseline: clients %d, BOs %d, heap pages %u, fences %d,"
+		" page tables %u, VMIDs bound %u, jobs retired %u, VM faults %d, GCVM_L2_PROTECTION_FAULT_STATUS 0x%08x,"
+		" kernel areas %ld\n", nclients, depth, seconds, tag, l0.s.clients, l0.s.bos, l0.s.used, l0.s.alive, l0.tables,
+		l0.bound, l0.j.retired, l0.faults, gcvm0, l0.areas);
+	fflush(stdout);
+	char ix[8], nn[8], sec[24], dp[8], tg[24];
+	struct soakw w[32];
+	pthread_t th[32];
+	extern char** environ;
+	snprintf(nn, sizeof(nn), "%d", nclients);
+	snprintf(sec, sizeof(sec), "%ld", seconds);
+	snprintf(dp, sizeof(dp), "%d", depth);
+	snprintf(tg, sizeof(tg), "%ld", tag);
+	bigtime_t t0 = system_time();
+	for (int i = 0; i < nclients; i++) {
+		snprintf(ix, sizeof(ix), "%d", i);
+		const char* args[] = { sSelf, "soak-child", ix, nn, sec, dp, tg, sNode, NULL };
+		w[i].t = load_image(8, args, (const char**)environ);
+		if (w[i].t < 0) {
+			printf("FAIL load_image of child %d: %s\n", i, strerror(w[i].t));
+			return 1;
+		}
+		resume_thread(w[i].t);
+		th[i] = start(soak_wait, &w[i]);
+	}
+	/* progress every 60 s until every child exited */
+	for (int done = 0; !done; ) {
+		for (int s = 0; s < 60 && !done; s++) {
+			snooze(1000000);
+			done = 1;
+			for (int i = 0; i < nclients; i++) {
+				thread_info ti;
+				done &= get_thread_info(w[i].t, &ti) != B_OK;
+			}
+		}
+		struct jstats j;
+		unsigned tb, bd;
+		int fl;
+		if (job_stats(&j) && vm_stats(&tb, &bd, &fl))
+			printf("soak: t+%lld s: retired %u, cancelled %u, timeouts %u, ring %s, VM faults %d\n",
+				(long long)(system_time() - t0) / 1000000, j.retired - l0.j.retired, j.cancelled - l0.j.cancelled,
+				j.timeouts - l0.j.timeouts, j.ring, fl - l0.faults);
+		fflush(stdout);
+	}
+	long jobs = 0, batches = 0, errors = 0, chains = 0, reallocs = 0, bad = 0;
+	long long maxlat = 0;
+	for (int i = 0; i < nclients; i++) {
+		pthread_join(th[i], NULL);
+		char p[128];
+		long a, b, e, ch, r, in;
+		long long l;
+		unsigned id;
+		soak_path(p, sizeof(p), tag, i, "res");
+		FILE* f = fopen(p, "r");
+		if (f == NULL || fscanf(f, "%ld %ld %ld %lld %ld %ld %u %ld", &a, &b, &e, &l, &ch, &r, &id, &in) != 8) {
+			printf("FAIL child %d: exit %d, no result file\n", i, (int)w[i].ex);
+			bad++;
+		} else {
+			printf("     child %d (client %u): jobs %ld, batches %ld, errors %ld, max latency %lld us, cross-client"
+				" waits %ld, reallocs %ld, interrupted waits retried %ld, exit %d\n", i, id, a, b, e, l, ch, r, in,
+				(int)w[i].ex);
+			jobs += a;
+			batches += b;
+			errors += e;
+			chains += ch;
+			reallocs += r;
+			maxlat = l > maxlat ? l : maxlat;
+			bad += w[i].ex != 0;
+		}
+		if (f != NULL)
+			fclose(f);
+		unlink(p);
+		soak_path(p, sizeof(p), tag, i, "tok");
+		unlink(p);
+	}
+	snooze(100000);	/* the last frees */
+	got &= leak_get(&l1) && survey(&off, 1, &gcvm1) && refused(&rf1, &kb1);
+	long long dt = (system_time() - t0) / 1000000;
+	printf("soak: SUMMARY %d clients x depth %d, %lld s: jobs %ld (%ld/s), batches %ld, errors %ld, max latency %lld us,"
+		" cross-client waits %ld, reallocs %ld; driver: retired %u, cancelled %u, timeouts %u, ring %s, VM faults %d,"
+		" emissions refused: ring full %u, kernel-job slots %u (ring-full stalls)\n", nclients, depth, dt, jobs,
+		dt > 0 ? jobs / (long)dt : 0, batches, errors, maxlat, chains, reallocs, l1.j.retired - l0.j.retired,
+		l1.j.cancelled - l0.j.cancelled, l1.j.timeouts - l0.j.timeouts, l1.j.ring, l1.faults - l0.faults, rf1 - rf0,
+		kb1 - kb0);
+	char line[700];
+	if (report_line("gpu3d: clients", line, sizeof(line)))
+		printf("     %s\n", line);
+	check(got && bad == 0 && errors == 0 && jobs > 0, "every child ran and verified every job (errors %ld, failed"
+		" children %ld)", errors, bad);
+	check(got && l1.j.timeouts == l0.j.timeouts && strcmp(l1.j.ring, "ok") == 0 && l1.j.cancelled == l0.j.cancelled,
+		"no timeout, no cancelled job, ring ok");
+	check(got && l1.faults == l0.faults && gcvm1 == 0, "no GCVM fault: VM faults %d -> %d,"
+		" GCVM_L2_PROTECTION_FAULT_STATUS 0x%08x", l0.faults, l1.faults, gcvm1);
+	leak_check("soak", &l0, &l1);
+	check(l1.areas == l0.areas && l1.sems == l0.sems && l1.teams == l0.teams, "listarea/ps stable: kernel areas %ld"
+		" -> %ld, kernel semaphores %ld -> %ld, teams %ld -> %ld", l0.areas, l1.areas, l0.sems, l1.sems, l0.teams,
+		l1.teams);
+	printf("soak: %s\n", sBad == 0 ? "PASS" : "FAIL");
+	return sBad != 0;
+}
+
 int
 main(int argc, char** argv)
 {
 	if (argc < 2) {
 		fprintf(stderr, "usage: %s info|cycles <n>|neg|hold <s>|fence|bo|bo-neg|vm|vm-iso|vm-fault|vm-neg|hostile [case]"
-			"|hostile-submit [case]|submit|submit-neg|submit-loop <n>|hang|bank-carry [node]\n", argv[0]);
+			"|hostile-submit [case]|submit|submit-neg|submit-loop <n>|hang|bank-carry|ctx|wait-idle|cap-map [node]\n"
+			"       %s soak <seconds> [clients [depth]]\n", argv[0], argv[0]);
 		return 2;
 	}
+	if (realpath(argv[0], sSelf) == NULL)
+		strlcpy(sSelf, argv[0], sizeof(sSelf));
+	if (strcmp(argv[1], "soak") == 0)	/* numbers only: the first node */
+		return argc < 3 || !find_node(NULL) ? 2 : cmd_soak(atol(argv[2]), argc > 3 ? atoi(argv[3]) : 8,
+			argc > 4 ? atoi(argv[4]) : 8);
+	if (strcmp(argv[1], "soak-child") == 0)	/* idx clients seconds depth tag node */
+		return argc < 8 || !find_node(argv[7]) ? 2 : cmd_soak_child(atoi(argv[2]), atoi(argv[3]), atol(argv[4]),
+			atoi(argv[5]), atol(argv[6]));
 	bool hostile = strcmp(argv[1], "hostile") == 0 || strcmp(argv[1], "hostile-submit") == 0;
 	int num = strcmp(argv[1], "cycles") == 0 || strcmp(argv[1], "hold") == 0 || strcmp(argv[1], "submit-loop") == 0 ? 1
 		: strcmp(argv[1], "bo-child") == 0 ? 2 : hostile && argc > 2 && argv[2][0] != '/' ? 1 : 0;
@@ -2613,6 +3408,12 @@ main(int argc, char** argv)
 		return cmd_hang();
 	if (strcmp(argv[1], "bank-carry") == 0)
 		return cmd_bank_carry();
+	if (strcmp(argv[1], "ctx") == 0)
+		return cmd_ctx();
+	if (strcmp(argv[1], "wait-idle") == 0)
+		return cmd_wait_idle();
+	if (strcmp(argv[1], "cap-map") == 0)
+		return cmd_cap_map();
 	if (strcmp(argv[1], "hang-child") == 0)
 		return cmd_hang_child();
 	if (hostile) {

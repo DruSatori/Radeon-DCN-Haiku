@@ -18,7 +18,7 @@ g3s_copy(const struct g3s_ops* o, struct g3s_req* r)
 		return B_BAD_VALUE;
 	if (s->engine != GPU3D_ENGINE_GFX)	/* COMPUTE and DMA exist but are not up (steps 10, 13) */
 		return s->engine == GPU3D_ENGINE_COMPUTE || s->engine == GPU3D_ENGINE_DMA ? B_UNSUPPORTED : B_BAD_VALUE;
-	if (s->context != GPU3D_CONTEXT_DEFAULT)	/* row 9: no other context exists in v1 */
+	if (s->context < 0)	/* row 1: handles are >= 0 (whether it is live: g3s_resolve) */
 		return B_BAD_VALUE;
 	/* row 2: counts, then every array copied in once */
 	if (s->chunk_count > G3S_MAX_CHUNKS || s->bo_count > G3S_MAX_BOS || s->wait_count > G3S_MAX_POINTS
@@ -116,6 +116,8 @@ g3s_resolve(const struct g3s_ops* o, const struct g3s_env* e, struct g3s_req* r)
 		return B_NOT_ALLOWED;
 	if (!e->gfx_up)
 		return B_UNSUPPORTED;
+	if (e->no_ctx)
+		return B_BAD_VALUE;
 	if (e->lost)
 		return B_CANCELED;
 	/* row 4 */

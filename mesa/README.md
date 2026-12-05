@@ -32,9 +32,12 @@ meson setup build -Dplatforms=haiku -Dvulkan-drivers=amd -Dgallium-drivers= \
   -Dopengl=false -Dgles1=disabled -Dgles2=disabled -Dbuild-tests=false --buildtype=debugoptimized
 ninja -C build src/amd/common/haiku/tests/ac_info_probe
 build/src/amd/common/haiku/tests/ac_info_probe            # [node] [cycles]
+ninja -C build -j4                                         # all of it, libvulkan_radeon.so included (not more than -j4)
+build/src/amd/common/haiku/tests/radv_icd_smoke build/src/amd/vulkan/libvulkan_radeon.so
 ```
 
 `ac_info_probe` needs the radeon_dcn driver with `gfx_bringup true`; it exits 0 when every check passed.
+`radv_icd_smoke` (stage B0) dlopen()s the ICD, creates an instance and lists the physical devices.
 
 ## Changing the series
 

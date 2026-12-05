@@ -1,0 +1,288 @@
+From e66f232d9322addac49b9cf023e20009ad09163f Mon Sep 17 00:00:00 2001
+From: Drufus <dru@openbcm.com>
+Date: Sat, 5 Dec 2026 10:21:19 -0500
+Subject: [PATCH 3/4] radv: Haiku physical devices from /dev/gpu
+
+Haiku has no DRM node enumeration and no DRM version ioctl. Set the runtime's
+physical_devices.enumerate hook to scan /dev/gpu/radeon_dcn_* (the radeon_dcn
+driver's gpu3d interface) and create a device per node through the existing
+try_create; the Haiku ac_drm backend refuses a node that is not a gpu3d amdgpu
+device. The node path is kept in the physical device, as there are no device
+numbers to find it again by, and the PCI bus info comes from the GPU info.
+
+Do not advertise what Haiku cannot back: VK_EXT_physical_device_drm (no DRM
+nodes), the opaque-fd, sync_file and dma-buf extensions (no such fds),
+VK_EXT_map_memory_placed (the kernel driver chooses the mapping address) and
+VK_EXT_external_memory_host (has_userptr is false: no user-memory BOs).
+---
+ src/amd/common/ac_gpu_info.c          |  4 ++
+ src/amd/vulkan/radv_device.c          |  6 +++
+ src/amd/vulkan/radv_instance.c        |  3 ++
+ src/amd/vulkan/radv_physical_device.c | 76 ++++++++++++++++++++++++---
+ src/amd/vulkan/radv_physical_device.h | 10 ++++
+ 5 files changed, 92 insertions(+), 7 deletions(-)
+
+diff --git a/src/amd/common/ac_gpu_info.c b/src/amd/common/ac_gpu_info.c
+index aae6e0b0..94904063 100644
+--- a/src/amd/common/ac_gpu_info.c
++++ b/src/amd/common/ac_gpu_info.c
+@@ -1090,7 +1090,11 @@ void ac_fill_feature_info(struct radeon_info *info, const struct drm_amdgpu_info
+ {
+    info->r600_has_virtual_memory = true;
+ 
++#ifdef __HAIKU__
++   info->has_userptr = false; /* the Haiku backend has no user-memory BOs */
++#else
+    info->has_userptr = !info->is_virtio;
++#endif
+    info->has_syncobj = true;
+    info->has_fence_to_handle = true;
+ 
+diff --git a/src/amd/vulkan/radv_device.c b/src/amd/vulkan/radv_device.c
+index da2a20c3..ef64bf95 100644
+--- a/src/amd/vulkan/radv_device.c
++++ b/src/amd/vulkan/radv_device.c
+@@ -1352,6 +1352,11 @@ radv_create_winsys(struct radv_device *device)
+    int r;
+ 
+    if (pdev->drm_device_type == RADV_DRM_DEVICE_AMDGPU || pdev->drm_device_type == RADV_DRM_DEVICE_VIRTIO) {
++#ifdef __HAIKU__
++      (void)drm_device;
++      (void)r;
++      fd = open(pdev->render_path, O_RDWR | O_CLOEXEC);
++#else
+       r = drmGetDeviceFromDevId(pdev->render_devid, 0, &drm_device);
+       if (r)
+          return VK_ERROR_INITIALIZATION_FAILED;
+@@ -1360,6 +1365,7 @@ radv_create_winsys(struct radv_device *device)
+ 
+       fd = open(path, O_RDWR | O_CLOEXEC);
+       drmFreeDevice(&drm_device);
++#endif
+       if (fd < 0)
+          return VK_ERROR_INITIALIZATION_FAILED;
+    }
+diff --git a/src/amd/vulkan/radv_instance.c b/src/amd/vulkan/radv_instance.c
+index ea450f1f..8933c678 100644
+--- a/src/amd/vulkan/radv_instance.c
++++ b/src/amd/vulkan/radv_instance.c
+@@ -322,6 +322,9 @@ radv_CreateInstance(const VkInstanceCreateInfo *pCreateInfo, const VkAllocationC
+    }
+ 
+    instance->vk.physical_devices.try_create_for_drm = create_drm_physical_device;
++#ifdef __HAIKU__
++   instance->vk.physical_devices.enumerate = radv_haiku_enumerate_physical_devices;
++#endif
+    instance->vk.physical_devices.destroy = radv_physical_device_destroy;
+ 
+    if (RADV_DEBUG(instance, STARTUP))
+diff --git a/src/amd/vulkan/radv_physical_device.c b/src/amd/vulkan/radv_physical_device.c
+index 56d2e23e..5cf3785a 100644
+--- a/src/amd/vulkan/radv_physical_device.c
++++ b/src/amd/vulkan/radv_physical_device.c
+@@ -16,12 +16,16 @@
+ #ifdef MAJOR_IN_SYSMACROS
+ #include <sys/sysmacros.h>
+ #endif
++#ifdef __HAIKU__
++#include <dirent.h>
++#endif
+ 
+ #include "vk_drm_syncobj.h"
+ #include "vk_log.h"
+ #include "vk_shader_module.h"
+ 
+ #include "tools/radv_debug.h"
++#include "util/detect_os.h"
+ #include "util/disk_cache.h"
+ #include "util/hex.h"
+ #include "util/u_debug.h"
+@@ -713,11 +717,11 @@ radv_physical_device_get_supported_extensions(const struct radv_physical_device
+       .KHR_dynamic_rendering_local_read = true,
+       .KHR_extended_flags = true,
+       .KHR_external_fence = true,
+-      .KHR_external_fence_fd = true,
++      .KHR_external_fence_fd = !DETECT_OS_HAIKU, /* no dma-buf, sync_file or opaque fds on Haiku */
+       .KHR_external_memory = true,
+-      .KHR_external_memory_fd = true,
++      .KHR_external_memory_fd = !DETECT_OS_HAIKU, /* no dma-buf, sync_file or opaque fds on Haiku */
+       .KHR_external_semaphore = true,
+-      .KHR_external_semaphore_fd = true,
++      .KHR_external_semaphore_fd = !DETECT_OS_HAIKU, /* no dma-buf, sync_file or opaque fds on Haiku */
+       .KHR_format_feature_flags2 = true,
+       .KHR_fragment_shader_barycentric = pdev->info.gfx_level >= GFX10_3,
+       .KHR_fragment_shading_rate = pdev->info.gfx_level >= GFX10_3,
+@@ -863,7 +867,7 @@ radv_physical_device_get_supported_extensions(const struct radv_physical_device
+       .EXT_extended_dynamic_state2 = true,
+       .EXT_extended_dynamic_state3 = true,
+       .EXT_external_memory_acquire_unmodified = true,
+-      .EXT_external_memory_dma_buf = true,
++      .EXT_external_memory_dma_buf = !DETECT_OS_HAIKU, /* no dma-buf, sync_file or opaque fds on Haiku */
+       .EXT_external_memory_host = pdev->info.has_userptr,
+       .EXT_fragment_shader_interlock = radv_has_pops(pdev),
+       .EXT_global_priority = true,
+@@ -886,7 +890,7 @@ radv_physical_device_get_supported_extensions(const struct radv_physical_device
+       .EXT_legacy_vertex_attributes = !pdev->use_llvm,
+       .EXT_line_rasterization = true,
+       .EXT_load_store_op_none = true,
+-      .EXT_map_memory_placed = true,
++      .EXT_map_memory_placed = !DETECT_OS_HAIKU, /* Haiku BOs are mapped by the kernel driver */
+       .EXT_memory_budget = true,
+       .EXT_memory_priority = true,
+       .EXT_mesh_shader = radv_taskmesh_enabled(pdev),
+@@ -896,7 +900,7 @@ radv_physical_device_get_supported_extensions(const struct radv_physical_device
+       .EXT_nested_command_buffer = true,
+       .EXT_non_seamless_cube_map = true,
+       .EXT_pci_bus_info = true,
+-#ifndef _WIN32
++#if !defined(_WIN32) && !defined(__HAIKU__)
+       .EXT_physical_device_drm = true,
+ #endif
+       .EXT_pipeline_creation_cache_control = true,
+@@ -2476,7 +2480,7 @@ radv_get_physical_device_properties(struct radv_physical_device *pdev)
+    p->identicalMemoryTypeRequirements = false;
+ 
+    /* VK_EXT_physical_device_drm */
+-#ifndef _WIN32
++#if !defined(_WIN32) && !defined(__HAIKU__)
+    if (pdev->available_nodes & (1 << DRM_NODE_PRIMARY)) {
+       p->drmHasPrimary = true;
+       p->drmPrimaryMajor = (int64_t)major(pdev->primary_devid);
+@@ -2614,6 +2618,11 @@ radv_physical_device_try_create(struct radv_instance *instance, drmDevicePtr drm
+       return vk_errorf(instance, VK_ERROR_INCOMPATIBLE_DRIVER, "Could not open device %s: %m", path);
+    }
+ 
++#ifdef __HAIKU__
++   /* No DRM version: the Haiku ac_drm backend refuses a node that is not a gpu3d amdgpu device. */
++   (void)version;
++   drm_device_type = RADV_DRM_DEVICE_AMDGPU;
++#else
+    version = drmGetVersion(fd);
+    if (!version) {
+       close(fd);
+@@ -2645,6 +2654,7 @@ radv_physical_device_try_create(struct radv_instance *instance, drmDevicePtr drm
+                        path);
+    }
+    drmFreeVersion(version);
++#endif
+ 
+    if (RADV_DEBUG(instance, STARTUP))
+       fprintf(stderr, "radv: info: Found device '%s'.\n", path);
+@@ -2889,6 +2899,12 @@ radv_physical_device_try_create(struct radv_instance *instance, drmDevicePtr drm
+    }
+    pdev->render_devid = render_stat.st_rdev;
+ 
++#ifdef __HAIKU__
++   /* no PCI bus info from the enumerator, and no device numbers to find the node again by */
++   pdev->bus_info = (drmPciBusInfo){pdev->info.pci.domain, pdev->info.pci.bus, pdev->info.pci.dev, pdev->info.pci.func};
++   snprintf(pdev->render_path, sizeof(pdev->render_path), "%s", drm_device->nodes[DRM_NODE_RENDER]);
++#endif
++
+    if (radv_device_get_cache_uuid(pdev, pdev->cache_uuid)) {
+       result = vk_errorf(instance, VK_ERROR_INITIALIZATION_FAILED, "cannot generate UUID");
+       goto fail;
+@@ -2984,6 +3000,45 @@ create_drm_physical_device(struct vk_instance *vk_instance, struct _drmDevice *d
+ #endif
+ }
+ 
++#ifdef __HAIKU__
++/* Haiku has no DRM device enumeration: every /dev/gpu/radeon_dcn_* node (the radeon_dcn driver's
++ * gpu3d interface) is a candidate. */
++VkResult
++radv_haiku_enumerate_physical_devices(struct vk_instance *vk_instance)
++{
++   DIR *dir = opendir("/dev/gpu");
++   if (!dir)
++      return VK_SUCCESS;
++
++   VkResult result = VK_SUCCESS;
++   struct dirent *e;
++   while (result == VK_SUCCESS && (e = readdir(dir)) != NULL) {
++      if (strncmp(e->d_name, "radeon_dcn_", strlen("radeon_dcn_")) != 0)
++         continue;
++
++      char path[PATH_MAX];
++      snprintf(path, sizeof(path), "/dev/gpu/%s", e->d_name);
++      char *nodes[DRM_NODE_MAX] = {[DRM_NODE_RENDER] = path};
++      drmPciBusInfo bus_info = {0}; /* filled from the GPU info by try_create */
++      drmDevice device = {
++         .nodes = nodes,
++         .available_nodes = 1 << DRM_NODE_RENDER,
++         .bustype = DRM_BUS_PCI,
++         .businfo.pci = &bus_info,
++      };
++
++      struct radv_physical_device *pdev;
++      result = radv_physical_device_try_create((struct radv_instance *)vk_instance, &device, &pdev);
++      if (result == VK_SUCCESS)
++         list_addtail(&pdev->vk.link, &vk_instance->physical_devices.list);
++      else if (result == VK_ERROR_INCOMPATIBLE_DRIVER)
++         result = VK_SUCCESS;
++   }
++   closedir(dir);
++   return result;
++}
++#endif
++
+ static VkQueueFlags
+ radv_queue_family_protected_flag(const struct radv_physical_device *pdev, enum radv_queue_family qf)
+ {
+@@ -3236,6 +3291,12 @@ radv_create_drm_device_locked(struct radv_physical_device *pdev)
+    int r;
+ 
+    if (pdev->drm_device_type == RADV_DRM_DEVICE_AMDGPU || pdev->drm_device_type == RADV_DRM_DEVICE_VIRTIO) {
++#ifdef __HAIKU__
++      (void)drm_device;
++      fd = open(pdev->render_path, O_RDWR | O_CLOEXEC);
++      if (fd < 0)
++         return;
++#else
+       r = drmGetDeviceFromDevId(pdev->render_devid, 0, &drm_device);
+       if (r)
+          return;
+@@ -3246,6 +3307,7 @@ radv_create_drm_device_locked(struct radv_physical_device *pdev)
+       drmFreeDevice(&drm_device);
+       if (fd < 0)
+          return;
++#endif
+    }
+ 
+    const bool is_virtio =
+diff --git a/src/amd/vulkan/radv_physical_device.h b/src/amd/vulkan/radv_physical_device.h
+index 00c39920..667a6b79 100644
+--- a/src/amd/vulkan/radv_physical_device.h
++++ b/src/amd/vulkan/radv_physical_device.h
+@@ -32,6 +32,9 @@
+ #ifndef _WIN32
+ #include <xf86drm.h>
+ #endif
++#ifdef __HAIKU__
++#include <limits.h>
++#endif
+ 
+ typedef struct ac_drm_device ac_drm_device;
+ 
+@@ -166,6 +169,9 @@ struct radv_physical_device {
+    dev_t primary_devid;
+    dev_t render_devid;
+ #endif
++#ifdef __HAIKU__
++   char render_path[PATH_MAX]; /* the /dev/gpu node */
++#endif
+ 
+    enum radv_queue_family vk_queue_to_radv[RADV_MAX_QUEUE_FAMILIES];
+    uint32_t num_queues;
+@@ -280,6 +286,10 @@ bool radv_is_dcc_disabled(const struct radv_physical_device *pdev);
+ VkResult create_drm_physical_device(struct vk_instance *vk_instance, struct _drmDevice *device,
+                                     struct vk_physical_device **out);
+ 
++#ifdef __HAIKU__
++VkResult radv_haiku_enumerate_physical_devices(struct vk_instance *vk_instance);
++#endif
++
+ void radv_physical_device_destroy(struct vk_physical_device *vk_pdev);
+ 
+ bool radv_graphics_queue_enabled(const struct radv_physical_device *pdev);
+-- 
+2.54.0
+

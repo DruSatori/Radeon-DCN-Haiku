@@ -24,6 +24,7 @@
 
 /* gpu3d_client.c */
 int gpu3d_errno(status_t st);
+int gpu3d_errno_last(void);
 int gpu3d_ioctl(int fd, uint32_t op, void *arg, size_t len);
 int gpu3d_open_node(int user_fd, int *fd, dev_t *dev, ino_t *ino);
 int64_t gpu3d_abs_timeout(uint64_t rel_ns);

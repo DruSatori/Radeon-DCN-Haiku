@@ -100,7 +100,7 @@ ac_drm_device_initialize(int fd, bool is_virtio, uint32_t *major_version, uint32
 
    struct stat st;
    if (fstat(fd, &st) != 0)
-      return gpu3d_set_errno(gpu3d_errno(errno));
+      return gpu3d_set_errno(gpu3d_errno_last());
 
    pthread_mutex_lock(&sDevicesLock);
    ac_drm_device *dev = sDevices;

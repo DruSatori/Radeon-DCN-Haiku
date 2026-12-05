@@ -49,11 +49,20 @@ gpu3d_errno(status_t st)
    case B_UNSUPPORTED:
       return -EOPNOTSUPP;
    case B_DEV_INVALID_IOCTL:
-   case ENOTTY:	/* fd.cpp turns B_DEV_INVALID_IOCTL into ENOTTY: an unknown op is "not supported" */
+   case B_FROM_POSIX_ERROR(ENOTTY):	/* fd.cpp turns B_DEV_INVALID_IOCTL into ENOTTY: "not supported" */
       return -ENOSYS;
    default:
       return -EIO;
    }
+}
+
+/* The failed call's errno as above. Mesa is built with B_USE_POSITIVE_POSIX_ERRORS, so errno is
+ * libroot's negative value negated by libposix_error_mapper; B_NO_MEMORY, which cannot be negated,
+ * comes back as ENOMEM. */
+int
+gpu3d_errno_last(void)
+{
+   return gpu3d_errno(errno == ENOMEM ? B_NO_MEMORY : B_FROM_POSIX_ERROR(errno));
 }
 
 /* libdrm's calls return -errno and leave errno set; vk_drm_syncobj reads errno (ETIME). */
@@ -70,19 +79,18 @@ gpu3d_ioctl(int fd, uint32_t op, void *arg, size_t len)
 {
    int r;
    do {
-      r = ioctl(fd, op, arg, len) < 0 ? gpu3d_errno(errno) : 0;
+      r = ioctl(fd, op, arg, len) < 0 ? gpu3d_errno_last() : 0;
    } while (r == -EINTR);	/* as drmIoctl */
    return gpu3d_set_errno(r);
 }
 
-/* Opens a new file (a new gpu3d client) on the /dev/gpu node the caller's fd refers to. Errors are
- * -E* values, which are positive on Haiku (its E* are negative): hence the fd out parameter. */
+/* Opens a new file (a new gpu3d client) on the /dev/gpu node the caller's fd refers to. */
 int
 gpu3d_open_node(int user_fd, int *fd, dev_t *dev, ino_t *ino)
 {
    struct stat want, st;
    if (fstat(user_fd, &want) != 0)
-      return gpu3d_set_errno(gpu3d_errno(errno));
+      return gpu3d_set_errno(gpu3d_errno_last());
    *dev = want.st_dev;
    *ino = want.st_ino;
 
@@ -97,7 +105,7 @@ gpu3d_open_node(int user_fd, int *fd, dev_t *dev, ino_t *ino)
       if (stat(path, &st) == 0 && st.st_dev == want.st_dev && st.st_ino == want.st_ino) {
          *fd = open(path, O_RDWR | O_CLOEXEC);
          /* the driver's 65th open file is B_NO_MEMORY: -ENOMEM */
-         r = *fd >= 0 ? 0 : gpu3d_errno(errno);
+         r = *fd >= 0 ? 0 : gpu3d_errno_last();
          break;
       }
    }

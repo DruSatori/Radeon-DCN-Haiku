@@ -14,6 +14,13 @@
 #include "util/libdrm.h"
 #include "drm-uapi/drm.h"
 
+/* libdrm's request encoder, for util/os_drm.h; the Haiku paths never issue a DRM request */
+#define DRM_IOC_VOID		IOC_VOID
+#define DRM_IOC_READ		IOC_OUT
+#define DRM_IOC_WRITE		IOC_IN
+#define DRM_IOC_READWRITE	IOC_INOUT
+#define DRM_IOC(dir, group, nr, size)	_IOC(dir, group, nr, size)
+
 static inline int
 drmGetCap(int fd, uint64_t capability, uint64_t *value)
 {

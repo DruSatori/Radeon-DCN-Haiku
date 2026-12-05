@@ -11,3 +11,12 @@ executable(
   dependencies : [dep_thread, idep_amd_generated_headers, idep_mesautil, idep_nir],
   install : false,
 )
+
+# radv_icd_smoke: stage B0, dlopen()s libvulkan_radeon.so and lists the physical devices
+executable(
+  'radv_icd_smoke',
+  'radv_icd_smoke.c',
+  include_directories : [inc_include],
+  dependencies : [dep_dl],
+  install : false,
+)

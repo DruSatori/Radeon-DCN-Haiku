@@ -1,0 +1,33 @@
+From c7e35dcdd9d16848cae1f02574e89f84613c1c59 Mon Sep 17 00:00:00 2001
+From: Drufus <dru@openbcm.com>
+Date: Sat, 5 Dec 2026 10:21:19 -0500
+Subject: [PATCH 2/4] meson: build for Haiku with positive POSIX errors
+
+Haiku's E* constants are negative. Mesa's code assumes positive ones: it returns
+-errno and tests r < 0, which inverts on Haiku (and -ENOMEM overflows, since
+ENOMEM is INT_MIN). Define B_USE_POSITIVE_POSIX_ERRORS for the whole build and
+link libposix_error_mapper, which makes errno and the pthread results libroot
+hands back positive to match. The mapper is a static library; the Vulkan ICD
+version script keeps its symbols local.
+---
+ meson.build | 4 ++++
+ 1 file changed, 4 insertions(+)
+
+diff --git a/meson.build b/meson.build
+index bcf2f7b3..755e910e 100644
+--- a/meson.build
++++ b/meson.build
+@@ -1943,6 +1943,10 @@ endif
+ 
+ if with_platform_haiku
+   dep_network = cc.find_library('network')
++  # Haiku's E* are negative; Mesa's code assumes positive ones (r < 0, return -errno). This mode
++  # makes them positive and its mapper library turns libroot's errno and pthread results positive.
++  pre_args += '-DB_USE_POSITIVE_POSIX_ERRORS'
++  add_project_link_arguments('-lposix_error_mapper', language : ['c', 'cpp'])
+ endif
+ 
+ dep_futex = null_dep
+-- 
+2.54.0
+

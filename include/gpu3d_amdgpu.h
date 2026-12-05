@@ -83,6 +83,10 @@ struct gpu3d_amdgpu_ib {
 	uint32	size_bytes;		/* multiple of 4, <= the limit in section 7.4 */
 	uint32	flags;			/* AMDGPU_IB_FLAG_TC_WB_NOT_INVALIDATE | EMIT_MEM_SYNC only */
 };
+/* gpu3d_amdgpu_ib.flags: the values of AMDGPU_IB_FLAG_* (amdgpu_drm.h); CE, PREAMBLE, PREEMPT,
+ * RESET_GDS_MAX_WAVE_ID and SECURE are B_BAD_VALUE */
+#define GPU3D_AMDGPU_IB_FLAG_TC_WB_NOT_INVALIDATE	(1u << 3)
+#define GPU3D_AMDGPU_IB_FLAG_EMIT_MEM_SYNC		(1u << 6)
 struct gpu3d_amdgpu_user_fence {
 	int32	bo;			/* must be CPU-mappable by the kernel, writable */
 	uint32	reserved;

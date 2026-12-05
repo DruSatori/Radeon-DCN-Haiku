@@ -108,6 +108,12 @@ gfx_vm_runtime_allows(uint32 byteoff)
 }
 
 bool
+gfx_bank_runtime_allows(uint32 byteoff, uint32 v)
+{
+	return byteoff == GRBM_GFX_CNTL && (v & ~0xf0u) == 0;
+}
+
+bool
 gfx_gate_allows(int stage, uint32 byteoff)
 {
 	uint32 n;

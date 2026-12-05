@@ -15,11 +15,13 @@
  * amdgpu/ directory of tools/fetch_firmware.sh; SKIPPED without it); (3D S5-S8) the GFX window
  * layout, ring and SDMA packets and gate lists (gfx_ring.c); (3D phase 3.4 steps 1, 3) the gpu3d
  * headers (include/, with the Haiku stand-ins of tests/haiku) and the live-ring code (gpu3d_ring.c);
- * (steps 4, 5) the fence semantics (gpu3d_fence.c) and the 3D heap allocator fuzz (gpu3d_heap.c).
+ * (steps 4, 5) the fence semantics (gpu3d_fence.c) and the 3D heap allocator fuzz (gpu3d_heap.c);
+ * (step 6) the VM (gpu3d_vm.c); (step 7) every row of the SUBMIT validator (gpu3d_submit.c).
  * Built and run by tools/check_build.sh:
  *   cc -Iinclude -Isrc/kernel -Itests/haiku tests/host_selftest.c src/kernel/modeset.c
  *     src/kernel/gate_modeset.c src/kernel/gate_cursor.c src/kernel/gfx_fw.c src/kernel/gfx_ring.c
  *     src/kernel/gpu3d_ring.c src/kernel/gpu3d_fence.c src/kernel/gpu3d_heap.c src/kernel/gpu3d_vm.c
+ *     src/kernel/gpu3d_submit.c
  *   ./a.out tests/fixtures firmware/amdgpu
  */
 #include <errno.h>
@@ -40,6 +42,7 @@
 #include "gpu3d_fence.h"
 #include "gpu3d_heap.h"
 #include "gpu3d_vm.h"
+#include "gpu3d_submit.h"
 #include "gpu3d_amdgpu.h"
 #include "rdcn_ioctl.h"
 #define P1A_HOST_TYPES
@@ -1920,13 +1923,22 @@ gfx_ring_cases(void)
 		&& GCVM_INVALIDATE_ENG0_ADDR_RANGE_LO32 + 17 * 8 == GCVM_INVALIDATE_ENG17_ADDR_RANGE_LO32
 		&& GCVM_CONTEXT1_PT_START_LO32 == GCVM_CONTEXT0_PT_START_LO32 + 8
 		&& GCVM_CONTEXT1_PT_END_LO32 == GCVM_CONTEXT0_PT_END_LO32 + 8;
-	uint32 vmHits = 0;
-	for (uint32 b = 0; b < 0x80000; b += 4)
+	uint32 vmHits = 0, bankHits = 0;
+	for (uint32 b = 0; b < 0x80000; b += 4) {
 		vmHits += gfx_vm_runtime_allows(b);
+		bankHits += gfx_bank_runtime_allows(b, 0xf0);
+	}
+	/* step 7: RUN_BANK = GRBM_GFX_CNTL with a VMID only (no pipe, ME, queue or context select) */
+	gc &= bankHits == 1 && gfx_bank_runtime_allows(GRBM_GFX_CNTL, 0) && gfx_bank_runtime_allows(GRBM_GFX_CNTL, 0xf0)
+		&& !gfx_bank_runtime_allows(GRBM_GFX_CNTL, 1) && !gfx_bank_runtime_allows(GRBM_GFX_CNTL, 0x100)
+		&& !gfx_bank_runtime_allows(SH_MEM_CONFIG, 0) && SPI_GDBG_PER_VMID_CNTL == (0x1260 + 0x1f72) * 4
+		&& GDS_VMID0_BASE == (0x1260 + 0x20a0) * 4 && GDS_GWS_VMID0 == (0x1260 + 0x20c0) * 4
+		&& GDS_OA_VMID0 == (0x1260 + 0x20d0) * 4 && SH_MEM_CONFIG == (0xa000 + 0x9e4) * 4;
 	check(gc && vmHits == 1 && gfx_vm_runtime_allows(GCVM_L2_PROTECTION_FAULT_CNTL),
 		"step 6 gates: GCVM_CONTEXT1-15 CNTL/START/END and engine 0's range in GATE_GC_HUB (offsets from"
 		" gc_11_0_0_offset.h agree with context 0 / engine 17), no PT base, SH_MEM_BASES in GATE_GC, RUN_VM"
-		" = GCVM_L2_PROTECTION_FAULT_CNTL only");
+		" = GCVM_L2_PROTECTION_FAULT_CNTL only; RUN_BANK (step 7) = GRBM_GFX_CNTL with a VMID select only; the"
+		" per-VMID register offsets of the U1 read-back");
 	/* GATE_IH's SMN pair: the index only to the three NBIO IH registers, the data only behind them */
 	check(gfx_ih_nbio_allows(PCIE_INDEX2_REG, SMN_BIF_BX1_INTERRUPT_CNTL, 0)
 		&& gfx_ih_nbio_allows(PCIE_INDEX2_REG, SMN_BIF_BX1_INTERRUPT_CNTL2, 0)
@@ -2484,9 +2496,32 @@ gpu3d_vm_cases(void)
 		&& gpu3d_vmid_get(&m, &own[3], 5, &bind) == 5 && !bind;
 	check(ok, "gpu3d VMIDs: 1-15 handed out once each, a holder keeps its VMID, a 16th owner takes the least"
 		" recently used one and its old owner rebinds, a freed VMID is reused, VMID 0 never");
+	/* step 7: a stuck VMID (a hung job's) is never handed out, stolen or put */
+	memset(&m, 0, sizeof(m));
+	ok = gpu3d_vmid_get(&m, &own[1], 0, &bind) == 1 && bind;
+	m.stuck = 1u << 1;
+	gpu3d_vmid_put(&m, &own[1], 1);
+	ok &= m.owner[1] == &own[1];
+	for (int i = 2; i <= 15; i++)
+		ok &= gpu3d_vmid_get(&m, &own[i], 0, &bind) == (uint32)i;
+	uint32 v16 = gpu3d_vmid_get(&m, &own[16], 0, &bind);	/* LRU among 2-15: 2, never 1 */
+	ok &= v16 == 2 && m.owner[1] == &own[1];
+	m.stuck = 0xfffe;	/* every VMID stuck: none */
+	ok &= gpu3d_vmid_get(&m, &own[0], 0, &bind) == 0 && gpu3d_vmid_get(&m, &own[3], 3, &bind) == 3 && !bind;
+	/* a free VMID is taken before any owned one, however recently it was used */
+	memset(&m, 0, sizeof(m));
+	for (int i = 1; i <= 15; i++)
+		gpu3d_vmid_get(&m, &own[i], 0, &bind);
+	gpu3d_vmid_get(&m, &own[2], 2, &bind);	/* VMID 2 the most recently used */
+	gpu3d_vmid_put(&m, &own[2], 2);
+	ok &= gpu3d_vmid_get(&m, &own[16], 0, &bind) == 2 && m.owner[3] == &own[3];
+	check(ok, "gpu3d VMIDs (step 7): a stuck VMID keeps its owner through a put, is skipped by the free scan"
+		" and by the LRU steal; with all 15 stuck get returns 0; a holder keeps its own stuck VMID; a free VMID"
+		" is taken before the least recently used owned one");
 
 	uint32 p[300];
-	struct gpu3d_vmjob j = { 3, 0x770000001ull, 0x123456789000ull, 6 };
+	struct gpu3d_vmjob j = { .vmid = 3, .pt_base = 0x770000001ull, .nib = 1, .ib_va = { 0x123456789000ull },
+		.ib_dw = { 6 } };
 	ok = true;
 	for (uint64 w = 0x900; w < 0x900 + 512; w += 37) {
 		uint32 n = gpu3d_gfx_vmjob(p, w, &j, 0x8004a03018ull, 0x1ffffffffull, 0x200000000ull);
@@ -2498,18 +2533,265 @@ gpu3d_vm_cases(void)
 			&& p[21] == 0x00f80008 && p[22] == 8 && p[23] == 0x20 && p[24] == 0xc0004200 && p[25] == 0
 			&& p[26] == 0xc0065800 && p[27] == 0 && p[28] == ~0u && p[29] == 0xffffff && p[32] == 0xa
 			&& p[33] == 0xc3b1
-			&& p[34] == 0xc0023f00 && p[35] == 0x56789000 && p[36] == 0x1234 && p[37] == (6 | 3u << 24)
-			&& p[38] == 0xc0064900 && p[40] == 0x42000000 && p[43] == 0 && p[44] == 2;
+			&& p[34] == 0xc0033700 && p[35] == 0x40100000 && p[36] == 0xa982 && p[37] == 0 && p[38] == 3
+			&& p[39] == 0xc0023f00 && p[40] == 0x56789000 && p[41] == 0x1234 && p[42] == (6 | 3u << 24)
+			&& p[43] == 0xc0064900 && p[45] == 0x42000000 && p[48] == 0 && p[49] == 2;
 	}
 	j.pt_base = 0;
 	uint32 n = gpu3d_gfx_vmjob(p, 0, &j, 0x8004a03018ull, 1, 2);
-	ok &= p[0] == 0xc0065800 && p[7] == 0xc3b1 && p[8] == 0xc0023f00 && p[11] == (6 | 3u << 24)
-		&& p[12] == 0xc0064900 && n == 256;
+	ok &= p[0] == 0xc0065800 && p[7] == 0xc3b1 && p[8] == 0xc0033700 && p[10] == 0xa982 && p[12] == 3
+		&& p[13] == 0xc0023f00 && p[16] == (6 | 3u << 24) && p[17] == 0xc0064900 && n == 256;
+	/* step 7 (U1): with the restore IB, it runs first at the job's VMID; its content */
+	j.restore_va = GPU3D_RESTORE_VA;
+	n = gpu3d_gfx_vmjob(p, 0, &j, 0x8004a03018ull, 1, 2);
+	ok &= p[13] == 0xc0023f00 && p[14] == 0xffbf0000u && p[15] == 0xffff && p[16] == (10 | 3u << 24)
+		&& p[17] == 0xc0023f00 && p[20] == (6 | 3u << 24) && p[21] == 0xc0064900 && n == 256;
+	j.restore_va = 0;
+	uint32 rib[GPU3D_RESTORE_DW + 1];
+	ok &= gpu3d_vmid_restore_ib(rib) == 10 && GPU3D_RESTORE_DW == 10 && rib[0] == 0xc0033700 && rib[1] == 1u << 20
+		&& rib[2] == 0xa9e4 && rib[3] == 0 && rib[4] == 0xc00c && rib[5] == 0xc0033700 && rib[6] == 1u << 20
+		&& rib[7] == 0xa9e3 && rib[9] == 0x20001000 && GPU3D_RESTORE_VA == 0xffffffbf0000ull
+		&& gpu3d_va_check(0xffffffffffbf0000ull, 4096, &v48) == B_NOT_ALLOWED;
+	/* step 7: 16 IBs in one frame, each with the VMID, the whole frame within one 256-dword commit */
+	j.pt_base = 0x770000001ull;
+	j.nib = GPU3D_VMJOB_IBS;
+	for (uint32 i = 0; i < GPU3D_VMJOB_IBS; i++) {
+		j.ib_va[i] = 0x100000000ull + i * 0x100;
+		j.ib_dw[i] = 8 + i;
+	}
+	n = gpu3d_gfx_vmjob(p, 0x400, &j, 0x8004a03018ull, 1, 2);
+	for (uint32 i = 0; i < GPU3D_VMJOB_IBS; i++)
+		ok &= p[39 + 4 * i] == 0xc0023f00 && p[40 + 4 * i] == i * 0x100 && p[41 + 4 * i] == 1
+			&& p[42 + 4 * i] == ((8 + i) | 3u << 24);
+	ok &= p[39 + 64] == 0xc0064900 && n == 256;
+	j.restore_va = GPU3D_RESTORE_VA;	/* the largest frame: bind, SPM, restore IB, 16 IBs */
+	ok &= gpu3d_gfx_vmjob(p, 0x400, &j, 0x8004a03018ull, 1, 2) == 256 && p[43 + 64] == 0xc0064900;
 	check(ok, "gpu3d VM job frame: pipeline sync on the fence's low dword, WRITE_DATA (ENGINE_SEL PFP) of"
 		" GCVM_CONTEXT3_PAGE_TABLE_BASE_ADDR_LO32/HI32 (dwords 0x2959/0x295a), write-and-wait of invalidate"
-		" engine 0 (0x290b/0x291d, req 0xf80008, ack mask 8), PFP_SYNC_ME, ACQUIRE_MEM GCR 0xc3b1, IB with VMID"
-		" 3 << 24, RELEASE_MEM64 INT_SEL 2, padded to 256; without a PT base only ACQUIRE_MEM, the IB and the"
-		" fence");
+		" engine 0 (0x290b/0x291d, req 0xf80008, ack mask 8), PFP_SYNC_ME, ACQUIRE_MEM GCR 0xc3b1, RLC_SPM_MC_CNTL"
+		" (dword 0xa982) = the VMID (step 7), IB with VMID 3 << 24, RELEASE_MEM64 INT_SEL 2, padded to 256; without"
+		" a PT base only ACQUIRE_MEM, the SPM VMID, the IB and the fence; the VMID-restore IB (step 7: WRITE_DATA"
+		" SH_MEM_CONFIG 0xc00c and SH_MEM_BASES 0x20001000, 10 dwords at 0xffffffbf0000, a VA no VA_OP reaches)"
+		" first at the job's VMID; 16 IBs (step 7) in order, each with the VMID, in one 256-dword frame");
+}
+
+/*
+ * Phase 3.4 step 7 (gpu3d_submit.c): every row of docs/3D-KERNEL-INTERFACE.md 7.4 through the validator,
+ * with user memory, BO handles and fences faked: each bad case alone, against one good request.
+ */
+#define SU_USER	0x1000000ull	/* fake user addresses: offsets into sSu */
+static uint8 sSu[4096];
+struct sbo { uint64 size; };
+static struct sbo sSuBo[4] = { { 0 }, { 4096 }, { 65536 }, { 8192 } };	/* handles 1-3 */
+static struct g3_fence* sSuF[5];	/* handles 1-4 */
+
+static status_t
+su_copy(void* ctx, void* dst, uint64 u, size_t n)
+{
+	if (n == 0)
+		return B_OK;
+	if (u < SU_USER || u + n > SU_USER + sizeof(sSu))
+		return B_BAD_ADDRESS;
+	memcpy(dst, sSu + (u - SU_USER), n);
+	return B_OK;
+}
+
+static void*
+su_bo(void* ctx, int32 h, uint64* size)
+{
+	if (h < 1 || h > 3)
+		return NULL;
+	*size = sSuBo[h].size;
+	return &sSuBo[h];
+}
+
+static struct g3_fence*
+su_fence(void* ctx, int32 h)
+{
+	return h >= 1 && h <= 4 ? sSuF[h] : NULL;
+}
+
+/* the good request: one IB chunk (2 IBs), a user fence (BO 3, offset 8), BOs 1, 2, 1 (a duplicate),
+ * a wait on timeline 1 at 5 (queued), a signal of timeline 2 at 4 and of binary 3 */
+struct su {
+	struct gpu3d_submit s;
+	struct gpu3d_chunk ch[3];
+	struct gpu3d_amdgpu_ib ib[17];
+	struct gpu3d_amdgpu_user_fence uf;
+	struct gpu3d_bo_ref bo[3];
+	struct gpu3d_sync_point w[2], g[2];
+};
+#define SU_AT(f)	(SU_USER + offsetof(struct su, f))
+
+static struct su*
+su_good(void)
+{
+	struct su* u = (struct su*)sSu;
+	memset(u, 0, sizeof(*u));
+	u->s.engine = GPU3D_ENGINE_GFX;
+	u->s.chunk_count = 2;
+	u->s.chunks = SU_AT(ch);
+	u->ch[0] = (struct gpu3d_chunk){ GPU3D_AMDGPU_CHUNK_IB, 0, SU_AT(ib), 2 * sizeof(struct gpu3d_amdgpu_ib) };
+	u->ch[1] = (struct gpu3d_chunk){ GPU3D_AMDGPU_CHUNK_USER_FENCE, 0, SU_AT(uf), sizeof(u->uf) };
+	u->ib[0] = (struct gpu3d_amdgpu_ib){ 0x100000000ull, 64, 0 };
+	u->ib[1] = (struct gpu3d_amdgpu_ib){ 0x100000020ull, 0x1fe0, GPU3D_AMDGPU_IB_FLAG_EMIT_MEM_SYNC };
+	u->uf = (struct gpu3d_amdgpu_user_fence){ 3, 0, 8 };
+	u->s.bo_count = 3;
+	u->s.bos = SU_AT(bo);
+	u->bo[0] = (struct gpu3d_bo_ref){ 1, GPU3D_BO_USE_READ };
+	u->bo[1] = (struct gpu3d_bo_ref){ 2, GPU3D_BO_USE_WRITE };
+	u->bo[2] = (struct gpu3d_bo_ref){ 1, 0 };
+	u->s.wait_count = 1;
+	u->s.waits = SU_AT(w);
+	u->w[0] = (struct gpu3d_sync_point){ 1, 0, 5 };
+	u->s.signal_count = 2;
+	u->s.signals = SU_AT(g);
+	u->g[0] = (struct gpu3d_sync_point){ 2, 0, 4 };
+	u->g[1] = (struct gpu3d_sync_point){ 3, 0, 0 };
+	return u;
+}
+
+static struct g3s_req sSuReq;
+
+/* both phases on sSu's request with env e */
+static status_t
+su_run(const struct g3s_env* e)
+{
+	struct g3s_ops o = { su_copy, su_bo, su_fence, NULL };
+	memcpy(&sSuReq.s, sSu, sizeof(sSuReq.s));
+	status_t st = g3s_copy(&o, &sSuReq);
+	return st != B_OK ? st : g3s_resolve(&o, e, &sSuReq);
+}
+
+static void
+gpu3d_submit_cases(void)
+{
+	/* the client's VM: BO 2 (64 KiB) RWX at 0x100000000, BO 1 read-only at 0x200000000, a PRT range
+	 * at 0x300000000 marked executable, BO 3 nowhere */
+	struct gpu3d_map maps[3] = {
+		{ 0x100000000ull, 0x2000, 0, &sSuBo[2], GPU3D_AMDGPU_VM_PAGE_READABLE | GPU3D_AMDGPU_VM_PAGE_EXECUTABLE },
+		{ 0x200000000ull, 0x1000, 0, &sSuBo[1], GPU3D_AMDGPU_VM_PAGE_READABLE },
+		{ 0x300000000ull, 0x1000, 0, NULL, GPU3D_AMDGPU_VM_PAGE_EXECUTABLE },
+	};
+	struct gpu3d_vm vm = { .map = maps, .n = 3, .cap = 3, .max = 3 };
+	struct g3s_env e = { false, true, false, &vm };
+	sSuF[1] = g3_fence_new(true, false, 5);
+	sSuF[2] = g3_fence_new(true, false, 3);
+	sSuF[3] = g3_fence_new(false, false, 0);	/* binary, no payload */
+	sSuF[4] = g3_fence_new(false, true, 0);		/* binary, signalled */
+	struct su* u = su_good();
+	/* BO 3 is the user fence BO; it must also be mapped only when listed: it is not listed */
+	status_t st = su_run(&e);
+	bool ok = st == B_OK && sSuReq.nib == 2 && sSuReq.ib_va[1] == 0x100000020ull && sSuReq.has_uf
+		&& sSuReq.uf_bo == &sSuBo[3] && sSuReq.nbos == 2 && sSuReq.bos[0] == &sSuBo[1] && sSuReq.bos[1] == &sSuBo[2]
+		&& sSuReq.wf[0] == sSuF[1] && sSuReq.sf[0] == sSuF[2] && sSuReq.sf[1] == sSuF[3];
+	check(ok, "SUBMIT validator: the good request (2 IBs, user fence, BOs 1 2 1, a wait and two signals) passes:"
+		" 2 IBs, 2 distinct BOs, the fences resolved");
+	int bad = 0, n = 0;
+	char fails[512] = "";
+#define SU_CASE(row, what, mutate, want) do { u = su_good(); mutate; st = su_run(&e); n++; \
+	if (st != (want)) { bad++; snprintf(fails + strlen(fails), sizeof(fails) - strlen(fails), " [row %d %s: 0x%x]", \
+		row, what, (unsigned)st); } } while (0)
+	/* row 1 */
+	SU_CASE(1, "reserved", u->s.reserved = 1, B_BAD_VALUE);
+	SU_CASE(1, "flag 2", u->s.flags = 2, B_BAD_VALUE);
+	SU_CASE(1, "NONBLOCK accepted", u->s.flags = GPU3D_SUBMIT_NONBLOCK, B_OK);
+	SU_CASE(1, "ring 1", u->s.ring = 1, B_BAD_VALUE);
+	SU_CASE(1, "engine COMPUTE", u->s.engine = GPU3D_ENGINE_COMPUTE, B_UNSUPPORTED);
+	SU_CASE(1, "engine DMA", u->s.engine = GPU3D_ENGINE_DMA, B_UNSUPPORTED);
+	SU_CASE(1, "engine 7", u->s.engine = 7, B_BAD_VALUE);
+	SU_CASE(1, "context 1 (not the client's)", u->s.context = 1, B_BAD_VALUE);
+	e.dead = true;
+	SU_CASE(1, "3D dead / ring hung", (void)0, B_NOT_ALLOWED);
+	e.dead = false;
+	e.gfx_up = false;
+	SU_CASE(1, "engine not up", (void)0, B_UNSUPPORTED);
+	e.gfx_up = true;
+	e.lost = true;
+	SU_CASE(1, "context lost", (void)0, B_CANCELED);
+	e.lost = false;
+	/* row 2 */
+	SU_CASE(2, "chunk_count 9", u->s.chunk_count = 9, B_BAD_VALUE);
+	SU_CASE(2, "bo_count 257", u->s.bo_count = 257, B_BAD_VALUE);
+	SU_CASE(2, "wait_count 257", u->s.wait_count = 257, B_BAD_VALUE);
+	SU_CASE(2, "signal_count 257", u->s.signal_count = 257, B_BAD_VALUE);
+	SU_CASE(2, "chunks pointer not user", u->s.chunks = 16, B_BAD_ADDRESS);
+	SU_CASE(2, "bos array past the user range", u->s.bos = SU_USER + sizeof(sSu) - 8, B_BAD_ADDRESS);
+	SU_CASE(2, "chunk_count 0 (a dependency job)", (u->s.chunk_count = 0, u->s.bo_count = 0), B_OK);
+	/* row 3 */
+	SU_CASE(3, "unknown chunk type 0x102", u->ch[1].type = 0x102, B_BAD_VALUE);
+	SU_CASE(3, "reserved chunk type 1", u->ch[1].type = 1, B_BAD_VALUE);
+	SU_CASE(3, "chunk flags", u->ch[0].flags = 1, B_BAD_VALUE);
+	SU_CASE(3, "two IB chunks", (u->s.chunk_count = 3, u->ch[2] = u->ch[0]), B_BAD_VALUE);
+	SU_CASE(3, "two user fence chunks", (u->s.chunk_count = 3, u->ch[2] = u->ch[1]), B_BAD_VALUE);
+	SU_CASE(3, "user fence size 8", u->ch[1].size = 8, B_BAD_VALUE);
+	SU_CASE(3, "chunk data not user", u->ch[1].data = 64, B_BAD_ADDRESS);
+	/* row 4 */
+	SU_CASE(4, "IB chunk size 0", u->ch[0].size = 0, B_BAD_VALUE);
+	SU_CASE(4, "IB chunk size 24", u->ch[0].size = 24, B_BAD_VALUE);
+	SU_CASE(4, "17 IBs", u->ch[0].size = 17 * 16, B_BAD_VALUE);
+	SU_CASE(4, "IB va not 32-byte aligned", u->ib[0].va += 4, B_BAD_VALUE);
+	SU_CASE(4, "IB size 0", u->ib[0].size_bytes = 0, B_BAD_VALUE);
+	SU_CASE(4, "IB size 6", u->ib[0].size_bytes = 6, B_BAD_VALUE);
+	SU_CASE(4, "IB size 4 MiB", u->ib[0].size_bytes = 4u << 20, B_BAD_VALUE);
+	SU_CASE(4, "IB flag CE", u->ib[0].flags = 1, B_BAD_VALUE);
+	SU_CASE(4, "IB flag PREAMBLE", u->ib[0].flags = 2, B_BAD_VALUE);
+	SU_CASE(4, "IB flag PREEMPT", u->ib[0].flags = 4, B_BAD_VALUE);
+	SU_CASE(4, "IB flag RESET_GDS_MAX_WAVE_ID", u->ib[0].flags = 16, B_BAD_VALUE);
+	SU_CASE(4, "IB flag SECURE", u->ib[0].flags = 32, B_BAD_VALUE);
+	SU_CASE(4, "IB flag TC_WB_NOT_INVALIDATE accepted", u->ib[0].flags = 8, B_OK);
+	SU_CASE(4, "IB in the 48-bit hole", u->ib[0].va = 0x800000000000ull, B_BAD_VALUE);
+	SU_CASE(4, "IB in the reserved bottom", u->ib[0].va = 0x8000, B_NOT_ALLOWED);
+	SU_CASE(4, "IB in the reserved top", u->ib[0].va = 0xffffffffffbf0000ull, B_NOT_ALLOWED);
+	SU_CASE(4, "IB unmapped", u->ib[0].va = 0x400000000ull, B_BAD_VALUE);
+	SU_CASE(4, "IB in a mapping without EXECUTABLE", u->ib[0].va = 0x200000000ull, B_BAD_VALUE);
+	SU_CASE(4, "IB in an executable PRT range", u->ib[0].va = 0x300000000ull, B_BAD_VALUE);
+	SU_CASE(4, "IB running past its mapping", u->ib[1].size_bytes = 0x2000, B_BAD_VALUE);
+	/* row 5 */
+	SU_CASE(5, "user fence reserved", u->uf.reserved = 1, B_BAD_VALUE);
+	SU_CASE(5, "user fence offset 4", u->uf.offset = 4, B_BAD_VALUE);
+	SU_CASE(5, "user fence offset size - 8 accepted", u->uf.offset = 8192 - 8, B_OK);
+	SU_CASE(5, "user fence offset size", u->uf.offset = 8192, B_BAD_VALUE);
+	SU_CASE(5, "user fence offset 2^64 - 8", u->uf.offset = ~7ull, B_BAD_VALUE);
+	SU_CASE(5, "user fence unknown BO", u->uf.bo = 9, B_BAD_VALUE);
+	/* row 6 */
+	SU_CASE(6, "unknown BO handle", u->bo[1].handle = 9, B_BAD_VALUE);
+	SU_CASE(6, "BO flag 4", u->bo[0].flags = 4, B_BAD_VALUE);
+	SU_CASE(6, "BO without a mapping in the VM", u->bo[1].handle = 3, B_BAD_VALUE);
+	/* row 7 */
+	SU_CASE(7, "unknown wait fence", u->w[0].fence = 9, B_BAD_VALUE);
+	SU_CASE(7, "wait flag 2", u->w[0].flags = 2, B_BAD_VALUE);
+	SU_CASE(7, "timeline wait at point 0", u->w[0].point = 0, B_BAD_VALUE);
+	SU_CASE(7, "timeline wait above last_queued", u->w[0].point = 6, B_BAD_VALUE);
+	SU_CASE(7, "timeline wait above last_queued with WAIT_FOR_SUBMIT",
+		(u->w[0].point = 6, u->w[0].flags = GPU3D_SYNC_WAIT_FOR_SUBMIT), B_OK);
+	SU_CASE(7, "binary wait at point 1", (u->w[0].fence = 4, u->w[0].point = 1), B_BAD_VALUE);
+	SU_CASE(7, "binary wait on a signalled payload", (u->w[0].fence = 4, u->w[0].point = 0), B_OK);
+	SU_CASE(7, "binary wait without a payload", (u->w[0].fence = 3, u->w[0].point = 0, u->s.signal_count = 1),
+		B_BAD_VALUE);
+	SU_CASE(7, "binary wait without a payload, WAIT_FOR_SUBMIT", (u->w[0].fence = 3, u->w[0].point = 0,
+		u->w[0].flags = GPU3D_SYNC_WAIT_FOR_SUBMIT, u->s.signal_count = 1), B_OK);
+	/* row 8 */
+	SU_CASE(8, "unknown signal fence", u->g[0].fence = 9, B_BAD_VALUE);
+	SU_CASE(8, "signal flags", u->g[0].flags = 1, B_BAD_VALUE);
+	SU_CASE(8, "timeline signal not above last_queued", u->g[0].point = 3, B_BAD_VALUE);
+	SU_CASE(8, "binary signal at point 1", u->g[1].point = 1, B_BAD_VALUE);
+	SU_CASE(8, "one fence signalled twice", u->g[1] = u->g[0], B_BAD_VALUE);
+	SU_CASE(8, "timeline waited at 5 and signalled at 6", (u->g[0].fence = 1, u->g[0].point = 6), B_OK);
+	SU_CASE(8, "timeline waited at 6 (WAIT_FOR_SUBMIT) and signalled at 6", (u->g[0].fence = 1, u->g[0].point = 6,
+		u->w[0].point = 6, u->w[0].flags = GPU3D_SYNC_WAIT_FOR_SUBMIT), B_BAD_VALUE);
+	SU_CASE(8, "binary waited and signalled", (u->w[0].fence = 4, u->w[0].point = 0, u->g[1].fence = 4),
+		B_BAD_VALUE);
+	/* row 9: the default context only (CONTEXT_CREATE is B_UNSUPPORTED) */
+	SU_CASE(9, "context 5", u->s.context = 5, B_BAD_VALUE);
+	SU_CASE(9, "context -1", u->s.context = -1, B_BAD_VALUE);
+#undef SU_CASE
+	char what[700];
+	snprintf(what, sizeof(what), "SUBMIT validator: %d cases over rows 1-9 of 7.4 (row 10, the job limits, is the"
+		" driver's queue: box test submit-neg) each give their status%s", n, fails);
+	check(bad == 0, what);
+	for (int i = 1; i <= 4; i++)
+		g3_fence_put(sSuF[i]);
 }
 
 int
@@ -2563,6 +2845,7 @@ main(int argc, char** argv)
 	gpu3d_fence_cases();
 	gpu3d_heap_cases();
 	gpu3d_vm_cases();
+	gpu3d_submit_cases();
 	printf("host selftest: %s (%d failed, %d skipped)\n", sBad == 0 ? "PASS" : "FAIL", sBad,
 		sSkipped);
 	return sBad != 0;

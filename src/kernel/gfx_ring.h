@@ -64,6 +64,12 @@
 #define GCVM_INVALIDATE_ENG0_ADDR_RANGE_LO32	0x0a4bc
 #define GCVM_INVALIDATE_ENG0_ADDR_RANGE_HI32	0x0a4c0
 #define SH_MEM_BASES				0x2a78c	/* regSH_MEM_BASES 0x09e3, BASE_IDX 1 */
+/* every VMID's SH_MEM_CONFIG (DEFAULT_SH_MEM_CONFIG: ADDRESS_MODE_64, ALIGNMENT UNALIGNED, INITIAL_INST_PREFETCH
+ * 3) and, VMIDs 1-15, SH_MEM_BASES (PRIVATE_BASE 0x1000, SHARED_BASE 0x2000: gmc_v11_0.c:633-637), as
+ * gfx_v11_0_constants_init programs them (gfx_v11_0.c:2258-2271) */
+#define GFX_SH_MEM_CONFIG			0xc00cu
+#define GFX_SH_MEM_BASES			(0x2000u << 16 | 0x1000u)
+#define RLC_SPM_MC_CNTL				0x2a608	/* regRLC_SPM_MC_CNTL 0x0982, BASE_IDX 1; RLC_SPM_VMID 3:0 */
 /* GCVM_CONTEXTn_CNTL as gfxhub_v3_0_setup_vmid_config + amdgpu_gmc_set_vm_fault_masks leave it:
  * ENABLE_CONTEXT, PAGE_TABLE_DEPTH 3, BLOCK_SIZE 0, RETRY_PERMISSION_OR_INVALID_PAGE_FAULT 0 (the
  * fields under GCVM_CTX_MASK), the seven *_FAULT_ENABLE_DEFAULT and *_ENABLE_INTERRUPT (bits 9-22) */
@@ -91,6 +97,14 @@
 #define CP_RB_WPTR_DELAY			0x08704
 #define CP_RB_VMID				0x0c144
 #define GRBM_GFX_CNTL				0x2a400
+/* step 7: the per-VMID registers gfx_v11_0_init_compute_vmid / init_gds_vmid program (gc_11_0_0_offset.h:
+ * SPI_GDBG_PER_VMID_CNTL 0x1f72 base 0 is banked by GRBM_GFX_CNTL.VMID like SH_MEM_*; the GDS ones are
+ * one register per VMID: GDS_VMID0_BASE/SIZE 0x20a0/0x20a1 + 2n, GWS 0x20c0 + n, OA 0x20d0 + n) */
+#define SPI_GDBG_PER_VMID_CNTL			0x0c748
+#define GDS_VMID0_BASE				0x0cc00
+#define GDS_VMID0_SIZE				0x0cc04
+#define GDS_GWS_VMID0				0x0cc80
+#define GDS_OA_VMID0				0x0ccc0
 #define CP_RB0_CNTL				0x0c104
 #define CP_RB0_WPTR				0x0c150
 #define CP_RB0_WPTR_HI				0x0c154
@@ -206,6 +220,9 @@ bool gfx_run_allows(uint32 byteoff);
 /* step 6: the VM fault handler's one write, GCVM_L2_PROTECTION_FAULT_CNTL bit 0
  * (CLEAR_PROTECTION_FAULT_STATUS_ADDR, gmc_v11_0.c:138); the caller checks the mask is bit 0 */
 bool gfx_vm_runtime_allows(uint32 byteoff);
+/* step 7 (U1 read-back): GRBM_GFX_CNTL with only a VMID (bits 7:4) selected, the bank select of the
+ * per-VMID registers (soc21_grbm_select(0, 0, 0, vmid)); host_run_banked_rd32 restores 0 */
+bool gfx_bank_runtime_allows(uint32 byteoff, uint32 v);
 
 /*
  * The GFX window (host.h GFX_CARVE_OFFSET): the firmware staging area of S2 first (it must stay

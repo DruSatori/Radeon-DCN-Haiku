@@ -373,8 +373,8 @@ gfx_golden(void)
 	 * (0x2000) (gmc_v11_0.c:633-637); GRBM_GFX_CNTL.VMID (bits 7:4) selects the copy */
 	for (uint32 i = 1; i < 16; i++) {
 		W_NV(s, GRBM_GFX_CNTL, i << 4);
-		W(s, SH_MEM_CONFIG, 0xc00c);
-		W(s, SH_MEM_BASES, 0x2000u << 16 | 0x1000u);
+		W(s, SH_MEM_CONFIG, GFX_SH_MEM_CONFIG);
+		W(s, SH_MEM_BASES, GFX_SH_MEM_BASES);
 	}
 	W_NV(s, GRBM_GFX_CNTL, 0);
 	uint32 n = pm4_clear_state(sPkt), bad = 0;
@@ -1242,6 +1242,9 @@ gfx_rings(const char** why)
 #define RUN_DST		0x800
 static int32 sRunBusy;
 static bool sRunDead;	/* a run timed out or faulted: no more jobs until reboot */
+/* step 7: the seq of a job that timed out (gfx_ring_hang), 0: none. While set the ring takes no job
+ * (the hung one may still run); cleared once the fence passes it (gfx_retire) */
+static volatile uint64 sHungSeq;
 
 static void
 gfx_kick(void)
@@ -1376,7 +1379,7 @@ gfx_run_test(uint32 n)
 	const char* s = "gpu3d-ring";
 	uint32 v;
 	bigtime_t dt;
-	if (!sCpLive || !sSdmaLive || sRunDead) {
+	if (!sCpLive || !sSdmaLive || sRunDead || sHungSeq != 0) {
 		report("%s: the rings are not live (gfx_bringup off, a stage or an earlier run failed)\n", s);
 		return B_NO_INIT;
 	}
@@ -1410,12 +1413,15 @@ static struct { uint64 seq; void* arg; } sKjob[KJOB_MAX];
 static spinlock sKjobLock = B_SPINLOCK_INITIALIZER;
 static uint32 sKjobPkt[512];	/* sRunBusy; a VM job frame is up to 46 + 255 dwords */
 
-/* vm: a job in a client VM (step 6), else WRITE_DATA v at mc */
+/* vm: a job in a client VM (step 6), else WRITE_DATA v at mc; wait: for ring space (bounded), else
+ * B_WOULD_BLOCK at once (the step 7 scheduler) */
 static status_t
-kjob(const struct gpu3d_vmjob* vm, uint64 mc, uint32 v, bool intr, void* arg, uint64* seq)
+kjob(const struct gpu3d_vmjob* vm, uint64 mc, uint32 v, bool intr, bool wait, void* arg, uint64* seq)
 {
 	if (!sCpLive || sRunDead)
 		return B_NO_INIT;
+	if (sHungSeq != 0)
+		return B_NOT_ALLOWED;
 	if (atomic_test_and_set(&sRunBusy, 1, 0) != 0)
 		return B_BUSY;
 	status_t st = B_OK;
@@ -1425,7 +1431,9 @@ kjob(const struct gpu3d_vmjob* vm, uint64 mc, uint32 v, bool intr, void* arg, ui
 		: gpu3d_gfx_kjob(sKjobPkt, sGfx.wptr, mc, v, wb_mc(WB_GFX_FENCE), sGfx.seq + 1, intr);
 	if (atomic_get(&sKjobN) == KJOB_MAX)
 		st = B_BUSY;	/* only gfx_retire removes entries, and sRunBusy keeps other adders out */
-	else if (!run_wait(false, 0, n))
+	else if (!wait && gpu3d_ring_space(&sGfx, ring_rptr(false)) < n)
+		st = B_WOULD_BLOCK;
+	else if (wait && !run_wait(false, 0, n))
 		st = B_TIMED_OUT;	/* the ring is stuck: no job, nothing pending */
 	if (st == B_OK) {
 		gpu3d_ring_emit(&sGfx, sKjobPkt, n);
@@ -1446,17 +1454,36 @@ kjob(const struct gpu3d_vmjob* vm, uint64 mc, uint32 v, bool intr, void* arg, ui
 }
 
 status_t
-gfx_kjob(uint64 mc, uint32 v, bool intr, void* arg, uint64* seq)
+gfx_kjob(uint64 mc, uint32 v, bool intr, bool wait, void* arg, uint64* seq)
 {
-	return kjob(NULL, mc, v, intr, arg, seq);
+	return kjob(NULL, mc, v, intr, wait, arg, seq);
 }
 
 status_t
-gfx_vmjob(const struct gpu3d_vmjob* j, void* arg, uint64* seq)
+gfx_vmjob(const struct gpu3d_vmjob* j, bool wait, void* arg, uint64* seq)
 {
-	if (j->vmid == 0 || j->vmid > 15 || j->ib_dw == 0 || (j->ib_va & 3) != 0)
+	if (j->vmid == 0 || j->vmid > 15 || j->nib == 0 || j->nib > GPU3D_VMJOB_IBS)
 		return B_BAD_VALUE;	/* never VMID 0: client jobs stay off the FB aperture (spec 7.2 item 5) */
-	return kjob(j, 0, 0, true, arg, seq);
+	for (uint32 i = 0; i < j->nib; i++)
+		if (j->ib_dw[i] == 0 || (j->ib_va[i] & 3) != 0)
+			return B_BAD_VALUE;
+	return kjob(j, 0, 0, true, wait, arg, seq);
+}
+
+/* step 7: the job at seq timed out; the ring takes no job until the fence passes it */
+void
+gfx_ring_hang(uint64 seq)
+{
+	sHungSeq = seq;
+	report("gpu3d: gfx ring 0 HUNG at seq %llu (fence %llu, rptr 0x%llx, wptr 0x%llx, CP_STAT 0x%08x, GRBM_STATUS"
+		" 0x%08x): no job is emitted until it retires\n", (unsigned long long)seq, (unsigned long long)gfx_fence(),
+		(unsigned long long)ring_rptr(false), (unsigned long long)sGfx.wptr, rd(CP_STAT_REG), rd(GRBM_STATUS_REG));
+}
+
+bool
+gfx_seq_done(uint64 seq)
+{
+	return gfx_fence() >= seq;
 }
 
 /* the kernel jobs the gfx fence has reached (all: every one); irq: found on an EOP IV, else by the
@@ -1478,6 +1505,12 @@ gfx_retire(bool irq, bool all)
 	atomic_set(&sKjobN, k);
 	release_spinlock(&sKjobLock);
 	restore_interrupts(cs);
+	uint64 h = sHungSeq;
+	if (h != 0 && f >= h) {
+		sHungSeq = 0;
+		report("gpu3d: gfx ring 0: the hung job (seq %llu) retired (fence %llu); the ring takes jobs again\n",
+			(unsigned long long)h, (unsigned long long)f);
+	}
 	for (int i = 0; i < n; i++)
 		gpu3d_kjob_done(done[i], irq);
 }

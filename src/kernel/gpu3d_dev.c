@@ -17,8 +17,19 @@
  * Step 6: a per-client GPU VM (gpu3d_vm.c: 4-level tables from a page-table pool at the start of the
  * 3D heap, mapped uncached; Linux's geometry, D3), GPU3D_AMDGPU_VA_OP, VMIDs 1-15 bound per client
  * (D12), the VM fault handler's client marking, and kernel-built jobs in a client VM (the dev command
- * gpu3d-vm). Mappings hold a BO reference each (spec 6.2: a mapped BO is never released). No SUBMIT
- * yet (step 7).
+ * gpu3d-vm). Mappings hold a BO reference each (spec 6.2: a mapped BO is never released).
+ * Step 7: GPU3D_SUBMIT on engine GFX ring 0 (spec 3.3 "Submit", 6.4, 7.4): the validator in
+ * gpu3d_submit.c, a job per SUBMIT on the client's in-order queue, one scheduler thread for the ring
+ * (round robin over the clients whose queue head has every wait point signalled), the job frame of
+ * gpu3d_gfx_vmjob in the client's VM, completion on the EOP IV (gpu3d_kjob_done): user fence, signal
+ * points, queue timeline. A job holds a reference on each listed BO and on the user-fence BO, and
+ * keeps its client (VM, page tables, VMID) alive: a client freed with emitted jobs becomes a zombie,
+ * torn down when they retired; a BO that leaves the VM (VA_OP, teardown) while the client has jobs in
+ * flight is released only after those jobs (deferred puts). A job unfinished 2 s after it became the
+ * oldest marks its client LOST|GUILTY, every other client with an emitted job LOST|INNOCENT, cancels
+ * the queued jobs, and quarantines: the ring takes no job (gfx_ring_hang), the VMIDs of emitted jobs
+ * are stuck, and nothing those jobs can reach is freed, until the hung job retires (no recovery yet,
+ * step 9; a leak until reboot is accepted). A VM fault marks the VMID's client LOST|GUILTY|PAGE_FAULT.
  *
  * Other gpu3d opcodes are B_NO_INIT before CLIENT_INIT and B_UNSUPPORTED after it, anything else is
  * B_DEV_INVALID_IOCTL. ioctl rule (spec 3.1): length == sizeof the struct, one copy in, validation of
@@ -37,6 +48,7 @@
 #include "gpu3d_fence.h"
 #include "gpu3d_heap.h"
 #include "gpu3d_ring.h"
+#include "gpu3d_submit.h"
 #include "gpu3d_vm.h"
 
 /* private kernel API (fs/devfs.h, vm/vm.h, util/Random.h, team.h are C++ or private; prototypes as at
@@ -61,10 +73,13 @@ team_id team_get_current_team_id(void);
 	| GPU3D_AMDGPU_BO_VM_ALWAYS_VALID | GPU3D_AMDGPU_BO_EXPLICIT_SYNC | GPU3D_AMDGPU_BO_COHERENT \
 	| GPU3D_AMDGPU_BO_DISCARDABLE)
 #define FEATURES	(GPU3D_FEAT_BO_SHARE | GPU3D_FEAT_BO_IMPORT_AREA | GPU3D_FEAT_FENCE_SHARE \
-	| GPU3D_FEAT_CPU_COHERENT | GPU3D_FEAT_CLIENT_VM)
+	| GPU3D_FEAT_CPU_COHERENT | GPU3D_FEAT_CLIENT_VM | GPU3D_FEAT_USER_FENCE)
 #define PT_POOL_PAGES	2048	/* 8 MiB of page tables at the start of the 3D heap */
 #define PT_CLIENT_MAX	512	/* tables per client (a hostile client cannot take the pool alone) */
 #define MAX_MAPS	4096	/* mapping pieces per client */
+#define MAX_JOBS	64	/* unfinished jobs per client (gpu3d_info.max_jobs_in_flight) */
+#define MAX_QUEUED	256	/* jobs queued, not yet emitted, on the gfx ring (all clients) */
+#define JOB_TIMEOUT	2000000	/* us after a job became the oldest unfinished one (Linux's default, L7) */
 #define VA_FLAGS	(GPU3D_AMDGPU_VM_PAGE_READABLE | GPU3D_AMDGPU_VM_PAGE_WRITEABLE \
 	| GPU3D_AMDGPU_VM_PAGE_EXECUTABLE | GPU3D_AMDGPU_VM_PAGE_PRT | GPU3D_AMDGPU_VM_MTYPE_MASK \
 	| GPU3D_AMDGPU_VM_PAGE_NOALLOC)
@@ -90,8 +105,15 @@ struct bo_h {			/* a BO handle and its CPU mapping (area -1: none) */
 	uint32 access;		/* BO_CPU_ACCESS nesting */
 };
 
+struct job;
+struct dput {			/* a BO reference the VM dropped while jobs of the client were unfinished */
+	struct dput* next;
+	struct bo* bo;
+	uint64 tag;		/* released when every job numbered <= tag finished */
+};
+
 struct client {
-	struct client* next;	/* sClientList */
+	struct client* next;	/* sClientList, or sZombies / sReap once freed with emitted jobs */
 	int32 init;		/* 1 once CLIENT_INIT succeeded (atomic test-and-set: exactly once) */
 	uint32 id;
 	uint64 features;
@@ -107,6 +129,16 @@ struct client {
 	uint64 fault_addr;
 	uint32 fault_status, fault_vmid;
 	bool fault_write;
+	/* step 7 (sLock) */
+	uint32 ctx;		/* the default context's GPU3D_CTX_* */
+	struct job *qhead, *qtail;	/* queued, not yet emitted, in order */
+	uint32 njobs;		/* unfinished: queued + emitted (MAX_JOBS) */
+	uint64 jnum;		/* the last job number given */
+	struct g3_fence* qf;	/* the queue timeline (one reference) */
+	int32 qh;		/* its handle */
+	struct dput* dputs;
+	bool dying, zombie;
+	bool restore;		/* the VMID-restore page is mapped in its VM (bo_lock) */
 };
 
 struct share {
@@ -115,9 +147,33 @@ struct share {
 	void* obj;
 };
 
-struct kjob {			/* a kernel job's completion: an sp to complete, a BO to release */
+struct kjob {			/* a kernel job's completion: an sp to complete, a BO to release, or a SUBMIT job */
 	struct g3_sp* sp;
 	struct bo* bo;
+	struct job* job;
+};
+
+struct job {			/* one SUBMIT (sLock) */
+	struct kjob k;		/* the retire path's argument (k.job == this) */
+	struct job* next;	/* the client's queue, then sEmit */
+	struct client* c;
+	uint64 num;		/* the client's job number */
+	uint64 seq;		/* the ring's, once emitted */
+	uint64 point;		/* on the client's queue timeline */
+	uint32 vmid;		/* emitted with (0: no IB) */
+	bool emitted;
+	bool emitting, early;	/* the scheduler is between kick and bookkeeping; it retired meanwhile */
+	int32 pending;		/* wait points not yet signalled */
+	uint32 nib;
+	uint64 ib_va[G3S_MAX_IBS];
+	uint32 ib_dw[G3S_MAX_IBS];
+	struct bo* uf_bo;	/* a reference */
+	uint64 uf_off;
+	struct g3_sp* qsp;	/* the queue timeline's point */
+	uint32 nbo, nsig, nwait;
+	struct bo** bo;		/* references */
+	struct g3_sp** sig;
+	struct g3_node* wn;
 };
 
 static char sName[B_OS_NAME_LENGTH];	/* empty: not published */
@@ -138,6 +194,22 @@ static uint8* sPt;
 static uint64 sPtPa;
 static struct gpu3d_vmids sVmids;
 static int32 sVmFaults;
+/* step 7: the scheduler of gfx ring 0 (sLock) */
+static thread_id sSched = -1;
+static sem_id sSchedSem = -1, sSpaceSem = -1, sEmitLock = -1;
+static int32 sStop;
+static struct job *sEmit, *sEmitTail;	/* emitted, unretired SUBMIT jobs in ring order */
+static bigtime_t sOldest;		/* when sEmit's head became the oldest */
+static uint32 sQueued, sEmitted;
+static bool sHung;			/* a job timed out and has not retired */
+static uint64 sHungSeq;
+static struct client *sZombies, *sReap;
+static uint32 sRrId;			/* the client served last (round robin) */
+static uint32 sJobsDone, sJobsCancelled, sTimeouts;
+static struct dput* sPuts;		/* released BO references waiting for bo_put outside sLock */
+static struct bo* sRestore;		/* the kernel page holding gpu3d_vmid_restore_ib (never freed) */
+static status_t bo_alloc(uint64 size, uint64 align, uint32 domain, uint32 flags, struct bo** out);
+static int32 sched_thread(void* unused);
 
 static void
 lock(void)
@@ -285,6 +357,25 @@ gpu3d_publish(void)
 		gpu3d_free();
 		return;
 	}
+	struct bo* rb = NULL;	/* step 7: the VMID-restore IB page */
+	if (bo_alloc(B_PAGE_SIZE, 0, GPU3D_DOMAIN_DEVICE, GPU3D_BO_NO_CPU_ACCESS, &rb) == B_OK) {
+		uint32 ib[GPU3D_RESTORE_DW];
+		gpu3d_vmid_restore_ib(ib);
+		memcpy(rb->kaddr, ib, sizeof(ib));
+		__asm__ __volatile__("sfence" ::: "memory");
+		sRestore = rb;
+	}
+	sSchedSem = create_sem(0, "gpu3d scheduler");
+	sSpaceSem = create_sem(0, "gpu3d job slots");
+	sEmitLock = create_sem(1, "gpu3d emit");
+	sSched = sRestore != NULL && sSchedSem >= 0 && sSpaceSem >= 0 && sEmitLock >= 0
+		? spawn_kernel_thread(sched_thread, "gpu3d gfx scheduler", B_NORMAL_PRIORITY, NULL) : -1;
+	if (sSched < 0 || resume_thread(sSched) != B_OK) {
+		report("gpu3d: no scheduler thread; node not published\n");
+		sName[0] = '\0';
+		gpu3d_free();
+		return;
+	}
 	status_t st = devfs_rescan_driver(DRIVER_NAME);
 	report("gpu3d: node /dev/%s %s (api %u, amdgpu extension %u); 3D heap VRAM 0x%llx-0x%llx (%u"
 		" pages, MC 0x%llx), GTT cap %llu MiB of %llu MiB RAM\n", sName,
@@ -306,6 +397,20 @@ gpu3d_node(void)
 void
 gpu3d_free(void)
 {
+	if (sSched >= 0) {	/* unfinished jobs and zombies are left as they are (a leak at unload) */
+		status_t r;
+		atomic_set(&sStop, 1);
+		release_sem(sSchedSem);
+		wait_for_thread(sSched, &r);
+		sSched = -1;
+	}
+	if (sSchedSem >= 0)
+		delete_sem(sSchedSem);
+	if (sSpaceSem >= 0)
+		delete_sem(sSpaceSem);
+	if (sEmitLock >= 0)
+		delete_sem(sEmitLock);
+	sSchedSem = sSpaceSem = sEmitLock = -1;
 	if (sPtArea >= 0)
 		delete_area(sPtArea);
 	sPtArea = -1;
@@ -1101,17 +1206,40 @@ pt_pte(void* ctx, void* bo, uint64 off, uint32 flags)
 	return gpu3d_pte(pe.address, flags, true, coherent);
 }
 
+/* the number of the client's oldest unfinished job (emitted jobs are older than queued ones),
+ * UINT64_MAX: none (sLock) */
+static uint64
+oldest(struct client* c)
+{
+	for (struct job* j = sEmit; j != NULL; j = j->next)
+		if (j->c == c)
+			return j->num;
+	return c->qhead != NULL ? c->qhead->num : UINT64_MAX;
+}
+
+/* a mapping's BO reference; one the VM drops while the client has unfinished jobs is kept until they
+ * finished (spec 6.2 "release is deferred": a job may still reach the BO through its old mapping or a
+ * stale TLB entry); without memory for the note the reference is kept for good (never freed early) */
 static void
 pt_bo_ref(void* ctx, void* bo, int d)
 {
+	struct client* c = ctx;
 	struct bo* b = bo;
-	if (d < 0) {
-		bo_put(b);
+	lock();
+	if (d > 0) {
+		b->ref++;
+		unlock();
 		return;
 	}
-	lock();
-	b->ref++;
+	bool defer = oldest(c) != UINT64_MAX;
+	struct dput* p = defer ? malloc(sizeof(*p)) : NULL;
+	if (p != NULL) {
+		*p = (struct dput){ c->dputs, b, c->jnum };
+		c->dputs = p;
+	}
 	unlock();
+	if (!defer)
+		bo_put(b);
 }
 
 static struct gpu3d_vm_ops
@@ -1172,6 +1300,7 @@ gpu3d_vm_fault(uint32 vmid, uint64 addr, uint32 status, bool write, bool iv)
 		lock();
 		struct client* c = vmid >= 1 && vmid <= 15 ? sVmids.owner[vmid] : NULL;
 		if (c != NULL) {
+			c->ctx |= GPU3D_CTX_LOST | GPU3D_CTX_GUILTY | GPU3D_CTX_PAGE_FAULT;	/* spec 6.3 */
 			c->fault_addr = addr;
 			c->fault_status = status;
 			c->fault_vmid = vmid;
@@ -1187,7 +1316,528 @@ gpu3d_vm_fault(uint32 vmid, uint64 addr, uint32 status, bool write, bool iv)
 			" %s%u%s\n", iv ? "IV" : "polled status", vmid, (unsigned long long)addr, write ? "write" : "read",
 			status, gfx_fault_client(status), (status >> 9) & 0xff, (status >> 4) & 0xf, (status >> 8) & 1,
 			(status >> 1) & 7, status & 1, id != 0 ? "gpu3d client " : "no client holds the VMID",
-			id, id != 0 ? " marked FAULTED; the engine keeps running" : "");
+			id, id != 0 ? " marked FAULTED (context LOST); the engine keeps running" : "");
+}
+
+/* ---- step 7: SUBMIT, the job queue and the scheduler of gfx ring 0 ---- */
+
+/* the BO references released by finished jobs, bo_put outside sLock */
+static void
+drain(void)
+{
+	lock();
+	struct dput* d = sPuts;
+	sPuts = NULL;
+	unlock();
+	while (d != NULL) {
+		struct dput* n = d->next;
+		bo_put(d->bo);
+		free(d);
+		d = n;
+	}
+}
+
+/* sLock: the deferred references every job up to their tag has finished */
+static void
+release_dputs(struct client* c)
+{
+	uint64 o = oldest(c);
+	for (struct dput** p = &c->dputs; *p != NULL; ) {
+		struct dput* d = *p;
+		if (d->tag < o) {
+			*p = d->next;
+			d->next = sPuts;
+			sPuts = d;
+		} else
+			p = &d->next;
+	}
+}
+
+/*
+ * sLock: the job leaves its list and finishes. ran: retired by the GPU (the user fence is written
+ * first, spec 4.1 / D6), else cancelled (it never ran). Either way its points signal (spec 3.3: a
+ * cancelled job still signals, with the context marked lost by the caller). The references it holds
+ * are dropped by job_free, outside sLock.
+ */
+static void
+job_end(struct job* j, bool ran)
+{
+	struct client* c = j->c;
+	if (ran && j->uf_bo != NULL) {
+		*(volatile uint64*)(j->uf_bo->kaddr + j->uf_off) = j->point;
+		__asm__ __volatile__("sfence" ::: "memory");	/* a device BO's kernel view is WC */
+	}
+	for (uint32 i = 0; i < j->nwait; i++)
+		if (j->wn[i].f != NULL)
+			g3_node_del(&j->wn[i]);
+	for (uint32 i = 0; i < j->nsig; i++) {
+		g3_sp_complete(j->sig[i]);
+		g3_sp_put(j->sig[i]);
+	}
+	g3_sp_complete(j->qsp);
+	g3_sp_put(j->qsp);
+	if (j->emitted) {
+		struct job *prev = NULL, **p = &sEmit;
+		while (*p != j) {
+			prev = *p;
+			p = &(*p)->next;
+		}
+		*p = j->next;
+		if (sEmitTail == j)
+			sEmitTail = prev;
+		if (prev == NULL)
+			sOldest = system_time();	/* the next job is the oldest from now on */
+		sEmitted--;
+		sJobsDone++;
+	} else {
+		sQueued--;
+		sJobsCancelled++;
+	}
+	c->njobs--;
+	release_dputs(c);
+	if (c->zombie && oldest(c) == UINT64_MAX) {	/* its last job: the scheduler tears it down */
+		struct client** z = &sZombies;
+		while (*z != c)
+			z = &(*z)->next;
+		*z = c->next;
+		c->zombie = false;
+		c->next = sReap;
+		sReap = c;
+	}
+	if (sEmit == NULL && sHung) {	/* the engine is idle again: proven, the quarantine ends */
+		sHung = false;
+		sVmids.stuck = 0;
+		report("gpu3d: every emitted job retired; VMIDs released, the ring takes SUBMIT jobs again\n");
+	}
+	release_sem_etc(sSpaceSem, 1, B_DO_NOT_RESCHEDULE);
+	release_sem_etc(sSchedSem, 1, B_DO_NOT_RESCHEDULE);
+}
+
+/* no lock: the job's BO references, the job */
+static void
+job_free(struct job* j)
+{
+	for (uint32 i = 0; i < j->nbo; i++)
+		bo_put(j->bo[i]);
+	if (j->uf_bo != NULL)
+		bo_put(j->uf_bo);
+	free(j);
+}
+
+static void
+free_jobs(struct job* j)
+{
+	while (j != NULL) {
+		struct job* n = j->next;
+		job_free(j);
+		j = n;
+	}
+}
+
+/* sLock: every queued job of c ends unrun, onto *out (job_free after unlock) */
+static void
+cancel_queue(struct client* c, struct job** out)
+{
+	while (c->qhead != NULL) {
+		struct job* j = c->qhead;
+		c->qhead = j->next;
+		if (c->qhead == NULL)
+			c->qtail = NULL;
+		job_end(j, false);
+		j->next = *out;
+		*out = j;
+	}
+}
+
+/* fence signal context (sLock): one wait point of the job is signalled */
+static void
+job_wait_fn(struct g3_node* n)
+{
+	struct job* j = n->arg;
+	if (--j->pending == 0)
+		release_sem_etc(sSchedSem, 1, B_DO_NOT_RESCHEDULE);
+}
+
+/* sLock: the next ready queue head, round robin over the clients from the one served last */
+static struct job*
+pick(void)
+{
+	struct client* start = sClientList;
+	for (struct client* c = sClientList; c != NULL; c = c->next)
+		if (c->id == sRrId) {
+			start = c->next;
+			break;
+		}
+	for (struct client* c = start; c != NULL; c = c->next)
+		if (c->qhead != NULL && c->qhead->pending == 0)
+			return c->qhead;
+	for (struct client* c = sClientList; c != start; c = c->next)
+		if (c->qhead != NULL && c->qhead->pending == 0)
+			return c->qhead;
+	return NULL;
+}
+
+/*
+ * The scheduler: one ready job onto the ring (false: none, no VMID, or no room yet). The job moves to
+ * sEmit before the kick (its EOP may be handled before this thread runs again) and back to the queue
+ * head if the ring refused it. Its VM is bound and flushed when the VMID is new to it or the tables
+ * changed since its last flush; the client's busy count keeps the free hook out meanwhile. sEmitLock
+ * orders this against gpu3d-vm (the dev command), the other user of the client's VMID and flush state.
+ */
+static bool
+emit_one(void)
+{
+	acquire_sem(sEmitLock);
+	lock();
+	struct job* j = sHung ? NULL : pick();
+	struct client* c = j != NULL ? j->c : NULL;
+	struct gpu3d_vmjob vj;
+	bool bind = false, flush = false;
+	uint64 tlb = 0;
+	if (j != NULL && j->nib > 0) {
+		uint32 vmid = gpu3d_vmid_get(&sVmids, c, c->vm.vmid, &bind);
+		if (vmid == 0)
+			j = NULL;	/* every other VMID is stuck behind a hung job */
+		else {
+			c->vm.vmid = vmid;
+			tlb = c->vm.tlb_seq;
+			flush = bind || c->vm.flushed_seq != tlb;
+			memset(&vj, 0, sizeof(vj));
+			vj.vmid = vmid;
+			vj.pt_base = flush ? gpu3d_pde(c->vm.root) : 0;
+			vj.restore_va = GPU3D_RESTORE_VA;	/* every SUBMIT client has it (submit) */
+			vj.nib = j->nib;
+			memcpy(vj.ib_va, j->ib_va, sizeof(vj.ib_va));
+			memcpy(vj.ib_dw, j->ib_dw, sizeof(vj.ib_dw));
+		}
+	}
+	if (j == NULL) {
+		unlock();
+		release_sem(sEmitLock);
+		return false;
+	}
+	c->qhead = j->next;
+	if (c->qhead == NULL)
+		c->qtail = NULL;
+	for (uint32 i = 0; i < j->nwait; i++)	/* all ready: the nodes go now */
+		if (j->wn[i].f != NULL)
+			g3_node_del(&j->wn[i]);
+	j->next = NULL;
+	j->emitted = true;
+	j->vmid = j->nib > 0 ? vj.vmid : 0;
+	if (sEmitTail != NULL)
+		sEmitTail->next = j;
+	else {
+		sEmit = j;
+		sOldest = system_time();
+	}
+	sEmitTail = j;
+	sQueued--;
+	sEmitted++;
+	sRrId = c->id;
+	j->emitting = true;
+	atomic_add(&c->busy, 1);
+	unlock();
+	uint64 seq = 0;
+	status_t st = j->nib > 0 ? gfx_vmjob(&vj, false, &j->k, &seq) : gfx_kjob(0, 0, true, false, &j->k, &seq);
+	lock();
+	j->emitting = false;
+	struct job* done = NULL;
+	if (st == B_OK) {
+		j->seq = seq;
+		if (flush)
+			c->vm.flushed_seq = tlb;
+		if (j->early) {	/* its retire came first and left it to this thread */
+			job_end(j, true);
+			done = j;
+		}
+	} else {	/* not on the ring: back to the head of its queue */
+		struct job *prev = NULL, **p = &sEmit;
+		while (*p != j) {
+			prev = *p;
+			p = &(*p)->next;
+		}
+		*p = NULL;	/* it is the tail: sEmitLock kept every other emission out */
+		sEmitTail = prev;
+		j->emitted = false;
+		sEmitted--;
+		sQueued++;
+		j->next = c->qhead;
+		c->qhead = j;
+		if (c->qtail == NULL)
+			c->qtail = j;
+		if (bind)	/* never programmed: the next job binds again */
+			gpu3d_vmid_put(&sVmids, c, c->vm.vmid);
+	}
+	unlock();
+	atomic_add(&c->busy, -1);
+	release_sem(sEmitLock);
+	if (done != NULL) {
+		job_free(done);
+		drain();
+	}
+	return st == B_OK;
+}
+
+/*
+ * The 2 s timer (spec 6.4 "Hang and recovery", v1 without recovery): the oldest emitted job unfinished
+ * 2 s after it became the oldest (and its fence not reached) hung. Its client is LOST|GUILTY, every
+ * other client with an emitted job LOST|INNOCENT, every queued job is cancelled (LOST|INNOCENT for its
+ * client). Quarantine until it retires: the ring takes no job (gfx_ring_hang), the VMIDs of the emitted
+ * jobs are stuck, and their clients (VM, tables, BOs) stay alive as long as their jobs are unfinished.
+ */
+static void
+hang_check(void)
+{
+	struct job* cancelled = NULL;
+	lock();
+	struct job* h = sEmit;
+	bool hung = h != NULL && !sHung && h->seq != 0 && system_time() - sOldest > JOB_TIMEOUT
+		&& !gfx_seq_done(h->seq);
+	uint32 id = 0, vmid = 0, emitted = 0, ncan = sJobsCancelled;
+	uint64 num = 0;
+	if (hung) {
+		sHung = true;
+		sHungSeq = h->seq;
+		sTimeouts++;
+		id = h->c->id;
+		vmid = h->vmid;
+		num = h->num;
+		h->c->ctx |= GPU3D_CTX_LOST | GPU3D_CTX_GUILTY;
+		for (struct job* e = sEmit; e != NULL; e = e->next) {
+			if (e->c != h->c)
+				e->c->ctx |= GPU3D_CTX_LOST | GPU3D_CTX_INNOCENT;
+			if (e->vmid != 0)
+				sVmids.stuck |= 1u << e->vmid;
+			emitted++;
+		}
+		for (struct client* c = sClientList; c != NULL; c = c->next)
+			if (c->qhead != NULL) {
+				c->ctx |= GPU3D_CTX_LOST | (c != h->c ? GPU3D_CTX_INNOCENT : 0);
+				cancel_queue(c, &cancelled);
+			}
+		ncan = sJobsCancelled - ncan;
+	}
+	uint64 seq = sHungSeq;
+	uint32 stuck = sVmids.stuck, tables = sPtHeap.used, heap = sHeap.used;
+	unlock();
+	if (hung) {
+		gfx_ring_hang(seq);
+		report("gpu3d: client %u job %llu (seq %llu, VMID %u) TIMED OUT (2 s): context LOST|GUILTY; %u emitted"
+			" job(s) quarantined (VMIDs 0x%04x stuck, page tables %u and heap pages %u in use stay so), %u queued"
+			" job(s) cancelled\n", id, (unsigned long long)num, (unsigned long long)seq, vmid, emitted, stuck,
+			tables, heap, ncan);
+	}
+	free_jobs(cancelled);
+	drain();
+}
+
+static void teardown(struct client* c);
+
+static int32
+sched_thread(void* unused)
+{
+	while (atomic_get(&sStop) == 0) {
+		lock();
+		struct client* r = sReap;
+		sReap = NULL;
+		unlock();
+		while (r != NULL) {	/* zombies whose last job finished */
+			struct client* n = r->next;
+			teardown(r);
+			r = n;
+		}
+		hang_check();
+		while (emit_one())
+			;
+		lock();
+		bool busy = sEmit != NULL || sQueued != 0;
+		unlock();
+		/* woken by SUBMIT, a wait point, a retire; else every 50 ms for the timer and a ring that was
+		 * full or busy with a dev command */
+		acquire_sem_etc(sSchedSem, 1, B_RELATIVE_TIMEOUT, busy ? 50000 : 500000);
+	}
+	return 0;
+}
+
+/* g3s_ops for the client (SUBMIT: bo_lock and sLock held for bo/fence) */
+static status_t
+s_copy(void* ctx, void* dst, uint64 u, size_t n)
+{
+	return cin(dst, u, n);
+}
+
+static void*
+s_bo(void* ctx, int32 h, uint64* size)
+{
+	struct client* c = ctx;
+	struct bo_h* bh = h_get(c->bos, c->nbos, h);
+	if (bh == NULL)
+		return NULL;
+	*size = bh->bo->size;
+	return bh->bo;
+}
+
+static struct g3_fence*
+s_fence(void* ctx, int32 h)
+{
+	struct client* c = ctx;
+	return h_get(c->fences, c->nfences, h);
+}
+
+/* sLock: the validated request r becomes a job on c's queue: its wait nodes (before its signal points,
+ * so a job never waits for a point it signals itself), its signal points, the queue timeline point,
+ * the BO references. B_NO_MEMORY: nothing was queued (points already queued then signal, and the
+ * context is lost: spec 3.3, a failed job still signals) */
+static status_t
+job_queue(struct client* c, const struct g3s_req* r, uint64* point, int32* qh)
+{
+	const struct gpu3d_submit* s = &r->s;
+	struct job* j = calloc(1, sizeof(*j) + r->nbos * sizeof(struct bo*) + s->signal_count * sizeof(struct g3_sp*)
+		+ s->wait_count * sizeof(struct g3_node));
+	if (j == NULL)
+		return B_NO_MEMORY;
+	if (c->qf == NULL && (c->qf = g3_fence_new(true, false, 0)) == NULL) {
+		free(j);
+		return B_NO_MEMORY;
+	}
+	if (h_get(c->fences, c->nfences, c->qh) != c->qf) {	/* first use, or the client destroyed it */
+		c->qh = h_add(&c->fences, &c->nfences, c->qf);
+		if (c->qh == 0) {
+			free(j);
+			return B_NO_MEMORY;
+		}
+		g3_fence_get(c->qf);
+	}
+	j->k.job = j;
+	j->c = c;
+	j->bo = (struct bo**)(j + 1);
+	j->sig = (struct g3_sp**)(j->bo + r->nbos);
+	j->wn = (struct g3_node*)(j->sig + s->signal_count);
+	j->nib = r->nib;
+	for (uint32 i = 0; i < r->nib; i++) {
+		j->ib_va[i] = r->ib_va[i];
+		j->ib_dw[i] = r->ib[i].size_bytes / 4;
+	}
+	j->point = c->qf->last_queued + 1;
+	status_t st = g3_sp_queue(c->qf, j->point, &j->qsp);
+	if (st != B_OK) {
+		free(j);
+		return st;
+	}
+	for (uint32 i = 0; i < s->wait_count; i++) {	/* cannot fail after g3s_resolve */
+		g3_node_add(&j->wn[i], r->wf[i], r->wait[i].point, (r->wait[i].flags & GPU3D_SYNC_WAIT_FOR_SUBMIT) != 0,
+			job_wait_fn, j);
+		j->pending += j->wn[i].f != NULL && !j->wn[i].ready;
+	}
+	j->nwait = s->wait_count;
+	for (uint32 i = 0; i < s->signal_count && st == B_OK; i++)
+		if ((st = g3_sp_queue(r->sf[i], r->sig[i].point, &j->sig[i])) == B_OK)
+			j->nsig = i + 1;
+	if (st != B_OK) {	/* no memory for a point: not queued; what was queued signals, the context is lost */
+		c->ctx |= GPU3D_CTX_LOST;
+		for (uint32 i = 0; i < j->nwait; i++)
+			if (j->wn[i].f != NULL)
+				g3_node_del(&j->wn[i]);
+		for (uint32 i = 0; i < j->nsig; i++) {
+			g3_sp_complete(j->sig[i]);
+			g3_sp_put(j->sig[i]);
+		}
+		g3_sp_complete(j->qsp);
+		g3_sp_put(j->qsp);
+		free(j);
+		return st;
+	}
+	for (uint32 i = 0; i < r->nbos; i++) {
+		j->bo[i] = r->bos[i];
+		j->bo[i]->ref++;
+	}
+	j->nbo = r->nbos;
+	if (r->uf_bo != NULL) {
+		j->uf_bo = r->uf_bo;
+		j->uf_bo->ref++;
+		j->uf_off = r->uf.offset;
+	}
+	j->num = ++c->jnum;
+	if (c->qtail != NULL)
+		c->qtail->next = j;
+	else
+		c->qhead = j;
+	c->qtail = j;
+	*point = j->point;
+	*qh = c->qh;
+	release_sem_etc(sSchedSem, 1, B_DO_NOT_RESCHEDULE);
+	return B_OK;
+}
+
+/*
+ * GPU3D_SUBMIT (spec 3.3 "Submit", 7.4). Copy-in and the static checks without a lock; then a job slot
+ * (row 10: MAX_JOBS unfinished per client, MAX_QUEUED queued on the ring; NONBLOCK: B_WOULD_BLOCK, else
+ * a wait, interruptible); then under the client's bo_lock and sLock the checks against its objects and
+ * the job on its queue. The ioctl does not wait for the job.
+ */
+static status_t
+submit(struct client* c, void* arg, size_t len)
+{
+	if (len != sizeof(struct gpu3d_submit))
+		return B_BAD_VALUE;
+	struct g3s_req* r = malloc(sizeof(*r));
+	if (r == NULL)
+		return B_NO_MEMORY;
+	struct g3s_ops o = { s_copy, s_bo, s_fence, c };
+	status_t st = cin(&r->s, (addr_t)arg, sizeof(r->s));
+	if (st == B_OK)
+		st = g3s_copy(&o, r);
+	bool slot = false;
+	while (st == B_OK) {
+		lock();
+		bool stop = sHung || (c->ctx & GPU3D_CTX_LOST) != 0;	/* g3s_resolve reports it */
+		if (!stop && c->njobs < MAX_JOBS && sQueued < MAX_QUEUED) {
+			c->njobs++;
+			sQueued++;
+			slot = true;
+		}
+		unlock();
+		if (slot || stop)
+			break;
+		if ((r->s.flags & GPU3D_SUBMIT_NONBLOCK) != 0)
+			st = B_WOULD_BLOCK;
+		else if (acquire_sem_etc(sSpaceSem, 1, B_CAN_INTERRUPT | B_RELATIVE_TIMEOUT, 10000) == B_INTERRUPTED)
+			st = B_INTERRUPTED;
+	}
+	uint64 point = 0;
+	int32 qh = 0;
+	if (st == B_OK) {
+		acquire_sem(c->bo_lock);
+		if (!c->restore) {	/* the VMID-restore IB (gpu3d_ring.h), read/exec, in the reserved top */
+			struct gpu3d_vm_ops vo = vm_ops(c);
+			st = gpu3d_vm_map(&vo, &c->vm, sRestore, B_PAGE_SIZE, GPU3D_RESTORE_VA, 0, B_PAGE_SIZE,
+				GPU3D_AMDGPU_VM_PAGE_READABLE | GPU3D_AMDGPU_VM_PAGE_EXECUTABLE, false);
+			c->restore = st == B_OK;
+		}
+		lock();
+		struct g3s_env e = { sHung, sSched >= 0, (c->ctx & GPU3D_CTX_LOST) != 0, &c->vm };
+		if (st == B_OK)
+			st = g3s_resolve(&o, &e, r);
+		if (st == B_OK)
+			st = job_queue(c, r, &point, &qh);
+		if (st != B_OK && slot) {	/* nothing was queued: the slot goes back */
+			c->njobs--;
+			sQueued--;
+			release_sem_etc(sSpaceSem, 1, B_DO_NOT_RESCHEDULE);
+		}
+		unlock();
+		release_sem(c->bo_lock);
+	}
+	free(r);
+	if (st != B_OK)
+		return st;
+	struct gpu3d_submit out;
+	if (cin(&out, (addr_t)arg, sizeof(out)) != B_OK)
+		return B_BAD_ADDRESS;
+	out.point = point;
+	out.queue_fence = qh;
+	return COUT(out);
 }
 
 /* ---- kernel jobs (gfx.c) and the dev commands of the box test ---- */
@@ -1195,6 +1845,27 @@ void
 gpu3d_kjob_done(void* arg, bool irq)
 {
 	struct kjob* j = arg;
+	if (j->job != NULL) {	/* a SUBMIT job */
+		lock();
+		if (j->job->emitting) {	/* the scheduler still books it: it finishes the job */
+			j->job->early = true;
+			unlock();
+			return;
+		}
+		if (!gfx_seq_done(j->job->seq)) {
+			unlock();
+			return;	/* the unload's retire-all: it may still run, so it keeps everything (a leak) */
+		}
+		job_end(j->job, true);
+		if (irq)
+			sRetIrq++;
+		else
+			sRetPoll++;
+		unlock();
+		job_free(j->job);
+		drain();
+		return;
+	}
 	lock();
 	if (j->sp != NULL) {
 		g3_sp_complete(j->sp);
@@ -1291,23 +1962,25 @@ vm_job(const char* p)
 	bool bind = false, flush = false;
 	uint32 vmid = 0;
 	int32 f0 = atomic_get(&c->faults);
-	struct gpu3d_vmjob vj = { 0, 0, va48, (uint32)dw };
+	struct gpu3d_vmjob vj = { .nib = 1, .ib_va = { va48 }, .ib_dw = { (uint32)dw } };
 	if (st == B_OK) {
+		acquire_sem(sEmitLock);	/* the scheduler's emissions use the same VMID and flush state */
 		lock();
 		vmid = gpu3d_vmid_get(&sVmids, c, c->vm.vmid, &bind);
-		c->vm.vmid = vmid;
+		c->vm.vmid = vmid != 0 ? vmid : c->vm.vmid;
+		uint64 tlb = c->vm.tlb_seq;
+		flush = bind || c->vm.flushed_seq != tlb;
 		unlock();
-		flush = bind || c->vm.flushed_seq != c->vm.tlb_seq;
 		vj.vmid = vmid;
 		vj.pt_base = flush ? gpu3d_pde(c->vm.root) : 0;
-		st = gfx_vmjob(&vj, j, &seq);
+		st = vmid == 0 ? B_NOT_ALLOWED : gfx_vmjob(&vj, true, j, &seq);
+		lock();
 		if (st == B_OK)
-			c->vm.flushed_seq = c->vm.tlb_seq;
-		else if (bind) {	/* never programmed: the next job binds again */
-			lock();
+			c->vm.flushed_seq = tlb;
+		else if (bind)	/* never programmed: the next job binds again */
 			gpu3d_vmid_put(&sVmids, c, vmid);
-			unlock();
-		}
+		unlock();
+		release_sem(sEmitLock);
 	}
 	if (st != B_OK) {	/* no job: the point still signals */
 		lock();
@@ -1353,7 +2026,67 @@ vm_job(const char* p)
  *     a kernel job writing value to the first dword of the client's device BO through its VMID-0 MC
  *     address, waited for (2 s); the line names the MC and VRAM address of the BO
  * gpu3d-vm <client> <dwords> <ib va>       step 6, above
+ * gpu3d-client <client>                    step 7: one client (or zombie): context state, jobs, VMID, page
+ *     tables, and each VM mapping's BO with its heap pages (the quarantine evidence)
+ * gpu3d-banks                              step 7 (U1): for VMID 0-15 the per-VMID registers Linux programs
+ *     (gfx_v11_0_init_compute_vmid / init_gds_vmid): SH_MEM_CONFIG, SH_MEM_BASES, SPI_GDBG_PER_VMID_CNTL in
+ *     the VMID's bank (GRBM_GFX_CNTL through host_run_banked_rd32, back to 0 after), GDS_VMIDn_BASE/SIZE,
+ *     GDS_GWS_VMIDn, GDS_OA_VMIDn
  */
+static status_t
+banks_report(void)
+{
+	static const uint32 kBanked[3] = { SH_MEM_CONFIG / 4, SH_MEM_BASES / 4, SPI_GDBG_PER_VMID_CNTL / 4 };
+	for (uint32 v = 0; v < 16; v++) {
+		uint32 b[3];
+		if (!host_run_banked_rd32(v, kBanked, 3, b))
+			return B_NOT_ALLOWED;
+		report("gpu3d-banks: VMID %2u SH_MEM_CONFIG 0x%08x SH_MEM_BASES 0x%08x SPI_GDBG_PER_VMID_CNTL 0x%08x"
+			" GDS_VMID_BASE 0x%08x SIZE 0x%08x GWS 0x%08x OA 0x%08x\n", v, b[0], b[1], b[2],
+			host_rd32(&gHost, GDS_VMID0_BASE / 4 + 2 * v), host_rd32(&gHost, GDS_VMID0_SIZE / 4 + 2 * v),
+			host_rd32(&gHost, GDS_GWS_VMID0 / 4 + v), host_rd32(&gHost, GDS_OA_VMID0 / 4 + v));
+	}
+	return B_OK;
+}
+
+static void
+client_report(uint32 id)
+{
+	lock();
+	struct client* c = find_client(id);
+	bool zombie = false;
+	for (struct client* z = sZombies; c == NULL && z != NULL; z = z->next)
+		if (z->id == id) {
+			c = z;
+			zombie = true;
+		}
+	if (c == NULL) {
+		unlock();
+		report("gpu3d-client: %u: no such client or zombie\n", id);
+		return;
+	}
+	uint32 v = c->vm.vmid;
+	bool owns = v >= 1 && v <= 15 && sVmids.owner[v] == c;
+	report("gpu3d-client: %u %s: context 0x%x, jobs unfinished %u (queued %s), VMID %u%s%s, page tables %u (root"
+		" PA 0x%llx), mappings %u, deferred BO releases %s\n", id, zombie ? "zombie (freed, jobs unfinished)" : "open",
+		c->ctx, c->njobs, c->qhead != NULL ? "yes" : "no", owns ? v : 0, owns ? "" : " (none held)",
+		owns && (sVmids.stuck & 1u << v) != 0 ? " STUCK" : "", c->vm.tables, (unsigned long long)c->vm.root, c->vm.n,
+		c->dputs != NULL ? "yes" : "no");
+	for (uint32 i = 0; i < c->vm.n && i < 16; i++) {
+		const struct gpu3d_map* m = &c->vm.map[i];
+		const struct bo* b = m->bo;
+		char what[80] = "PRT";
+		if (b != NULL && b->first >= 0)
+			snprintf(what, sizeof(what), "device BO heap pages 0x%llx-0x%llx (refs %d)", (unsigned long long)b->first,
+				(unsigned long long)(b->first + b->size / B_PAGE_SIZE - 1), b->ref);
+		else if (b != NULL)
+			snprintf(what, sizeof(what), "system BO of 0x%llx bytes (refs %d)", (unsigned long long)b->size, b->ref);
+		report("gpu3d-client: %u map VA 0x%llx size 0x%llx: %s\n", id, (unsigned long long)m->va,
+			(unsigned long long)m->size, what);
+	}
+	unlock();
+}
+
 status_t
 gpu3d_command(const char* cmd)
 {
@@ -1361,16 +2094,28 @@ gpu3d_command(const char* cmd)
 		if (sLock < 0)
 			return B_NO_INIT;
 		lock();
-		uint32 bound = 0;
+		uint32 bound = 0, zombies = 0;
 		for (int i = 1; i < 16; i++)
 			bound += sVmids.owner[i] != NULL;
+		for (struct client* z = sZombies; z != NULL; z = z->next)
+			zombies++;
 		report("gpu3d: clients %d, fence objects alive %d, BOs %d (heap %u of %u pages used, GTT %llu of"
 			" %llu bytes), share tokens %u, kernel jobs retired on the EOP IV %u, by the 1 ms poll %u; page"
-			" tables %u of %u, VMIDs bound %u, VM faults %d\n",
+			" tables %u of %u, VMIDs bound %u, VM faults %d; jobs queued %u, emitted %u, retired %u, cancelled"
+			" %u, timeouts %u, ring %s, VMIDs stuck 0x%04x, zombies %u\n",
 			atomic_get(&sClients), g3_live, sBos, sHeap.used, sHeap.pages,
 			(unsigned long long)sGttUsed, (unsigned long long)sGttCap, sShareN, sRetIrq, sRetPoll,
-			sPtHeap.used, sPtHeap.pages, bound, atomic_get(&sVmFaults));
+			sPtHeap.used, sPtHeap.pages, bound, atomic_get(&sVmFaults), sQueued, sEmitted, sJobsDone,
+			sJobsCancelled, sTimeouts, sHung ? "HUNG" : "ok", sVmids.stuck, zombies);
 		unlock();
+		return B_OK;
+	}
+	if (strcmp(cmd, "gpu3d-banks") == 0)
+		return sLock < 0 ? B_NO_INIT : banks_report();
+	if (strncmp(cmd, "gpu3d-client ", 13) == 0) {
+		if (sLock < 0)
+			return B_NO_INIT;
+		client_report((uint32)strtoul(cmd + 13, NULL, 0));
 		return B_OK;
 	}
 	if (strncmp(cmd, "gpu3d-vm ", 9) == 0)
@@ -1415,7 +2160,7 @@ gpu3d_command(const char* cmd)
 	uint64 mc = b != NULL ? gHost.fb_mc_base + GPU3D_HEAP_OFFSET + (uint64)b->first * B_PAGE_SIZE : 0;
 	uint64 size = b != NULL ? b->size : 0;
 	if (st == B_OK)
-		st = gfx_kjob(mc, (uint32)v, isBo || *rest == '\0', j, &seq);
+		st = gfx_kjob(mc, (uint32)v, isBo || *rest == '\0', true, j, &seq);
 	if (st != B_OK && j->sp != NULL) {	/* no job: the point still signals (a failed job does) */
 		lock();
 		g3_sp_complete(j->sp);
@@ -1481,7 +2226,33 @@ g3_close(void* cookie)
 	return B_OK;	/* another thread of the team may still use the file (spec 3.3) */
 }
 
-/* the last reference: no ioctl of this file runs any more */
+/* the client's VMID, VM (mapping references, tables), deferred BO references, the object: only once no
+ * job of it is unfinished */
+static void
+teardown(struct client* c)
+{
+	lock();
+	gpu3d_vmid_put(&sVmids, c, c->vm.vmid);	/* after the last job bound it; a later IV names no one */
+	unlock();
+	struct gpu3d_vm_ops o = vm_ops(c);
+	gpu3d_vm_fini(&o, &c->vm);	/* the mappings' BO references, the tables */
+	for (struct dput* d = c->dputs; d != NULL; ) {
+		struct dput* n = d->next;
+		bo_put(d->bo);
+		free(d);
+		d = n;
+	}
+	free(c->fences);
+	free(c->bos);
+	delete_sem(c->bo_lock);
+	free(c);
+}
+
+/* the last reference: no ioctl of this file runs any more. Queued jobs are cancelled (their points
+ * signal); the handles go (their CPU mappings with them); with an emitted job still unfinished the
+ * client stays as a zombie (VMID, VM, tables, the BOs the jobs and mappings hold) until the scheduler
+ * tears it down after its last retire, which never comes for a hung job (spec 6.4 "client exit with
+ * jobs in flight": the quarantine) */
 static status_t
 g3_free(void* cookie)
 {
@@ -1491,24 +2262,36 @@ g3_free(void* cookie)
 	while (*p != c)
 		p = &(*p)->next;
 	*p = c->next;
+	c->dying = true;
 	for (uint32 i = 0; i < c->nfences; i++)
 		if (c->fences[i] != NULL)
 			g3_fence_put(c->fences[i]);
+	memset(c->fences, 0, c->nfences * sizeof(void*));
+	if (c->qf != NULL)
+		g3_fence_put(c->qf);
+	c->qf = NULL;
 	unlock();
-	while (atomic_get(&c->busy) != 0)	/* a gpu3d-vm found it before it left the list */
+	while (atomic_get(&c->busy) != 0)	/* a dev command or the scheduler found it before it left the list */
 		snooze(1000);
+	struct job* cancelled = NULL;
 	lock();
-	gpu3d_vmid_put(&sVmids, c, c->vm.vmid);	/* after the last job bound it; a later IV names no one */
+	cancel_queue(c, &cancelled);
 	unlock();
-	struct gpu3d_vm_ops o = vm_ops(c);
-	gpu3d_vm_fini(&o, &c->vm);	/* the mappings' BO references, the tables */
+	free_jobs(cancelled);
+	drain();
 	for (uint32 i = 0; i < c->nbos; i++)
 		if (c->bos[i] != NULL)
 			handle_close(c, (int32)i + 1);
-	free(c->fences);
-	free(c->bos);
-	delete_sem(c->bo_lock);
-	free(c);
+	lock();
+	bool zombie = oldest(c) != UINT64_MAX;
+	if (zombie) {
+		c->zombie = true;
+		c->next = sZombies;
+		sZombies = c;
+	}
+	unlock();
+	if (!zombie)
+		teardown(c);
 	atomic_add(&sClients, -1);
 	return B_OK;
 }
@@ -1525,8 +2308,12 @@ get_info(void* arg, size_t len)
 	i.driver_version = GPU3D_AMDGPU_API_VERSION;
 	i.page_size = B_PAGE_SIZE;
 	i.features = FEATURES;
-	/* no engine, SUBMIT or job limit is offered to clients yet (step 7); the VA range (step 6) is the
-	 * canonical [AMDGPU_VA_RESERVED_BOTTOM, 2^48 - AMDGPU_VA_RESERVED_TOP), hole included */
+	/* step 7: engine GFX ring 0 and the SUBMIT limits; the VA range (step 6) is the canonical
+	 * [AMDGPU_VA_RESERVED_BOTTOM, 2^48 - AMDGPU_VA_RESERVED_TOP), hole included */
+	i.engine_mask = 1u << GPU3D_ENGINE_GFX;
+	i.max_chunks = G3S_MAX_CHUNKS;
+	i.max_bos = G3S_MAX_BOS;
+	i.max_jobs_in_flight = MAX_JOBS;
 	i.va_start = GPU3D_VM_BOTTOM;
 	i.va_end = 0xffff000000000000ull | (GPU3D_VM_TOP - 1);
 	i.domain_mask = GPU3D_DOMAIN_SYSTEM | GPU3D_DOMAIN_DEVICE;
@@ -1598,8 +2385,9 @@ g3_control(void* cookie, uint32 op, void* arg, size_t len)
 		case GPU3D_FENCE_EXPORT:	return fence_export(c, arg, len);
 		case GPU3D_FENCE_IMPORT:	return fence_import(c, arg, len);
 		case GPU3D_AMDGPU_VA_OP:	return va_op(c, arg, len);
+		case GPU3D_SUBMIT:		return submit(c, arg, len);
 	}
-	return B_UNSUPPORTED;	/* contexts, BO_WAIT_IDLE, SUBMIT, the amdgpu ops: steps 6-8 */
+	return B_UNSUPPORTED;	/* contexts, BO_WAIT_IDLE, the other amdgpu ops: steps 8-9 */
 }
 
 static status_t

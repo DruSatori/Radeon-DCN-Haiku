@@ -19,6 +19,9 @@
 #define GPU3D_VM_BOTTOM		0x10000ull		/* AMDGPU_VA_RESERVED_BOTTOM */
 /* AMDGPU_VA_RESERVED_TOP (trap 64 KiB + seq64 2 MiB + CSA 2 MiB, amdgpu_vm.h:171-184) */
 #define GPU3D_VM_TOP		((GPU3D_VM_MAX_PFN << 12) - 0x410000ull)	/* end of the usable range */
+/* step 7: the kernel's VMID-restore IB page (gpu3d_ring.h gpu3d_vmid_restore_ib), the first page of the
+ * reserved top (AMDGPU_VA_RESERVED_TOP's trap area), which gpu3d_va_check refuses to every VA_OP */
+#define GPU3D_RESTORE_VA	GPU3D_VM_TOP
 #define GPU3D_VM_HOLE_START	0x0000800000000000ull	/* AMDGPU_GMC_HOLE_START/END for 4 levels */
 #define GPU3D_VM_HOLE_END	0xffff800000000000ull
 
@@ -100,11 +103,14 @@ bool gpu3d_pt_walk(const struct gpu3d_vm_ops* o, uint64 root, uint64 va48, uint6
 
 /* VMIDs 1-15 (D12: all to graphics; VMID 0 is the kernel's). get: owner's VMID for its next job, cur
  * if it still holds it, else a free one, else the least recently used one (taken from its owner);
- * *bind: newly bound (the job writes the PT base and flushes first) */
+ * *bind: newly bound (the job writes the PT base and flushes first). Step 7: a VMID in stuck (bit n)
+ * belongs to a job that timed out and may still run: it is never handed out, stolen or put; get
+ * returns 0 when every other VMID is stuck. */
 struct gpu3d_vmids {
 	void* owner[16];
 	uint64 used[16];
 	uint64 clock;
+	uint32 stuck;
 };
 uint32 gpu3d_vmid_get(struct gpu3d_vmids* m, void* owner, uint32 cur, bool* bind);
 void gpu3d_vmid_put(struct gpu3d_vmids* m, void* owner, uint32 cur);

@@ -735,6 +735,23 @@ host_run_wr32(int cls, uint32 dword, uint32 mask, uint32 v)
 	return true;
 }
 
+bool
+host_run_banked_rd32(uint32 vmid, const uint32* dwords, int n, uint32* out)
+{
+	uint32 sel = GRBM_GFX_CNTL / 4;
+	if (gHost.mmio == NULL || vmid > 15 || !gfx_bank_runtime_allows(GRBM_GFX_CNTL, vmid << 4))
+		return false;
+	cpu_status cs = disable_interrupts();
+	acquire_spinlock(&sRunLock);
+	gHost.mmio[sel] = vmid << 4;
+	for (int i = 0; i < n; i++)
+		out[i] = gHost.mmio[dwords[i]];
+	gHost.mmio[sel] = 0;	/* soc21_grbm_select(0, 0, 0, 0), as the bring-up left it */
+	release_spinlock(&sRunLock);
+	restore_interrupts(cs);
+	return true;
+}
+
 void
 host_wr32(void* hp, uint32 dword, uint32 v, const char* who)
 {

@@ -94,6 +94,10 @@ void host_wr32(void* h, uint32 dword, uint32 v, const char* who);
  * bit 0 only (step 6, the VM fault handler) */
 enum { RUN_IH, RUN_GFX, RUN_VM };
 bool host_run_wr32(int cls, uint32 dword, uint32 mask, uint32 v);
+/* step 7 (U1 read-back, class RUN_BANK = gfx_bank_runtime_allows): under the run-time lock, select
+ * VMID vmid's bank (GRBM_GFX_CNTL = vmid << 4), read the n registers (dwords), select 0 again; false:
+ * refused */
+bool host_run_banked_rd32(uint32 vmid, const uint32* dwords, int n, uint32* out);
 
 uint32 trace_seq(void);
 /* reports the writes since seq: totals, refused per register (with caller), SMU messages */
@@ -171,13 +175,19 @@ status_t gfx_run_test(uint32 n);
  * scratch dword of the write-back page), then
  * the 64-bit fence, INT_SEL 2 with intr); *seq its fence value; arg goes to gpu3d_kjob_done once the
  * fence reached it (the IH bottom half: irq true on the CP EOP IV, false from its 1 ms poll or the
- * unload). B_NO_INIT: the ring is not live; B_BUSY: gpu3d-ring runs or 64 jobs are pending */
-status_t gfx_kjob(uint64 mc, uint32 v, bool intr, void* arg, uint64* seq);
+ * unload). B_NO_INIT: the ring is not live; B_BUSY: gpu3d-ring runs or 64 jobs are pending;
+ * B_NOT_ALLOWED: a job hung (gfx_ring_hang). wait: for ring space (bounded, B_TIMED_OUT), else
+ * B_WOULD_BLOCK at once (the step 7 scheduler) */
+status_t gfx_kjob(uint64 mc, uint32 v, bool intr, bool wait, void* arg, uint64* seq);
 void gpu3d_kjob_done(void* arg, bool irq);
-/* step 6: a kernel job in a client VM (gpu3d_ring.h struct gpu3d_vmjob: the PT base write and flush
- * when pt_base != 0, then the IB at its VMID), retired as gfx_kjob's; B_NO_INIT, B_BUSY as there */
+/* step 6: a job in a client VM (gpu3d_ring.h struct gpu3d_vmjob: the PT base write and flush when
+ * pt_base != 0, then the IBs at its VMID), retired as gfx_kjob's; the errors and wait as there */
 struct gpu3d_vmjob;
-status_t gfx_vmjob(const struct gpu3d_vmjob* j, void* arg, uint64* seq);
+status_t gfx_vmjob(const struct gpu3d_vmjob* j, bool wait, void* arg, uint64* seq);
+/* step 7: the job at seq timed out (logged with CP_STAT/GRBM_STATUS): no job is emitted (B_NOT_ALLOWED,
+ * gpu3d-ring refused) until the fence passes it; done: the fence passed seq */
+void gfx_ring_hang(uint64 seq);
+bool gfx_seq_done(uint64 seq);
 /* step 6: GCVM_L2_PROTECTION_FAULT_STATUS (the dummy read first) and, when it is not 0, the fault
  * decoded, cleared and handed to gpu3d_vm_fault (the polled fallback of the IH handler) */
 uint32 gfx_vm_fault_status(void);
@@ -190,8 +200,8 @@ void gpu3d_vm_fault(uint32 vmid, uint64 addr, uint32 status, bool write, bool iv
 void gpu3d_publish(void);
 const char* gpu3d_node(void);
 device_hooks* gpu3d_find(const char* name);
-/* steps 4-5: the dev commands gpu3d (counters), gpu3d-fence and gpu3d-bo (kernel jobs for the box
- * test, gpu3d_dev.c); B_DEV_INVALID_IOCTL: not one of them. free: the heap at unload */
+/* steps 4-7: the dev commands gpu3d (counters), gpu3d-fence, gpu3d-bo, gpu3d-vm, gpu3d-client (the box
+ * tests, gpu3d_dev.c); B_DEV_INVALID_IOCTL: not one of them. free: the scheduler and the heap at unload */
 status_t gpu3d_command(const char* cmd);
 void gpu3d_free(void);
 void psp_ring_stop(const char* s);

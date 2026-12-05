@@ -40,20 +40,34 @@ uint32 gpu3d_sdma_job(uint32* p, uint64 wptr, uint64 ib_mc, uint32 ib_dw, uint64
 uint32 gpu3d_gfx_kjob(uint32* p, uint64 wptr, uint64 mc, uint32 v, uint64 fence_mc, uint64 seq, bool intr);
 
 /* step 6 (spec 6.3, 6.4; Linux's gfx_v11_0_ring_emit_vm_flush / gmc_v11_0_emit_flush_gpu_tlb,
- * gmc_v11_0.c:355-400): a kernel job running an IB in a client VM. With pt_base (the root table's
+ * gmc_v11_0.c:355-400): a job running IBs in a client VM. With pt_base (the root table's
  * PA | VALID, amdgpu_gmc_pd_addr): the pipeline sync (WAIT_REG_MEM until the 64-bit fence's low dword
  * equals prev_seq, the job before), WRITE_DATA of GCVM_CONTEXTn_PAGE_TABLE_BASE_ADDR_LO32/HI32, the
  * write-and-wait of invalidate engine 0 (REQ = 1 << vmid | the L2 PTE/PDE0-2 and L1 bits, until ACK
- * has 1 << vmid), PFP_SYNC_ME. Then ACQUIRE_MEM (the caches, as Linux's kernel IBs), INDIRECT_BUFFER(
- * ib_va, ib_dw | vmid << 24), RELEASE_MEM64 seq to fence_mc (INT_SEL 2), the commit pad; returns the
- * dwords (< 46 + 256) */
+ * has 1 << vmid), PFP_SYNC_ME. Then ACQUIRE_MEM (the caches, as Linux's kernel IBs), per IB (step 7:
+ * up to GPU3D_VMJOB_IBS) INDIRECT_BUFFER(ib_va, ib_dw | vmid << 24), RELEASE_MEM64 seq to fence_mc
+ * (INT_SEL 2), the commit pad; returns the dwords (<= 256: 26 + 8 + 5 + 4 + 4 * 16 + 8 before the pad,
+ * step 7 adding the RLC_SPM_MC_CNTL write and the restore IB) */
+#define GPU3D_VMJOB_IBS	16
 struct gpu3d_vmjob {
 	uint32 vmid;		/* 1-15 */
 	uint64 pt_base;		/* 0: no bind/flush */
-	uint64 ib_va;		/* 48-bit, dword aligned */
-	uint32 ib_dw;
+	uint64 restore_va;	/* step 7: the VMID-restore IB (GPU3D_RESTORE_DW) in the client's VM, before the
+				 * IBs at the VMID; 0: none */
+	uint32 nib;		/* 1..GPU3D_VMJOB_IBS */
+	uint64 ib_va[GPU3D_VMJOB_IBS];	/* 48-bit, dword aligned */
+	uint32 ib_dw[GPU3D_VMJOB_IBS];
 };
 uint32 gpu3d_gfx_vmjob(uint32* p, uint64 wptr, const struct gpu3d_vmjob* j, uint64 fence_mc, uint64 prev_seq,
 	uint64 seq);
+/* step 7 (U1): the per-VMID registers a user IB can change for its own VMID (the hostile suite: WRITE_DATA
+ * to SH_MEM_CONFIG retires and lands in the bank of the IB's VMID; a write from the ring lands in VMID
+ * 0's, and a GRBM_GFX_CNTL select from the ring does not redirect it). So the driver's values, as
+ * gfx_v11_0_constants_init programs every VMID (gfx_v11_0.c:2258-2271), are written by an IB that runs
+ * at the job's VMID before the client's IBs: WRITE_DATA SH_MEM_CONFIG, WRITE_DATA SH_MEM_BASES. The IB
+ * sits in a kernel page mapped read/exec in every submitting client's VM at GPU3D_RESTORE_VA, inside the
+ * reserved top no VA_OP can reach. Returns GPU3D_RESTORE_DW. */
+#define GPU3D_RESTORE_DW	10
+uint32 gpu3d_vmid_restore_ib(uint32* p);
 
 #endif	/* RDCN_GPU3D_RING_H */

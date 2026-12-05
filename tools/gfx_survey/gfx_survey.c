@@ -727,9 +727,11 @@ iommu_survey(const pci_info* pi)
 int
 main(int argc, char** argv)
 {
-	(void)argv;
-	if (argc > 1)
-		die("usage: gfx_survey");
+	/* -r OFF...: only those BAR5 registers (byte offsets), one "0xOFF 0xVALUE" line each (the
+	 * read-back of the 3D step 7 hostile-IB suite) */
+	int regs = argc > 2 && strcmp(argv[1], "-r") == 0;
+	if (argc > 1 && !regs)
+		die("usage: gfx_survey [-r byte-offset...]");
 	setvbuf(stdout, NULL, _IOLBF, 0);	/* keep output if a read hangs */
 	sPoke = open(POKE_DEVICE_FULLNAME, O_RDONLY);
 	if (sPoke < 0)
@@ -753,6 +755,20 @@ main(int argc, char** argv)
 		pi.revision, pi.bus, pi.device, pi.function);
 	if (pi.device_id != 0x15bf && pi.device_id != 0x1900)
 		die("not a Phoenix (1002:15bf / 1002:1900); offsets are GC 11.0.1 only");
+	if (regs) {
+		phys_addr_t b5 = pi.u.h0.base_registers[5] & ~0xfu;
+		uint32 n5 = pi.u.h0.base_register_sizes[5];
+		const volatile uint8* m = map_ro(b5, n5, "gfx_survey mmio");
+		if (m == NULL)
+			die("cannot map BAR5");
+		for (int i = 2; i < argc; i++) {
+			uint32 off = (uint32)strtoul(argv[i], NULL, 0);
+			if (off % 4 != 0 || off + 4 > n5)
+				die("register offset not dword aligned or outside BAR5");
+			printf("0x%05x 0x%08x\n", off, *(const volatile uint32*)(m + off));
+		}
+		return 0;
+	}
 
 	phys_addr_t bar5 = pi.u.h0.base_registers[5] & ~0xfu;
 	uint32 bar5Size = pi.u.h0.base_register_sizes[5];

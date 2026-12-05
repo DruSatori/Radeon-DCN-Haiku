@@ -282,14 +282,14 @@ gpu3d_vmid_get(struct gpu3d_vmids* m, void* owner, uint32 cur, bool* bind)
 	if (*bind) {
 		v = 0;
 		for (uint32 i = 1; i < 16 && v == 0; i++)
-			if (m->owner[i] == NULL)
+			if (m->owner[i] == NULL && (m->stuck & 1u << i) == 0)
 				v = i;
-		if (v == 0) {	/* all bound: the least recently used one */
-			v = 1;
-			for (uint32 i = 2; i < 16; i++)
-				if (m->used[i] < m->used[v])
-					v = i;
-		}
+		bool none_free = v == 0;
+		for (uint32 i = 1; i < 16 && none_free; i++)	/* all bound: the least recently used one */
+			if ((m->stuck & 1u << i) == 0 && (v == 0 || m->used[i] < m->used[v]))
+				v = i;
+		if (v == 0)
+			return 0;
 		m->owner[v] = owner;
 	}
 	m->used[v] = ++m->clock;
@@ -299,6 +299,6 @@ gpu3d_vmid_get(struct gpu3d_vmids* m, void* owner, uint32 cur, bool* bind)
 void
 gpu3d_vmid_put(struct gpu3d_vmids* m, void* owner, uint32 cur)
 {
-	if (cur >= 1 && cur <= 15 && m->owner[cur] == owner)
+	if (cur >= 1 && cur <= 15 && m->owner[cur] == owner && (m->stuck & 1u << cur) == 0)
 		m->owner[cur] = NULL;
 }

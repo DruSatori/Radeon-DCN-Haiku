@@ -1,4 +1,5 @@
 Build/run on Haiku from the repo root (read-only; needs /dev/misc/poke; reads /var/log/syslog for the ACPI RSDP address):
   gcc -O2 -Wall -I/boot/system/develop/headers/private -o gfx_survey tools/gfx_survey/gfx_survey.c && ./gfx_survey
+  ./gfx_survey -r 0x30100 0xa5c4 ...   only those BAR5 registers (byte offsets), one line each
   (gfx_survey.c includes ../../include/p1a_gate.h)
 Exit status: 0 = survey printed, 1 = fatal error. No register, PCI config or memory writes (no MM_INDEX window either).

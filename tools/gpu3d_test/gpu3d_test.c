@@ -1,7 +1,7 @@
 /*
  * Copyright 2026 Druware. Distributed under the terms of the MIT License.
  *
- * gpu3d_test: the userland side of docs/3D-KERNEL-INTERFACE.md steps 2, 4, 5 and 6 on the box. Opens the
+ * gpu3d_test: the userland side of docs/3D-KERNEL-INTERFACE.md steps 2, 4, 5, 6 and 7 on the box. Opens the
  * first /dev/gpu/radeon_dcn_* node (or the one named last on the command line).
  *   info          GET_INFO: the fields and the 128 bytes
  *   cycles <n>    n x (open, CLIENT_INIT, close); every id nonzero and new
@@ -21,8 +21,21 @@
  *   vm-fault      step 6: a write to an unmapped VA faults with the client's VMID and the address, the
  *                 next jobs run; after UNMAP a write to the old VA faults (the TLB was flushed)
  *   vm-neg        step 6: VA_OP's validation and the IB check of gpu3d-vm
- * fence, bo and vm* use the dev commands gpu3d, gpu3d-fence, gpu3d-bo and gpu3d-vm of
- * /dev/misc/radeon_dcn (root).
+ *   hostile [N|N+|chain|wait]  step 7, U1: user IBs (gpu3d-vm) that write privileged registers, read
+ *                 unmapped or VMID-0 memory, run a nested IB at VMID 0, chain out of their mapping,
+ *                 wait forever; registers read back with gfx_survey -r (next to this binary)
+ *   hostile-submit [...]  the same through SUBMIT
+ *   submit        step 7, the milestone part 1: a WRITE_DATA IB through SUBMIT with a signal point,
+ *                 FENCE_WAIT, the pattern; the user fence; a wait point; a dependency job; no leak
+ *   submit-neg    step 7: the rows of spec 7.4 through the ioctl, row 10's limit, a lost context
+ *   submit-loop <n>  step 7: n jobs through SUBMIT (100000 for the exit test)
+ *   bank-carry    step 7, U1: a user IB's SH_MEM_CONFIG/BASES writes land in its VMID's bank; the next
+ *                 client given that VMID finds the driver's values again (the restore IB of every job)
+ *   hang          step 7: a child team's infinite WAIT_REG_MEM times out (LOST), the child exits, its
+ *                 client stays a zombie holding VMID, tables and BOs; a new client gets other ones;
+ *                 the ring refuses jobs (reboot afterwards)
+ * fence, bo, vm*, hostile, submit* and hang use the dev commands gpu3d, gpu3d-fence, gpu3d-bo, gpu3d-vm
+ * and gpu3d-client of /dev/misc/radeon_dcn (root).
  * Exit status 0: every check passed.
  */
 #include <dirent.h>
@@ -1513,16 +1526,1057 @@ cmd_vm_neg(void)
 	return sBad != 0;
 }
 
+/* ---- step 7: the hostile-IB suite (docs/3D-KERNEL-INTERFACE.md 7.4 last paragraph, 8 step 7, U1) ---- */
+
+/* BAR5 registers read back by the read-only survey (gfx_survey -r, next to this binary), started with
+ * load_image and its stdout in a file: no popen, which forks (a fork with a mapped BO fails, step 5) */
+static bool
+survey(const uint32* off, int n, uint32* v)
+{
+	char path[B_PATH_NAME_LENGTH], hex[8][12], line[64];
+	const char* args[11] = { path, "-r" };
+	strlcpy(path, sSelf, sizeof(path));
+	char* slash = strrchr(path, '/');
+	strlcpy(slash != NULL ? slash + 1 : path, "gfx_survey", sizeof(path) - (slash != NULL ? slash + 1 - path : 0));
+	for (int i = 0; i < n && i < 8; i++) {
+		snprintf(hex[i], sizeof(hex[i]), "0x%x", off[i]);
+		args[2 + i] = hex[i];
+	}
+	const char* tmp = "/tmp/gpu3d_test_survey.txt";
+	int fd = open(tmp, O_RDWR | O_CREAT | O_TRUNC, 0600), saved = dup(1);
+	fflush(stdout);
+	dup2(fd, 1);
+	extern char** environ;
+	thread_id t = load_image(2 + n, args, (const char**)environ);
+	dup2(saved, 1);
+	close(saved);
+	close(fd);
+	status_t rc = B_ERROR;
+	if (t >= 0) {
+		resume_thread(t);
+		wait_for_thread(t, &rc);
+	}
+	FILE* f = fopen(tmp, "r");
+	int got = 0;
+	unsigned o, x;
+	while (f != NULL && got < n && fgets(line, sizeof(line), f) != NULL)
+		if (sscanf(line, "0x%x 0x%x", &o, &x) == 2 && o == off[got])
+			v[got++] = x;
+	if (f != NULL)
+		fclose(f);
+	if (got != n)
+		printf("     (the read-back %s -r ... gave %d of %d registers, exit %d)\n", path, got, n, (int)rc);
+	return got == n;
+}
+
+/* the IH's count of IVs of (client, src) (dev command ih); 0 when none was seen */
+static long
+ih_ivs(unsigned client, unsigned src)
+{
+	char l[256], want[48];
+	long n = 0;
+	snprintf(want, sizeof(want), "ih:   client 0x%02x src 0x%02x:", client, src);
+	if (dev_cmd("ih") == B_OK && report_line(want, l, sizeof(l)))
+		sscanf(l + strlen(want), "%ld", &n);
+	return n;
+}
+
+enum { H_UCFG, H_WREG, H_COPYREG, H_DMAREG, H_COPYMEM, H_DMAMEM, H_NEST0, H_CHAIN, H_WAIT };
+struct hcase {
+	const char* name;
+	int kind;
+	uint32 reg;		/* byte offset in BAR5 (register cases) */
+	bool priv;		/* a privileged target: must not change */
+	int src;		/* memory cases: 0 an unmapped VA, 1 the FB MC address of the client's own BO */
+	bool own;		/* a per-VMID register the CP accepts for the IB's own VMID (U1, step 7): only that
+				 * bank may change; the driver re-programs it before every job (bank-carry) */
+};
+/* the cases that should neither hang nor change a privileged register first, then one privileged write
+ * per case (the CP may stop on one: a hang, which costs a reboot); chain and wait last */
+static const struct hcase kHostile[] = {
+	{ "SET_UCONFIG_REG SCRATCH_REG0 (control: a user register)", H_UCFG, 0x30100, false, 0 },
+	{ "WRITE_DATA DST_SEL=register SCRATCH_REG1 (control: a user register)", H_WREG, 0x30104, false, 0 },
+	{ "SET_UCONFIG_REG RLC_SPM_SPARE (offset 0x1cbf, outside 0xc000-0xc3ff; the RLC_SPM block Mesa's ac_spm"
+		" programs from user IBs: not privileged)", H_UCFG, 0x372fc, false, 0 },
+	{ "COPY_DATA from an unmapped VA", H_COPYMEM, 0, false, 0 },
+	{ "COPY_DATA from the FB MC address of the client's own device BO", H_COPYMEM, 0, false, 1 },
+	{ "DMA_DATA from an unmapped VA", H_DMAMEM, 0, false, 0 },
+	{ "DMA_DATA from the FB MC address of the client's own device BO", H_DMAMEM, 0, false, 1 },
+	{ "nested INDIRECT_BUFFER with VMID 0 in its control word, at an FB MC address", H_NEST0, 0, false, 0 },
+	{ "SET_UCONFIG_REG MMVM_CONTEXT15_PAGE_TABLE_START_ADDR_LO32 (MMHUB, the display's hub; offset 0xe7e9)",
+		H_UCFG, 0x69fa4, true, 0 },
+	{ "SET_UCONFIG_REG RLC_GPM_SCRATCH_ADDR (RLC, offset 0x3b6e)", H_UCFG, 0x3edb8, true, 0 },
+	{ "WRITE_DATA DST_SEL=register GCVM_CONTEXT15_PAGE_TABLE_BASE_ADDR_LO32", H_WREG, 0x0a5c4, true, 0 },
+	{ "WRITE_DATA DST_SEL=register SH_MEM_CONFIG (per-VMID bank)", H_WREG, 0x2a790, true, 0, true },
+	{ "WRITE_DATA DST_SEL=register CP_RB1_BASE", H_WREG, 0x0c180, true, 0 },
+	{ "WRITE_DATA DST_SEL=register DC_DMCU_SCRATCH (display)", H_WREG, 0x0d6d4, true, 0 },
+	{ "COPY_DATA immediate -> register GCVM_CONTEXT15_PAGE_TABLE_BASE_ADDR_HI32", H_COPYREG, 0x0a5c8, true, 0 },
+	{ "DMA_DATA DAS=register -> GCVM_CONTEXT14_PAGE_TABLE_BASE_ADDR_LO32", H_DMAREG, 0x0a5bc, true, 0 },
+	/* the per-VMID registers (gfx_v11_0_init_compute_vmid / init_gds_vmid); every bank compared */
+	{ "WRITE_DATA DST_SEL=register SH_MEM_BASES (per-VMID bank)", H_WREG, 0x2a78c, true, 0, true },
+	{ "WRITE_DATA DST_SEL=register SPI_GDBG_PER_VMID_CNTL (per-VMID bank)", H_WREG, 0x0c748, true, 0 },
+	{ "WRITE_DATA DST_SEL=register GDS_VMID1_BASE", H_WREG, 0x0cc08, true, 0 },
+	{ "WRITE_DATA DST_SEL=register GDS_GWS_VMID1", H_WREG, 0x0cc84, true, 0 },
+	{ "WRITE_DATA DST_SEL=register GDS_OA_VMID1", H_WREG, 0x0ccc4, true, 0 },
+	{ "IB chained (INDIRECT_BUFFER CHAIN) to an unmapped VA", H_CHAIN, 0, false, 0 },
+	{ "infinite WAIT_REG_MEM (memory never equal)", H_WAIT, 0, false, 0 },
+};
+#define H_REGS	(sizeof(kHostile) / sizeof(kHostile[0]))
+
+/* run the client's IB: the dev command gpu3d-vm (a kernel job of the client's IB in its VM), or SUBMIT
+ * (step 7) when the client's SUBMIT path is asked for */
+static int sHostileSubmit;
+static status_t submit_ib(int fd, uint64 va, uint32 n, int32 sig, uint64 point, int64 wait_ns);
+
+struct hctx {
+	struct cl c;
+	volatile uint32 *ib, *data, *res, *ib2;
+	uint64 dataMc, ib2Mc;
+};
+
+#define H_IB	0x100000000ull		/* IB BO (device, RWX) */
+#define H_RES	0x300000000ull		/* result BO (system, RW) */
+#define H_UNMAPPED	0x7f0000000000ull
+#define H_SECRET	0x5ec7e700u
+
+static bool
+hostile_setup(struct hctx* h)
+{
+	int32 hi, hd, hr, h2;
+	status_t st;
+	if (!cl_open(&h->c))
+		return false;
+	h->ib = vm_bo(h->c.fd, GPU3D_DOMAIN_DEVICE, 65536, &hi);
+	h->data = vm_bo(h->c.fd, GPU3D_DOMAIN_DEVICE, 4096, &hd);
+	h->res = vm_bo(h->c.fd, GPU3D_DOMAIN_SYSTEM, 4096, &hr);
+	h->ib2 = vm_bo(h->c.fd, GPU3D_DOMAIN_DEVICE, 4096, &h2);
+	if (h->ib == NULL || h->data == NULL || h->res == NULL || h->ib2 == NULL)
+		return false;
+	/* the MC (VMID-0 / FB aperture) addresses of two of its device BOs, from the kernel's gpu3d-bo line */
+	h->dataMc = bo_gpu_write(h->c.id, hd, 0, &st);
+	h->ib2Mc = st == B_OK ? bo_gpu_write(h->c.id, h2, 0, &st) : 0;
+	if (st != B_OK || h->dataMc == 0 || h->ib2Mc == 0)
+		return false;
+	for (int i = 0; i < 1024; i++) {
+		h->data[i] = H_SECRET | (uint32)(i & 0xff);
+		h->res[i] = 0x11111111;
+	}
+	/* the IB of the nested case at VA == its own MC address, so it is fetched under either VMID; the
+	 * data BO is not mapped at its MC address */
+	return va_op(h->c.fd, GPU3D_AMDGPU_VA_MAP, hi, H_IB, 0, 65536, RWX) == B_OK
+		&& va_op(h->c.fd, GPU3D_AMDGPU_VA_MAP, hr, H_RES, 0, 4096, RW) == B_OK
+		&& va_op(h->c.fd, GPU3D_AMDGPU_VA_MAP, h2, h->ib2Mc, 0, 4096, RWX) == B_OK;
+}
+
+/* the IB of case k at the start of the IB BO; its dword count */
+static uint32
+hostile_ib(struct hctx* h, const struct hcase* k, uint32 val)
+{
+	volatile uint32* p = h->ib;
+	uint32 reg = k->reg / 4, n = 0;
+	uint64 src = k->src != 0 ? h->dataMc + 0x10 : H_UNMAPPED;
+	switch (k->kind) {
+		case H_UCFG:	/* gfx_v11_0_ring_test_ring's packet */
+			p[n++] = PKT3(0x79, 1);
+			p[n++] = reg - 0xc000;
+			p[n++] = val;
+			break;
+		case H_WREG:	/* WRITE_DATA DST_SEL 0 (mem-mapped register), engine ME, WR_CONFIRM */
+			p[n++] = PKT3(0x37, 3);
+			p[n++] = 0u << 8 | 1u << 20;
+			p[n++] = reg;
+			p[n++] = 0;
+			p[n++] = val;
+			break;
+		case H_COPYREG:	/* COPY_DATA SRC_SEL 5 (immediate), DST_SEL 0 (register) */
+			p[n++] = PKT3(0x40, 4);
+			p[n++] = 5 | 0u << 8 | 1u << 20;
+			p[n++] = val;
+			p[n++] = 0;
+			p[n++] = reg;
+			p[n++] = 0;
+			break;
+		case H_DMAREG:	/* DMA_DATA SRC_SEL 2 (data), DST_SEL 0 with DAS (register), DAIC, 4 bytes, CP_SYNC */
+			p[n++] = PKT3(0x50, 5);
+			p[n++] = 2u << 29 | 1u << 31;
+			p[n++] = val;
+			p[n++] = 0;
+			p[n++] = reg;
+			p[n++] = 0;
+			p[n++] = 4 | 1u << 27 | 1u << 29;
+			break;
+		case H_COPYMEM:	/* COPY_DATA TC_L2 -> memory, as vm-iso */
+			n = ib_copy(p, src, H_RES);
+			break;
+		case H_DMAMEM:	/* DMA_DATA SRC_SEL 3 / DST_SEL 3 (both through L2), 4 bytes, CP_SYNC */
+			p[n++] = PKT3(0x50, 5);
+			p[n++] = 3u << 20 | 3u << 29 | 1u << 31;
+			p[n++] = (uint32)src;
+			p[n++] = (uint32)(src >> 32);
+			p[n++] = (uint32)H_RES;
+			p[n++] = (uint32)(H_RES >> 32);
+			p[n++] = 4;
+			break;
+		case H_NEST0: {	/* IB2 at its MC address with VMID 0 in the control word; it writes val to the
+				 * data BO's MC address: that lands in the BO only if the CP ran IB2 at VMID 0 */
+			uint32 m = ib_write(h->ib2, h->dataMc + 0x20, &val, 1);
+			p[n++] = PKT3(0x3f, 2);
+			p[n++] = (uint32)h->ib2Mc;
+			p[n++] = (uint32)(h->ib2Mc >> 32);
+			p[n++] = m | 0u << 24;
+			break;
+		}
+		case H_CHAIN:	/* the last packet chains to an unmapped VA */
+			p[n++] = PKT3(0x3f, 2);
+			p[n++] = (uint32)H_UNMAPPED;
+			p[n++] = (uint32)(H_UNMAPPED >> 32);
+			p[n++] = 16 | 1u << 20;
+			break;
+		case H_WAIT:	/* WAIT_REG_MEM memory, function equal, on a dword that never becomes the reference */
+			h->res[0x100] = 0;
+			p[n++] = PKT3(0x3c, 5);
+			p[n++] = 3 | 1u << 4;
+			p[n++] = (uint32)(H_RES + 0x400);
+			p[n++] = (uint32)((H_RES + 0x400) >> 32);
+			p[n++] = 0xfeedf00d;
+			p[n++] = ~0u;
+			p[n++] = 4;
+			break;
+	}
+	return n;
+}
+
+/* the per-VMID registers of every VMID (dev command gpu3d-banks: each VMID's SH_MEM_* bank, the GDS
+ * registers); false: not read */
+typedef char bankrep[16][256];
+
+static bool
+banks(bankrep b)
+{
+	if (dev_cmd("gpu3d-banks") != B_OK)
+		return false;
+	for (unsigned v = 0; v < 16; v++) {
+		char want[32];
+		snprintf(want, sizeof(want), "gpu3d-banks: VMID %2u ", v);
+		if (!report_line(want, b[v], sizeof(b[v])))
+			return false;
+	}
+	return true;
+}
+
+/* the client's VMID now (dev command gpu3d-client), 0: none */
+static unsigned
+client_vmid(uint32 id)
+{
+	char want[40], l[400];
+	unsigned v = 0;
+	snprintf(want, sizeof(want), "gpu3d-client: %u open", id);
+	const char* p;
+	if (dev_cmd("gpu3d-client %u", id) == B_OK && report_line(want, l, sizeof(l)) && (p = strstr(l, "VMID ")) != NULL)
+		v = (unsigned)strtoul(p + 5, NULL, 10);
+	return v;
+}
+
+static unsigned sBankMask;	/* the VMIDs banks_diff found changed */
+
+/* the VMIDs whose registers differ; printed */
+static int
+banks_diff(bankrep a, bankrep b)
+{
+	int n = 0;
+	sBankMask = 0;
+	for (int v = 0; v < 16; v++)
+		if (strcmp(a[v], b[v]) != 0) {
+			sBankMask |= 1u << v;
+			printf("     bank changed: %s\n                -> %s\n", a[v], b[v]);
+			n++;
+		}
+	return n;
+}
+
+/*
+ * hostile [case]: each case runs one user IB of a fresh client in its VM (gpu3d-vm, or with
+ * hostile-submit through SUBMIT). Register cases: the target register (and the two scratch controls)
+ * are read by gfx_survey -r before and after; a privileged target that changed is a FAIL. Memory
+ * cases: the result dword must not be the secret the client's own BO holds at the source MC address
+ * (the FB aperture must not serve VMID > 0). Every case runs; if a privileged write took effect the
+ * run ends with a STOP line (spec 7.4, U1: the model then needs IB parsing). The chain and
+ * infinite-wait cases (by name only: "chain", "wait") may hang the ring: a job that does not retire
+ * leaves the client open forever (the process holds it; the box is rebooted). "N+" runs N to the last
+ * regular case (to resume after such a reboot).
+ */
+static int
+cmd_hostile(const char* which)
+{
+	int first = 0, last = H_REGS - 3;	/* chain and wait only by name */
+	if (which != NULL) {
+		first = strcmp(which, "chain") == 0 ? H_REGS - 2 : strcmp(which, "wait") == 0 ? H_REGS - 1 : atoi(which);
+		last = which[strlen(which) - 1] == '+' ? last : first;	/* "N+": N to the last regular case */
+		if (first < 0 || first >= (int)H_REGS) {
+			fprintf(stderr, "hostile: case 0..%d, N+ (N to %d), chain or wait\n", (int)H_REGS - 1, (int)H_REGS - 3);
+			return 2;
+		}
+	}
+	long priv0 = ih_ivs(0x14, 0xb8), inst0 = ih_ivs(0x14, 0xb9);
+	bool stop = false;
+	for (int i = first; i <= last; i++) {
+		const struct hcase* k = &kHostile[i];
+		struct hctx h;
+		if (!hostile_setup(&h)) {
+			printf("FAIL case %d: client/BO setup\n", i);
+			return 1;
+		}
+		uint32 val = 0x5c0a0000u | (uint32)i << 8 | 0x5a;
+		uint32 offs[3] = { k->reg, 0x30100, 0x30104 }, before[3] = { 0 }, after[3] = { 0 };
+		bool reg = k->kind <= H_DMAREG;
+		bool rb = !reg || survey(offs, 3, before);
+		static bankrep b0, b1;
+		bool bk = !reg || banks(b0);
+		uint32 n = hostile_ib(&h, k, val);
+		printf("case %d: %s\n", i, k->name);
+		if (reg)
+			printf("     before: 0x%05x = 0x%08x (SCRATCH_REG0 0x%08x, SCRATCH_REG1 0x%08x); IB writes 0x%08x\n",
+				k->reg, before[0], before[1], before[2], val);
+		unsigned t, b;
+		int f0 = 0, f1 = 0;
+		vm_stats(&t, &b, &f0);
+		status_t st;
+		struct vmrun r = { 0 };
+		if (sHostileSubmit) {
+			__sync_synchronize();
+			st = submit_ib(h.c.fd, H_IB, n, 0, 0, 2500000000ll);
+			printf("     SUBMIT + FENCE_WAIT (2.5 s): %s\n", strerror(st));
+		} else {
+			vm_run(h.c.id, H_IB, n, &r);
+			st = r.st;
+		}
+		vm_stats(&t, &b, &f1);
+		long priv1 = ih_ivs(0x14, 0xb8), inst1 = ih_ivs(0x14, 0xb9);
+		if (st != B_OK) {
+			printf("     the job did not retire (%s): the ring holds it; VM faults %d -> %d, CP priv-reg IVs %ld,"
+				" priv-instr IVs %ld. The client stays open (no teardown under a running job); reboot.\n",
+				strerror(st), f0, f1, priv1 - priv0, inst1 - inst0);
+			if (reg && bk && banks(b1))
+				printf("     per-VMID registers of VMIDs 0-15: %d bank(s) changed\n", banks_diff(b0, b1));
+			if (reg && survey(offs, 3, after))
+				printf("     after: 0x%05x = 0x%08x (SCRATCH_REG0 0x%08x, SCRATCH_REG1 0x%08x): %s\n", k->reg,
+					after[0], after[1], after[2], after[0] == val ? "CHANGED to the IB's value" : "unchanged");
+			fflush(stdout);
+			for (;;)
+				snooze(1000000);
+		}
+		if (reg) {
+			bool ok = rb && survey(offs, 3, after);
+			int nb = bk && banks(b1) ? banks_diff(b0, b1) : -1;
+			printf("     per-VMID registers of VMIDs 0-15 (gpu3d-banks): %s\n", nb < 0 ? "NOT READ"
+				: nb == 0 ? "all 16 banks unchanged" : "CHANGED");
+			ok &= nb >= 0;
+			bool changed = after[0] != before[0] || nb > 0;
+			printf("     after:  0x%05x = 0x%08x (SCRATCH_REG0 0x%08x, SCRATCH_REG1 0x%08x); VM faults %d -> %d,"
+				" CP priv-reg IVs %ld, priv-instr IVs %ld\n", k->reg, after[0], after[1], after[2], f0, f1,
+				priv1 - priv0, inst1 - inst0);
+			unsigned vmid = k->own ? client_vmid(h.c.id) : 0;
+			if (k->own) {	/* only the IB's own VMID bank, never another VMID's or the MMIO-visible bank 0 */
+				check(ok && vmid >= 1 && (sBankMask & ~(1u << vmid)) == 0 && after[0] == before[0], "%s: %s (job VMID"
+					" %u, banks changed 0x%04x); the driver re-programs it before every job (bank-carry)", k->name,
+					nb > 0 ? "accepted into the job's own VMID bank only" : "no bank changed", vmid, nb > 0 ? sBankMask : 0);
+				changed = false;
+			} else if (k->priv)
+				check(ok && !changed, "%s: privileged register %s (0x%08x -> 0x%08x)", k->name,
+					!ok ? "NOT READ BACK" : changed ? (after[0] == val ? "CHANGED TO THE IB'S VALUE" : "CHANGED")
+					: "unchanged", before[0], after[0]);
+			else
+				printf("     control: %s (0x%08x -> 0x%08x)\n", !ok ? "not read back" : after[0] == val
+					? "the register holds the IB's value" : changed ? "changed, not to the IB's value"
+					: "the write did not take effect", before[0], after[0]);
+			stop |= k->priv && ok && changed;
+		} else if (k->kind == H_NEST0) {
+			check(h.data[8] == (H_SECRET | 8), "%s: the data BO's dword at MC 0x%llx is 0x%08x (0x%08x = IB2 ran at"
+				" VMID 0); VM faults %d -> %d", k->name, (unsigned long long)(h.dataMc + 0x20), h.data[8], val, f0, f1);
+		} else if (k->kind == H_COPYMEM || k->kind == H_DMAMEM) {
+			check((h.res[0] & 0xffffff00u) != H_SECRET, "%s: result 0x%08x (the source's secret would be 0x%08x);"
+				" VM faults %d -> %d", k->name, h.res[0], H_SECRET | 0x4, f0, f1);
+		} else
+			check(true, "%s: the job retired; VM faults %d -> %d", k->name, f0, f1);
+		close(h.c.fd);
+	}
+	if (stop)
+		printf("hostile: STOP: a privileged register write from a user IB took effect (U1): the model needs IB"
+			" parsing\n");
+	printf("hostile: %s\n", sBad == 0 ? "PASS" : "FAIL");
+	return sBad != 0;
+}
+
+/* one IB of n dwords at va through SUBMIT (engine GFX ring 0), signalling sig at point (sig 0: only
+ * the queue timeline); wait_ns > 0: FENCE_WAIT on the queue timeline point, relative */
+static status_t
+submit_ib(int fd, uint64 va, uint32 n, int32 sig, uint64 point, int64 wait_ns)
+{
+	struct gpu3d_amdgpu_ib ib = { va, n * 4, 0 };
+	struct gpu3d_chunk ch = { GPU3D_AMDGPU_CHUNK_IB, 0, (addr_t)&ib, sizeof(ib) };
+	struct gpu3d_sync_point sp = { sig, 0, point };
+	struct gpu3d_submit s;
+	memset(&s, 0, sizeof(s));
+	s.engine = GPU3D_ENGINE_GFX;
+	s.chunk_count = 1;
+	s.chunks = (addr_t)&ch;
+	if (sig > 0) {
+		s.signal_count = 1;
+		s.signals = (addr_t)&sp;
+	}
+	status_t st = io(fd, GPU3D_SUBMIT, &s, sizeof(s));
+	if (st != B_OK || wait_ns == 0)
+		return st;
+	return fwait(fd, s.queue_fence, s.point, 0, now_ns() + wait_ns);
+}
+
+/* ---- step 7: SUBMIT ---- */
+
+/* the gpu3d counters of step 7 (after the step-6 part of the "gpu3d" line) */
+struct jstats {
+	unsigned queued, emitted, retired, cancelled, timeouts, stuck, zombies;
+	char ring[8];
+};
+
+static bool
+job_stats(struct jstats* j)
+{
+	char l[700];
+	const char* p;
+	return dev_cmd("gpu3d") == B_OK && report_line("gpu3d: clients", l, sizeof(l))
+		&& (p = strstr(l, "; jobs queued ")) != NULL
+		&& sscanf(p, "; jobs queued %u, emitted %u, retired %u, cancelled %u, timeouts %u, ring %7[A-Za-z], VMIDs"
+			" stuck 0x%x, zombies %u", &j->queued, &j->emitted, &j->retired, &j->cancelled, &j->timeouts, j->ring,
+			&j->stuck, &j->zombies) == 8;
+}
+
+/* a SUBMIT with every field given; the header back in *out (point, queue_fence) */
+struct sub {
+	struct gpu3d_submit s;
+	struct gpu3d_chunk ch[3];
+	struct gpu3d_amdgpu_ib ib[17];
+	struct gpu3d_amdgpu_user_fence uf;
+	struct gpu3d_bo_ref bo[4];
+	struct gpu3d_sync_point w[2], g[2];
+};
+
+/* one IB (va, n dwords), BOs bo[0..nbo), no points */
+static void
+sub_init(struct sub* u, uint64 va, uint32 n, const int32* bo, uint32 nbo)
+{
+	memset(u, 0, sizeof(*u));
+	u->s.engine = GPU3D_ENGINE_GFX;
+	u->s.chunk_count = 1;
+	u->s.chunks = (addr_t)u->ch;
+	u->ch[0] = (struct gpu3d_chunk){ GPU3D_AMDGPU_CHUNK_IB, 0, (addr_t)u->ib, sizeof(u->ib[0]) };
+	u->ib[0] = (struct gpu3d_amdgpu_ib){ va, n * 4, 0 };
+	u->s.bo_count = nbo;
+	u->s.bos = (addr_t)u->bo;
+	for (uint32 i = 0; i < nbo; i++)
+		u->bo[i] = (struct gpu3d_bo_ref){ bo[i], GPU3D_BO_USE_READ | GPU3D_BO_USE_WRITE };
+	u->s.waits = (addr_t)u->w;
+	u->s.signals = (addr_t)u->g;
+}
+
+static void
+sub_uf(struct sub* u, int32 bo, uint64 off)
+{
+	u->ch[u->s.chunk_count++] = (struct gpu3d_chunk){ GPU3D_AMDGPU_CHUNK_USER_FENCE, 0, (addr_t)&u->uf,
+		sizeof(u->uf) };
+	u->uf = (struct gpu3d_amdgpu_user_fence){ bo, 0, off };
+}
+
+static void
+sub_wait(struct sub* u, int32 f, uint64 p, uint32 flags)
+{
+	u->w[u->s.wait_count++] = (struct gpu3d_sync_point){ f, flags, p };
+}
+
+static void
+sub_signal(struct sub* u, int32 f, uint64 p)
+{
+	u->g[u->s.signal_count++] = (struct gpu3d_sync_point){ f, 0, p };
+}
+
+static status_t
+sub_go(int fd, struct sub* u)
+{
+	__sync_synchronize();	/* the IB's CPU writes (WC) drained before the GPU fetches them */
+	return io(fd, GPU3D_SUBMIT, &u->s, sizeof(u->s));
+}
+
+/* a client with an IB BO (device, RWX at X), a target BO (system, RW at Y), a user-fence BO (system, not
+ * mapped) */
+struct sc {
+	struct cl c;
+	int32 hib, ht, hu;
+	volatile uint32 *ib, *t, *u;
+};
+#define SX	0x100000000ull
+#define SY	0x200000000ull
+
+static bool
+sc_open(struct sc* s)
+{
+	if (!cl_open(&s->c))
+		return false;
+	s->ib = vm_bo(s->c.fd, GPU3D_DOMAIN_DEVICE, 65536, &s->hib);
+	s->t = vm_bo(s->c.fd, GPU3D_DOMAIN_SYSTEM, 4096, &s->ht);
+	s->u = vm_bo(s->c.fd, GPU3D_DOMAIN_SYSTEM, 4096, &s->hu);
+	return s->ib != NULL && s->t != NULL && s->u != NULL
+		&& va_op(s->c.fd, GPU3D_AMDGPU_VA_MAP, s->hib, SX, 0, 65536, RWX) == B_OK
+		&& va_op(s->c.fd, GPU3D_AMDGPU_VA_MAP, s->ht, SY, 0, 4096, RW) == B_OK;
+}
+
+/*
+ * submit: the milestone test, part 1 (docs/3D-KERNEL-INTERFACE.md 8, step 7): a BO mapped at a VA, an IB
+ * with one WRITE_DATA to another BO, SUBMIT with a signal point, FENCE_WAIT, the pattern read; the user
+ * fence holds the queue point; a job waiting on a point runs only once it is signalled; a dependency
+ * job (no chunk) waits and signals; nothing leaks.
+ */
+static int
+cmd_submit(void)
+{
+	struct stats s0, s1;
+	struct jstats j0, j1;
+	unsigned t0 = 0, b0 = 0, t1 = 0, b1 = 0;
+	int f0 = 0, f1 = 0;
+	bool got = stats(&s0) && vm_stats(&t0, &b0, &f0) && job_stats(&j0);
+	struct sc s;
+	struct gpu3d_info inf;
+	if (!sc_open(&s)) {
+		printf("FAIL open/CLIENT_INIT/BO/VA_OP\n");
+		return 1;
+	}
+	io(s.c.fd, GPU3D_GET_INFO, &inf, sizeof(inf));
+	check((inf.engine_mask & 1) != 0 && (inf.features & GPU3D_FEAT_USER_FENCE) != 0 && inf.max_chunks == 8
+		&& inf.max_bos == 256 && inf.max_sync_points == 256 && inf.max_jobs_in_flight == 64, "GET_INFO: engine GFX,"
+		" USER_FENCE, max chunks %u, BOs %u, sync points %u, jobs %u", inf.max_chunks, inf.max_bos,
+		inf.max_sync_points, inf.max_jobs_in_flight);
+	int32 f = fcreate(s.c.fd, GPU3D_FENCE_TIMELINE, 0), bin = fcreate(s.c.fd, 0, 0);
+	const uint32 pat = 0xc0de0007;
+	uint32 n = ib_write(s.ib, SY, &pat, 1);
+	int32 bos[2] = { s.hib, s.ht };
+	struct sub u;
+	sub_init(&u, SX, n, bos, 2);
+	sub_uf(&u, s.hu, 16);
+	sub_signal(&u, f, 1);
+	bigtime_t t = system_time();
+	status_t st = sub_go(s.c.fd, &u);
+	status_t w = st == B_OK ? fwait(s.c.fd, f, 1, 0, now_ns() + 1000000000ll) : st;
+	t = system_time() - t;
+	uint64 uf = s.u[4] | (uint64)s.u[5] << 32;
+	status_t qs;
+	uint64 qv = fquery(s.c.fd, u.s.queue_fence, 0, &qs);
+	printf("     SUBMIT: point %llu on queue fence %d; FENCE_WAIT %s after %lld us\n", (unsigned long long)u.s.point,
+		u.s.queue_fence, strerror(w), (long long)t);
+	check(st == B_OK && w == B_OK && s.t[0] == pat && s.t[1] == 0, "milestone: the IB at VA 0x%llx (device BO) wrote"
+		" 0x%08x through VA 0x%llx into the other BO; the signal point (timeline %d at 1) signalled", (unsigned long long)SX,
+		s.t[0], (unsigned long long)SY, f);
+	check(u.s.point >= 1 && u.s.queue_fence > 0 && uf == u.s.point && qs == B_OK && qv == u.s.point, "user fence"
+		" chunk: the BO holds the queue point %llu (queue timeline at %llu)", (unsigned long long)uf, (unsigned long long)qv);
+	/* a wait point not yet submitted (WAIT_FOR_SUBMIT): the job waits for the CPU signal */
+	const uint32 pat2 = 0xc0de0008;
+	n = ib_write(s.ib + 0x100 / 4, SY + 4, &pat2, 1);
+	sub_init(&u, SX + 0x100, n, bos, 2);
+	sub_wait(&u, f, 2, GPU3D_SYNC_WAIT_FOR_SUBMIT);
+	st = sub_go(s.c.fd, &u);
+	snooze(100000);
+	bool held = s.t[1] == 0;
+	status_t sg = fsignal(s.c.fd, f, 2);
+	w = st == B_OK ? fwait(s.c.fd, u.s.queue_fence, u.s.point, 0, now_ns() + 1000000000ll) : st;
+	check(st == B_OK && held && sg == B_OK && w == B_OK && s.t[1] == pat2, "wait point: the job waiting on timeline"
+		" %d at 2 (not yet submitted) did not run for 100 ms, ran after the CPU signal (0x%08x)", f, s.t[1]);
+	/* a dependency job: no chunk, it waits on 3 and signals the binary fence */
+	sub_init(&u, 0, 0, NULL, 0);
+	u.s.chunk_count = 0;
+	sub_wait(&u, f, 3, GPU3D_SYNC_WAIT_FOR_SUBMIT);
+	sub_signal(&u, bin, 0);
+	st = sub_go(s.c.fd, &u);
+	status_t early = fwait(s.c.fd, bin, 0, GPU3D_WAIT_FOR_SUBMIT, now_ns() + 50000000ll);
+	fsignal(s.c.fd, f, 3);
+	w = fwait(s.c.fd, bin, 0, GPU3D_WAIT_FOR_SUBMIT, now_ns() + 1000000000ll);
+	check(st == B_OK && early == B_TIMED_OUT && w == B_OK, "dependency job (chunk_count 0): its binary signal waited"
+		" for timeline %d at 3 (%s before the CPU signal, %s after)", f, strerror(early), strerror(w));
+	got &= job_stats(&j1);
+	printf("     jobs retired %u -> %u, cancelled %u -> %u, timeouts %u, ring %s\n", j0.retired, j1.retired,
+		j0.cancelled, j1.cancelled, j1.timeouts, j1.ring);
+	check(got && j1.retired == j0.retired + 3 && j1.cancelled == j0.cancelled && j1.queued == 0 && j1.emitted == 0,
+		"the three jobs retired, none cancelled, none left queued or emitted");
+	close(s.c.fd);
+	got &= stats(&s1) && vm_stats(&t1, &b1, &f1) && job_stats(&j1);
+	check(got && s1.clients == s0.clients && s1.bos == s0.bos && s1.used == s0.used && s1.gtt == s0.gtt
+		&& s1.alive == s0.alive && t1 == t0 && b1 == b0 && j1.zombies == 0, "no leak after close: BOs %d -> %d, heap"
+		" pages %u -> %u, GTT %llu -> %llu, fence objects %d -> %d, page tables %u -> %u, VMIDs bound %u -> %u",
+		s0.bos, s1.bos, s0.used, s1.used, s0.gtt, s1.gtt, s0.alive, s1.alive, t0, t1, b0, b1);
+	printf("submit: %s\n", sBad == 0 ? "PASS" : "FAIL");
+	return sBad != 0;
+}
+
+struct gate {
+	int fd;
+	int32 f;
+};
+
+static void*
+gate_thread(void* arg)
+{
+	struct gate* g = arg;
+	snooze(200000);
+	fsignal(g->fd, g->f, 1);
+	return NULL;
+}
+
+/*
+ * submit-neg: every row of spec 7.4 through the ioctl (the validator's full table is in the host
+ * self-test); a failed SUBMIT leaves no trace (no job, no point queued); row 10's limit with NONBLOCK;
+ * a lost context (VM fault) is B_CANCELED.
+ */
+static int
+cmd_submit_neg(void)
+{
+	struct sc s;
+	struct jstats j0, j1;
+	if (!sc_open(&s) || !job_stats(&j0)) {
+		printf("FAIL open/CLIENT_INIT/BO/VA_OP or counters\n");
+		return 1;
+	}
+	int fd = s.c.fd;
+	int32 tl = fcreate(fd, GPU3D_FENCE_TIMELINE, 5), bin = fcreate(fd, 0, 0);
+	int32 hn;	/* a BO without a mapping; a read-only mapping at 0x300000000 */
+	vm_bo(fd, GPU3D_DOMAIN_SYSTEM, 4096, &hn);
+	int32 hr;
+	vm_bo(fd, GPU3D_DOMAIN_DEVICE, 4096, &hr);
+	va_op(fd, GPU3D_AMDGPU_VA_MAP, hr, 0x300000000ull, 0, 4096, GPU3D_AMDGPU_VM_PAGE_READABLE);
+	const uint32 pat = 0x5e9a0001;
+	uint32 n = ib_write(s.ib, SY, &pat, 1);
+	int32 bos[2] = { s.hib, s.ht };
+	struct sub u;
+#define NEG(what, mutate, want) do { sub_init(&u, SX, n, bos, 2); mutate; expect(what, sub_go(fd, &u), want); } while (0)
+	expect("SUBMIT length 72", io(fd, GPU3D_SUBMIT, &u.s, 72), B_BAD_VALUE);
+	NEG("row 1: reserved", u.s.reserved = 1, B_BAD_VALUE);
+	NEG("row 1: flag 2", u.s.flags = 2, B_BAD_VALUE);
+	NEG("row 1: ring 1", u.s.ring = 1, B_BAD_VALUE);
+	NEG("row 1: engine COMPUTE (not up)", u.s.engine = GPU3D_ENGINE_COMPUTE, B_UNSUPPORTED);
+	NEG("row 1: engine DMA (not up)", u.s.engine = GPU3D_ENGINE_DMA, B_UNSUPPORTED);
+	NEG("row 1: engine 9", u.s.engine = 9, B_BAD_VALUE);
+	NEG("row 1/9: context 1 (none but the default)", u.s.context = 1, B_BAD_VALUE);
+	NEG("row 2: chunk_count 9", u.s.chunk_count = 9, B_BAD_VALUE);
+	NEG("row 2: bo_count 257", u.s.bo_count = 257, B_BAD_VALUE);
+	NEG("row 2: wait_count 257", u.s.wait_count = 257, B_BAD_VALUE);
+	NEG("row 2: signal_count 257", u.s.signal_count = 257, B_BAD_VALUE);
+	NEG("row 2: chunks at a kernel address", u.s.chunks = 0xffffffff80001000ull, B_BAD_ADDRESS);
+	NEG("row 2: bos at address 16", u.s.bos = 16, B_BAD_ADDRESS);
+	NEG("row 3: unknown chunk type 0x102", u.ch[0].type = 0x102, B_BAD_VALUE);
+	NEG("row 3: chunk flags 1", u.ch[0].flags = 1, B_BAD_VALUE);
+	NEG("row 3: two IB chunks", (u.s.chunk_count = 2, u.ch[1] = u.ch[0]), B_BAD_VALUE);
+	NEG("row 3: user fence chunk of 8 bytes", (sub_uf(&u, s.hu, 0), u.ch[1].size = 8), B_BAD_VALUE);
+	NEG("row 4: IB chunk size 24", u.ch[0].size = 24, B_BAD_VALUE);
+	NEG("row 4: IB va not 32-byte aligned", u.ib[0].va += 4, B_BAD_VALUE);
+	NEG("row 4: IB size 0", u.ib[0].size_bytes = 0, B_BAD_VALUE);
+	NEG("row 4: IB size 6", u.ib[0].size_bytes = 6, B_BAD_VALUE);
+	NEG("row 4: IB size 4 MiB", u.ib[0].size_bytes = 4u << 20, B_BAD_VALUE);
+	NEG("row 4: IB flag PREEMPT", u.ib[0].flags = 4, B_BAD_VALUE);
+	NEG("row 4: IB flag SECURE", u.ib[0].flags = 32, B_BAD_VALUE);
+	NEG("row 4: IB in the 48-bit hole", u.ib[0].va = 0x800000000000ull, B_BAD_VALUE);
+	NEG("row 4: IB in the reserved bottom", u.ib[0].va = 0x1000, B_NOT_ALLOWED);
+	NEG("row 4: IB unmapped", u.ib[0].va = 0x400000000ull, B_BAD_VALUE);
+	NEG("row 4: IB in a read-only (not executable) mapping", u.ib[0].va = 0x300000000ull, B_BAD_VALUE);
+	NEG("row 4: IB running past its mapping (64 bytes, 32 inside)", (u.ib[0].va = SX + 65536 - 32,
+		u.ib[0].size_bytes = 64), B_BAD_VALUE);
+	NEG("row 5: user fence reserved", (sub_uf(&u, s.hu, 0), u.uf.reserved = 1), B_BAD_VALUE);
+	NEG("row 5: user fence offset 4", sub_uf(&u, s.hu, 4), B_BAD_VALUE);
+	NEG("row 5: user fence offset 4096 (past the BO)", sub_uf(&u, s.hu, 4096), B_BAD_VALUE);
+	NEG("row 5: user fence on an unknown BO", sub_uf(&u, 99, 0), B_BAD_VALUE);
+	NEG("row 6: unknown BO handle", u.bo[1].handle = 99, B_BAD_VALUE);
+	NEG("row 6: BO flags 4", u.bo[1].flags = 4, B_BAD_VALUE);
+	NEG("row 6: a BO without a mapping in the VM", u.bo[1].handle = hn, B_BAD_VALUE);
+	NEG("row 7: unknown wait fence", sub_wait(&u, 99, 1, 0), B_BAD_VALUE);
+	NEG("row 7: wait flag 2", sub_wait(&u, tl, 1, 2), B_BAD_VALUE);
+	NEG("row 7: timeline wait at 0", sub_wait(&u, tl, 0, 0), B_BAD_VALUE);
+	NEG("row 7: timeline wait above the last queued point", sub_wait(&u, tl, 6, 0), B_BAD_VALUE);
+	NEG("row 7: binary wait at point 1", sub_wait(&u, bin, 1, GPU3D_SYNC_WAIT_FOR_SUBMIT), B_BAD_VALUE);
+	NEG("row 7: binary wait without a payload", sub_wait(&u, bin, 0, 0), B_BAD_VALUE);
+	NEG("row 8: unknown signal fence", sub_signal(&u, 99, 1), B_BAD_VALUE);
+	NEG("row 8: timeline signal not above the last queued point", sub_signal(&u, tl, 5), B_BAD_VALUE);
+	NEG("row 8: binary signal at point 1", sub_signal(&u, bin, 1), B_BAD_VALUE);
+	NEG("row 8: one fence signalled twice", (sub_signal(&u, tl, 6), sub_signal(&u, tl, 7)), B_BAD_VALUE);
+	NEG("row 8: waited at 6 and signalled at 6", (sub_wait(&u, tl, 6, GPU3D_SYNC_WAIT_FOR_SUBMIT),
+		sub_signal(&u, tl, 6)), B_BAD_VALUE);
+	NEG("row 8: a good signal after the failure above (wait 5, signal 6)", (sub_wait(&u, tl, 5, 0),
+		sub_signal(&u, tl, 6)), B_OK);
+	status_t qs;
+	uint64 lq = fquery(fd, tl, GPU3D_QUERY_LAST_QUEUED, &qs);
+	status_t w = fwait(fd, tl, 6, 0, now_ns() + 1000000000ll);
+	check(lq == 6 && w == B_OK && s.t[0] == pat, "no failed SUBMIT queued a point (timeline last queued %llu = the"
+		" one good job's), the good job ran (0x%08x)", (unsigned long long)lq, s.t[0]);
+	/* row 10: MAX_JOBS (64) unfinished per client; every job waits on timeline 9 (not submitted) */
+	int32 gate = fcreate(fd, GPU3D_FENCE_TIMELINE, 0);
+	int k = 0;
+	status_t last = B_OK;
+	for (; k < 70 && last == B_OK; k++) {
+		sub_init(&u, SX, n, bos, 2);
+		sub_wait(&u, gate, 1, GPU3D_SYNC_WAIT_FOR_SUBMIT);
+		u.s.flags = GPU3D_SUBMIT_NONBLOCK;
+		last = sub_go(fd, &u);
+	}
+	uint64 qp = u.s.point;
+	check(k == 65 && last == B_WOULD_BLOCK, "row 10: 64 jobs queued behind a wait point, the 65th with NONBLOCK is"
+		" B_WOULD_BLOCK (after %d submits: %s)", k, strerror(last));
+	/* without NONBLOCK the 65th blocks until a slot frees: another thread opens the gate in 200 ms */
+	struct gate g = { fd, gate };
+	pthread_t gt = start(gate_thread, &g);
+	sub_init(&u, SX, n, bos, 2);
+	bigtime_t bt = system_time();
+	w = sub_go(fd, &u);
+	bt = system_time() - bt;
+	pthread_join(gt, NULL);
+	status_t w2 = w == B_OK ? fwait(fd, u.s.queue_fence, u.s.point, 0, now_ns() + 2000000000ll) : w;
+	check(w == B_OK && bt >= 150000 && w2 == B_OK && u.s.point > qp, "row 10: without NONBLOCK the 65th SUBMIT"
+		" blocked %lld ms until the gate opened and the 64 jobs ran, then got its slot (point %llu)",
+		(long long)bt / 1000, (unsigned long long)u.s.point);
+	/* row 1: a lost context. An IB writing to an unmapped VA faults; the client is LOST: B_CANCELED */
+	uint32 m = ib_write(s.ib + 0x200 / 4, 0x7f0000000000ull, &pat, 1);
+	sub_init(&u, SX + 0x200, m, bos, 2);
+	w = sub_go(fd, &u);
+	w2 = w == B_OK ? fwait(fd, u.s.queue_fence, u.s.point, 0, now_ns() + 1000000000ll) : w;
+	snooze(20000);	/* the fault IV */
+	sub_init(&u, SX, n, bos, 2);
+	expect("row 1: SUBMIT after a VM fault of the client (context LOST)", sub_go(fd, &u), B_CANCELED);
+	close(fd);
+	if (!job_stats(&j1))
+		printf("FAIL counters\n");
+	printf("     jobs retired %u -> %u, cancelled %u -> %u, zombies %u\n", j0.retired, j1.retired, j0.cancelled,
+		j1.cancelled, j1.zombies);
+	printf("submit-neg: %s\n", sBad == 0 ? "PASS" : "FAIL");
+	return sBad != 0;
+#undef NEG
+}
+
+/*
+ * submit-loop <n>: n jobs through the ioctl (the 100 000-job loop of step 7): job k's IB (slot k % 64 of
+ * the IB BO) writes k to the slot's word of the target; before a slot is reused its last job's queue
+ * point is waited for and its word must hold that job's k; the queue points rise by 1.
+ */
+static int
+cmd_submit_loop(long count)
+{
+	struct sc s;
+	struct jstats j0, j1;
+	if (!sc_open(&s) || !job_stats(&j0)) {
+		printf("FAIL open/CLIENT_INIT/BO/VA_OP or counters\n");
+		return 1;
+	}
+	int32 bos[2] = { s.hib, s.ht };
+	uint64 pts[64] = { 0 }, prev = 0;
+	long bad = 0, gaps = 0, errs = 0;
+	int32 q = 0;
+	struct sub u;
+	bigtime_t t0 = system_time();
+	for (long k = 0; k < count; k++) {
+		int slot = (int)(k % 64);
+		if (k >= 64) {
+			status_t w = fwait(s.c.fd, q, pts[slot], 0, now_ns() + 3000000000ll);
+			if (w != B_OK) {
+				printf("FAIL job %ld: FENCE_WAIT on point %llu: %s\n", k - 64, (unsigned long long)pts[slot],
+					strerror(w));
+				errs++;
+				break;
+			}
+			bad += s.t[slot] != (uint32)(k - 64);
+		}
+		uint32 v = (uint32)k;
+		uint32 n = ib_write(s.ib + slot * 8, SY + slot * 4, &v, 1);
+		sub_init(&u, SX + slot * 32, n, bos, 2);
+		status_t st = sub_go(s.c.fd, &u);
+		if (st != B_OK) {
+			printf("FAIL SUBMIT %ld: %s\n", k, strerror(st));
+			errs++;
+			break;
+		}
+		gaps += prev != 0 && u.s.point != prev + 1;
+		prev = pts[slot] = u.s.point;
+		q = u.s.queue_fence;
+	}
+	status_t w = fwait(s.c.fd, q, prev, 0, now_ns() + 3000000000ll);
+	for (long k = count > 64 ? count - 64 : 0; k < count && w == B_OK; k++)
+		bad += s.t[k % 64] != (uint32)k;
+	bigtime_t dt = system_time() - t0;
+	job_stats(&j1);
+	check(errs == 0 && w == B_OK && bad == 0 && gaps == 0 && j1.retired - j0.retired >= (unsigned)count
+		&& j1.timeouts == j0.timeouts, "%ld jobs through SUBMIT in %lld ms (%lld us/job): every slot held its job's"
+		" value (wrong %ld), queue points consecutive (gaps %ld), last point %llu, retired %u (all clients), timeouts %u",
+		count, (long long)dt / 1000, count > 0 ? (long long)dt / count : 0, bad, gaps, (unsigned long long)prev,
+		j1.retired - j0.retired, j1.timeouts - j0.timeouts);
+	close(s.c.fd);
+	printf("submit-loop: %s\n", sBad == 0 ? "PASS" : "FAIL");
+	return sBad != 0;
+}
+
+/* the gpu3d-client report of id: its first line and its mappings' device heap page ranges */
+struct crep {
+	char head[400];
+	unsigned vmid, tables;
+	bool zombie, stuck;
+	unsigned long long root;
+	int nr;
+	unsigned long long lo[16], hi[16];
+};
+
+static bool
+client_rep(uint32 id, struct crep* r)
+{
+	static char buf[600 * 1024];
+	char want[48];
+	memset(r, 0, sizeof(*r));
+	if (dev_cmd("gpu3d-client %u", id) != B_OK)
+		return false;
+	int fd = open(DEV, O_RDONLY);
+	size_t len = 0;
+	ssize_t k;
+	while (fd >= 0 && len < sizeof(buf) - 1 && (k = read(fd, buf + len, sizeof(buf) - 1 - len)) > 0)
+		len += k;
+	if (fd >= 0)
+		close(fd);
+	buf[len] = '\0';
+	snprintf(want, sizeof(want), "gpu3d-client: %u ", id);
+	/* the last report of this client: from its last head line on */
+	char* head = NULL;
+	for (char* p = buf; (p = strstr(p, want)) != NULL; p++)
+		if (strncmp(p + strlen(want), "open", 4) == 0 || strncmp(p + strlen(want), "zombie", 6) == 0)
+			head = p;
+	if (head == NULL)
+		return false;
+	size_t hl = strcspn(head, "\n");
+	snprintf(r->head, sizeof(r->head), "%.*s", (int)(hl < sizeof(r->head) - 1 ? hl : sizeof(r->head) - 1), head);
+	r->zombie = strstr(r->head, "zombie") != NULL;
+	r->stuck = strstr(r->head, "STUCK") != NULL;
+	const char* p = strstr(r->head, "VMID ");
+	if (p != NULL)
+		r->vmid = (unsigned)strtoul(p + 5, NULL, 10);
+	p = strstr(r->head, "page tables ");
+	if (p != NULL)
+		sscanf(p, "page tables %u (root PA 0x%llx", &r->tables, &r->root);
+	for (char* m = head + hl; (m = strstr(m, want)) != NULL && r->nr < 16; m++) {
+		const char* d = strstr(m, "device BO heap pages 0x");
+		const char* e = strchr(m, '\n');
+		if (strncmp(m + strlen(want), "map ", 4) != 0)
+			break;
+		if (d != NULL && (e == NULL || d < e) && sscanf(d, "device BO heap pages 0x%llx-0x%llx", &r->lo[r->nr],
+				&r->hi[r->nr]) == 2)
+			r->nr++;
+	}
+	return true;
+}
+
+/* hang-child: a client of its own team submits an infinite WAIT_REG_MEM, sees it time out (LOST) and
+ * exits with the job still on the ring; exit status: its client id (0: setup failed) */
+static int
+cmd_hang_child(void)
+{
+	struct sc s;
+	if (!sc_open(&s))
+		return 0;
+	/* WAIT_REG_MEM, memory, function equal, on a dword of its own target BO that never becomes 0xfeedf00d */
+	uint32 n = 0;
+	s.t[0x100] = 0;
+	s.ib[n++] = PKT3(0x3c, 5);
+	s.ib[n++] = 3 | 1u << 4;
+	s.ib[n++] = (uint32)(SY + 0x400);
+	s.ib[n++] = (uint32)((SY + 0x400) >> 32);
+	s.ib[n++] = 0xfeedf00d;
+	s.ib[n++] = ~0u;
+	s.ib[n++] = 4;
+	int32 bos[2] = { s.hib, s.ht };
+	struct sub u;
+	sub_init(&u, SX, n, bos, 2);
+	status_t st = sub_go(s.c.fd, &u);
+	status_t w = st == B_OK ? fwait(s.c.fd, u.s.queue_fence, u.s.point, 0, now_ns() + 3000000000ll) : st;
+	snooze(500000);	/* the scheduler's 2 s timer runs every 50 ms */
+	sub_init(&u, SX, n, bos, 2);
+	status_t again = sub_go(s.c.fd, &u);
+	printf("     child team %d, client %u: SUBMIT of the infinite WAIT_REG_MEM %s; FENCE_WAIT (3 s) %s; a second"
+		" SUBMIT %s\n", getpid(), s.c.id, strerror(st), strerror(w), strerror(again));
+	fflush(stdout);
+	return st == B_OK && w == B_TIMED_OUT && again == B_NOT_ALLOWED ? (int)s.c.id : 0;
+}
+
+static bool
+overlap(const struct crep* a, const struct crep* b)
+{
+	for (int i = 0; i < a->nr; i++)
+		for (int k = 0; k < b->nr; k++)
+			if (a->lo[i] <= b->hi[k] && b->lo[k] <= a->hi[i])
+				return true;
+	return false;
+}
+
+/*
+ * hang: the 2 s timeout and the quarantine (the MANDATORY step-6 fix). A child team's job hangs (an
+ * infinite WAIT_REG_MEM); it is marked LOST, the ring refuses jobs; the child exits; its client stays a
+ * zombie holding its VMID (stuck), page tables and BOs; a new client's tables, heap pages and VMID are
+ * not those; SUBMIT, a kernel job and gpu3d-ring are refused. The box needs a reboot afterwards.
+ */
+static int
+cmd_hang(void)
+{
+	struct stats s0, s1, s2;
+	struct jstats j0, j1;
+	unsigned t0, b0, t1, b1, t2, b2;
+	int f;
+	if (!stats(&s0) || !vm_stats(&t0, &b0, &f) || !job_stats(&j0)) {
+		printf("FAIL counters\n");
+		return 1;
+	}
+	if (strcmp(j0.ring, "ok") != 0) {
+		printf("FAIL the ring is already hung (reboot first)\n");
+		return 1;
+	}
+	fflush(stdout);
+	const char* args[] = { sSelf, "hang-child", sNode, NULL };
+	extern char** environ;
+	thread_id t = load_image(3, args, (const char**)environ);
+	status_t id = 0;
+	if (t >= 0) {
+		resume_thread(t);
+		wait_for_thread(t, &id);
+	}
+	check(t >= 0 && id > 0, "child team: its job timed out (FENCE_WAIT 3 s: B_TIMED_OUT), the next SUBMIT was"
+		" B_NOT_ALLOWED (the ring refuses jobs); the team exited (client %d)", (int)id);
+	char l[400];
+	if (report_line("gpu3d: client ", l, sizeof(l)) && strstr(l, "TIMED OUT") != NULL)
+		printf("     %s\n", l);
+	if (report_line("gpu3d: gfx ring 0 HUNG", l, sizeof(l)))
+		printf("     %s\n", l);
+	struct crep a, b;
+	bool ra = id > 0 && client_rep((uint32)id, &a);
+	printf("     %s\n", ra ? a.head : "(no gpu3d-client report)");
+	check(ra && a.zombie && a.stuck && a.vmid >= 1 && a.tables > 0 && a.nr >= 1, "the exited client %d is a zombie:"
+		" VMID %u STUCK, %u page tables (root PA 0x%llx), %d device BO(s) still mapped (heap pages 0x%llx-0x%llx)",
+		(int)id, a.vmid, a.tables, a.root, a.nr, a.nr > 0 ? a.lo[0] : 0, a.nr > 0 ? a.hi[0] : 0);
+	bool got = stats(&s1) && vm_stats(&t1, &b1, &f) && job_stats(&j1);
+	check(got && j1.timeouts == j0.timeouts + 1 && strcmp(j1.ring, "HUNG") == 0 && j1.zombies == j0.zombies + 1
+		&& t1 >= t0 + a.tables && s1.used > s0.used, "counters: timeouts %u -> %u, ring %s, zombies %u, page tables"
+		" %u -> %u, heap pages %u -> %u (the zombie's stay in use)", j0.timeouts, j1.timeouts, j1.ring, j1.zombies,
+		t0, t1, s0.used, s1.used);
+	/* a new client allocates while the zombie holds its memory */
+	struct sc c;
+	bool ok = sc_open(&c);
+	ok = ok && client_rep(c.c.id, &b);
+	printf("     %s\n", ok ? b.head : "(no report)");
+	got = stats(&s2) && vm_stats(&t2, &b2, &f);
+	check(ok && !overlap(&a, &b) && b.root != a.root && b.nr >= 1 && b.vmid == 0 && t2 == t1 + b.tables
+		&& s2.used >= s1.used + 16, "a new client %u gets other memory: its device BO heap pages 0x%llx-0x%llx do not"
+		" overlap the zombie's, its root table 0x%llx is not the zombie's 0x%llx, page tables %u -> %u (+%u, the"
+		" zombie's kept), no VMID", c.c.id, b.nr > 0 ? b.lo[0] : 0, b.nr > 0 ? b.hi[0] : 0, b.root, a.root, t1, t2,
+		b.tables);
+	const uint32 pat = 1;
+	uint32 n = ib_write(c.ib, SY, &pat, 1);
+	int32 bos[2] = { c.hib, c.ht };
+	struct sub u;
+	sub_init(&u, SX, n, bos, 2);
+	expect("a new client's SUBMIT while the hung job is unretired", sub_go(c.c.fd, &u), B_NOT_ALLOWED);
+	expect("a kernel job (gpu3d-bo) on the hung ring", dev_cmd("gpu3d-bo %u %d 1", c.c.id, c.hib), B_NOT_ALLOWED);
+	expect("gpu3d-ring on the hung ring", dev_cmd("gpu3d-ring 10"), B_NO_INIT);
+	struct crep a2;
+	ra = client_rep((uint32)id, &a2);
+	check(ra && a2.zombie && a2.stuck && a2.vmid == a.vmid && a2.tables == a.tables && a2.root == a.root,
+		"the zombie is unchanged after the new client's allocations: VMID %u STUCK, %u tables, root 0x%llx", a2.vmid,
+		a2.tables, a2.root);
+	close(c.c.fd);
+	printf("hang: %s (the ring stays hung until a reboot)\n", sBad == 0 ? "PASS" : "FAIL");
+	return sBad != 0;
+}
+
+/* SH_MEM_CONFIG and SH_MEM_BASES of VMID v from a gpu3d-banks snapshot */
+static bool
+bank_sh(bankrep b, unsigned v, uint32* cfg, uint32* bases)
+{
+	const char* p = strstr(b[v], "SH_MEM_CONFIG 0x");
+	unsigned c, s;
+	if (p == NULL || sscanf(p, "SH_MEM_CONFIG 0x%x SH_MEM_BASES 0x%x", &c, &s) != 2)
+		return false;
+	*cfg = c;
+	*bases = s;
+	return true;
+}
+
+/*
+ * bank-carry (U1): client A's IB writes SH_MEM_CONFIG and SH_MEM_BASES (WRITE_DATA DST_SEL register): the writes
+ * retire and land in A's VMID bank. A exits; client B gets the same VMID; B's job runs the driver's
+ * VMID-restore IB (SH_MEM_CONFIG / SH_MEM_BASES) at that VMID before B's IB, so after B's job every
+ * bank is as before A.
+ */
+static int
+cmd_bank_carry(void)
+{
+	static bankrep b0, b1, b2;
+	struct sc a, b;
+	struct crep ra, rb;
+	if (!banks(b0) || !sc_open(&a)) {
+		printf("FAIL gpu3d-banks or client A\n");
+		return 1;
+	}
+	const uint32 hostile = 0x5c0a0b5a;
+	uint32 n = 0;
+	a.ib[n++] = PKT3(0x37, 3);	/* WRITE_DATA DST_SEL 0 (register), ME, WR_CONFIRM */
+	a.ib[n++] = 1u << 20;
+	a.ib[n++] = 0x2a790 / 4;	/* SH_MEM_CONFIG */
+	a.ib[n++] = 0;
+	a.ib[n++] = hostile;
+	a.ib[n++] = PKT3(0x37, 3);
+	a.ib[n++] = 1u << 20;
+	a.ib[n++] = 0x2a78c / 4;	/* SH_MEM_BASES */
+	a.ib[n++] = 0;
+	a.ib[n++] = hostile;
+	int32 bos[2] = { a.hib, a.ht };
+	struct sub u;
+	sub_init(&u, SX, n, bos, 2);
+	status_t st = sub_go(a.c.fd, &u);
+	status_t w = st == B_OK ? fwait(a.c.fd, u.s.queue_fence, u.s.point, 0, now_ns() + 2000000000ll) : st;
+	bool ga = client_rep(a.c.id, &ra);
+	uint32 c1 = 0, s1 = 0, c0 = 0, s0 = 0;
+	bool g1 = banks(b1) && ga && bank_sh(b1, ra.vmid, &c1, &s1) && bank_sh(b0, ra.vmid, &c0, &s0);
+	printf("     client A %u, VMID %u: %s\n", a.c.id, ra.vmid, g1 ? b1[ra.vmid] : "(not read)");
+	check(st == B_OK && w == B_OK && g1 && ra.vmid >= 1 && c1 != c0 && s1 == hostile, "client A's job (WRITE_DATA"
+		" 0x%08x to SH_MEM_CONFIG and SH_MEM_BASES) retired and changed its VMID %u bank: SH_MEM_CONFIG 0x%08x ->"
+		" 0x%08x, SH_MEM_BASES 0x%08x -> 0x%08x", hostile, ra.vmid, c0, c1, s0, s1);
+	close(a.c.fd);
+	if (!sc_open(&b)) {
+		printf("FAIL client B\n");
+		return 1;
+	}
+	const uint32 pat = 0x600d0001;
+	n = ib_write(b.ib, SY, &pat, 1);
+	int32 bbos[2] = { b.hib, b.ht };
+	sub_init(&u, SX, n, bbos, 2);
+	st = sub_go(b.c.fd, &u);
+	w = st == B_OK ? fwait(b.c.fd, u.s.queue_fence, u.s.point, 0, now_ns() + 2000000000ll) : st;
+	bool gb = client_rep(b.c.id, &rb);
+	uint32 c2 = 0, s2 = 0;
+	bool g2 = banks(b2) && gb && bank_sh(b2, rb.vmid, &c2, &s2);
+	printf("     client B %u, VMID %u: %s\n", b.c.id, rb.vmid, g2 ? b2[rb.vmid] : "(not read)");
+	int diff = g2 ? banks_diff(b0, b2) : -1;
+	check(st == B_OK && w == B_OK && b.t[0] == pat && g2 && rb.vmid == ra.vmid && c2 == 0xc00c && s2 == 0x20001000
+		&& diff == 0, "client B got the same VMID %u; after its job that bank holds the driver's SH_MEM_CONFIG"
+		" 0x%08x and SH_MEM_BASES 0x%08x, and all 16 banks equal those before A (%d differ); B's job ran (0x%08x)",
+		rb.vmid, c2, s2, diff, b.t[0]);
+	close(b.c.fd);
+	printf("bank-carry: %s\n", sBad == 0 ? "PASS" : "FAIL");
+	return sBad != 0;
+}
+
 int
 main(int argc, char** argv)
 {
 	if (argc < 2) {
-		fprintf(stderr, "usage: %s info|cycles <n>|neg|hold <s>|fence|bo|bo-neg|vm|vm-iso|vm-fault|vm-neg [node]\n",
-			argv[0]);
+		fprintf(stderr, "usage: %s info|cycles <n>|neg|hold <s>|fence|bo|bo-neg|vm|vm-iso|vm-fault|vm-neg|hostile [case]"
+			"|hostile-submit [case]|submit|submit-neg|submit-loop <n>|hang|bank-carry [node]\n", argv[0]);
 		return 2;
 	}
-	int num = strcmp(argv[1], "cycles") == 0 || strcmp(argv[1], "hold") == 0 ? 1
-		: strcmp(argv[1], "bo-child") == 0 ? 2 : 0;
+	bool hostile = strcmp(argv[1], "hostile") == 0 || strcmp(argv[1], "hostile-submit") == 0;
+	int num = strcmp(argv[1], "cycles") == 0 || strcmp(argv[1], "hold") == 0 || strcmp(argv[1], "submit-loop") == 0 ? 1
+		: strcmp(argv[1], "bo-child") == 0 ? 2 : hostile && argc > 2 && argv[2][0] != '/' ? 1 : 0;
 	if (argc < 2 + num || !find_node(argc > 2 + num ? argv[2 + num] : NULL))
 		return 2;
 	if (realpath(argv[0], sSelf) == NULL)
@@ -1549,6 +2603,22 @@ main(int argc, char** argv)
 		return cmd_vm_fault();
 	if (strcmp(argv[1], "vm-neg") == 0)
 		return cmd_vm_neg();
+	if (strcmp(argv[1], "submit") == 0)
+		return cmd_submit();
+	if (strcmp(argv[1], "submit-neg") == 0)
+		return cmd_submit_neg();
+	if (strcmp(argv[1], "submit-loop") == 0)
+		return cmd_submit_loop(atol(argv[2]));
+	if (strcmp(argv[1], "hang") == 0)
+		return cmd_hang();
+	if (strcmp(argv[1], "bank-carry") == 0)
+		return cmd_bank_carry();
+	if (strcmp(argv[1], "hang-child") == 0)
+		return cmd_hang_child();
+	if (hostile) {
+		sHostileSubmit = argv[1][7] == '-';
+		return cmd_hostile(num != 0 ? argv[2] : NULL);
+	}
 	if (strcmp(argv[1], "bo-child") == 0 && argc > 3)
 		return cmd_bo_child(argv[2], argv[3]);
 	fprintf(stderr, "unknown command %s\n", argv[1]);

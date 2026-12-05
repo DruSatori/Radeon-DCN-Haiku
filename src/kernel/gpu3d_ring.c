@@ -88,6 +88,21 @@ wreg(uint32* p, uint32 dword, uint32 v)	/* gfx_v11_0_ring_emit_wreg: WRITE_DATA 
 }
 
 uint32
+gpu3d_vmid_restore_ib(uint32* p)
+{
+	uint32 n = 0;
+	static const uint32 kReg[2][2] = { { SH_MEM_CONFIG / 4, GFX_SH_MEM_CONFIG }, { SH_MEM_BASES / 4, GFX_SH_MEM_BASES } };
+	for (int i = 0; i < 2; i++) {	/* WRITE_DATA DST_SEL 0 (register), ENGINE_SEL ME, WR_CONFIRM */
+		p[n++] = PACKET3(0x37, 3);
+		p[n++] = 1u << 20;
+		p[n++] = kReg[i][0];
+		p[n++] = 0;
+		p[n++] = kReg[i][1];
+	}
+	return n;
+}
+
+uint32
 gpu3d_gfx_vmjob(uint32* p, uint64 wptr, const struct gpu3d_vmjob* j, uint64 fence_mc, uint64 prev_seq,
 	uint64 seq)
 {
@@ -109,8 +124,18 @@ gpu3d_gfx_vmjob(uint32* p, uint64 wptr, const struct gpu3d_vmjob* j, uint64 fenc
 	static const uint32 kAcquire[8] = { PACKET3(0x58, 6), 0, 0xffffffff, 0xffffff, 0, 0, 0xa, 0xc3b1 };
 	for (uint32 i = 0; i < 8; i++)
 		p[n++] = kAcquire[i];
-	n += pm4_ib(p + n, j->ib_va, j->ib_dw);
-	p[n - 1] |= j->vmid << 24;
+	/* step 7: the RLC's SPM DMA follows the job's VMID (gfx_v11_0_update_spm_vmid, which Linux runs for
+	 * every newly grabbed VMID, amdgpu_vm.c:879): user IBs may program the RLC_SPM ring (hostile suite),
+	 * and with RLC_SPM_VMID 0 its samples would be written through VMID 0, the FB aperture */
+	n += wreg(p + n, RLC_SPM_MC_CNTL / 4, j->vmid);
+	if (j->restore_va != 0) {	/* gpu3d_vmid_restore_ib, at the job's VMID */
+		n += pm4_ib(p + n, j->restore_va, GPU3D_RESTORE_DW);
+		p[n - 1] |= j->vmid << 24;
+	}
+	for (uint32 i = 0; i < j->nib; i++) {
+		n += pm4_ib(p + n, j->ib_va[i], j->ib_dw[i]);
+		p[n - 1] |= j->vmid << 24;
+	}
 	n += pm4_release_mem64(p + n, fence_mc, seq, true);
 	return n + pm4_pad(p + n, (uint32)wptr + n);
 }

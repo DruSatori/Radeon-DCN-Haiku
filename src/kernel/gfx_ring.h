@@ -179,8 +179,11 @@ const uint32* gfx_gate_list(int stage, uint32* n);
 /* GATE_IH's indirect NBIO writes: PCIE_INDEX2 only with one of the three SMN addresses, PCIE_DATA2
  * only while PCIE_INDEX2 (index_now, read from the register) holds one of them */
 bool gfx_ih_nbio_allows(uint32 byteoff, uint32 v, uint32 index_now);
-/* the two registers the IH bottom half writes at run time (no gate stage: host_ih_wr32) */
+/* the run-time classes (no gate stage, host_run_wr32): the two registers the IH halves write, and
+ * the live rings' write pointers (docs/3D-KERNEL-INTERFACE.md 6.4 item 3: CP_RB0_WPTR/HI, and
+ * SDMA0 queue 0's RB_WPTR/HI) */
 bool gfx_ih_runtime_allows(uint32 byteoff);
+bool gfx_run_allows(uint32 byteoff);
 
 /*
  * The GFX window (host.h GFX_CARVE_OFFSET): the firmware staging area of S2 first (it must stay

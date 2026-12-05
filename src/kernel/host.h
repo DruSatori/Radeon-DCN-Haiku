@@ -8,6 +8,7 @@
 #ifndef RDCN_HOST_H
 #define RDCN_HOST_H
 
+#include <Drivers.h>
 #include <KernelExport.h>
 #include <PCI.h>
 #include <SupportDefs.h>
@@ -80,8 +81,11 @@ size_t report_read(off_t pos, void* buf, size_t len);
 /* trace.c: the only register write path */
 uint32 host_rd32(void* h, uint32 dword);
 void host_wr32(void* h, uint32 dword, uint32 v, const char* who);
-/* 3.2 IH bottom half: IH_RB_RPTR / IH_RB_CNTL only, any gate, untraced; false: refused */
-bool host_ih_wr32(uint32 dword, uint32 v);
+/* run-time writers (D11): each class an exact allow-list (gfx_ring.c), any gate, untraced, one
+ * lock for all classes with interrupts off, so a read-modify-write (mask != ~0: the bits of v under
+ * mask replace the register's) is atomic against the IH top half; false: refused */
+enum { RUN_IH, RUN_GFX };	/* IH_RB_RPTR / IH_RB_CNTL; CP_RB0_WPTR(_HI), SDMA0 queue 0 RB_WPTR(_HI) */
+bool host_run_wr32(int cls, uint32 dword, uint32 mask, uint32 v);
 
 uint32 trace_seq(void);
 /* reports the writes since seq: totals, refused per register (with caller), SMU messages */
@@ -150,6 +154,17 @@ bool gfx_rings(const char** why);
  * removes the handler (any failure, unload; idempotent); report: the "ih" command's counters */
 void gfx_ih_stop(const char* s);
 void gfx_ih_report(void);
+/* gfx.c step 3: the CP gfx ring 0 and SDMA0 queue 0 stay live after S7/S8; stop: wait for them
+ * (bounded), halt them (unload, idempotent); test: the dev command gpu3d-ring <n> (n WRITE_DATA-IB
+ * + fence jobs on each ring back to back) */
+void gfx_engines_stop(const char* s);
+status_t gfx_run_test(uint32 n);
+/* gpu3d_dev.c (docs/3D-KERNEL-INTERFACE.md step 2): the 3D node gpu/radeon_dcn_<bdf>. publish: after
+ * S0-S9 passed (psp.c), rescans this driver's devices; node: its devfs name (NULL before); find:
+ * its hooks for that name */
+void gpu3d_publish(void);
+const char* gpu3d_node(void);
+device_hooks* gpu3d_find(const char* name);
 void psp_ring_stop(const char* s);
 void psp_free(void);
 

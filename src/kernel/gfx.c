@@ -8,11 +8,13 @@
  * usec_timeout, amdgpu.h:278); a failure returns false and psp.c stops the 3D path only (the
  * display was loaded before any of this, and no stage may write a display register).
  *
- * End state (success or failure after the engine was started): the CP PFP/ME halted again
- * (CP_ME_CNTL 0x15000000, as the firmware left it; gfx_v11_0_cp_gfx_enable(false)) and MEC ME1 halted
- * again (CP_MEC_CNTL 0x40000000 as found), ring 0
- * still programmed, and SDMA0 queue 0 disabled (RB_ENABLE/IB_ENABLE 0) with the F32 halted
- * (sdma_v6_0_enable(false), sdma_v6_0.c:440-466). The GFXHUB stays programmed. Nothing runs.
+ * End state after a failure: the CP PFP/ME halted again (CP_ME_CNTL 0x15000000, as the firmware
+ * left it; gfx_v11_0_cp_gfx_enable(false)) and MEC ME1 halted again (CP_MEC_CNTL 0x40000000 as
+ * found), ring 0 still programmed, and SDMA0 queue 0 disabled (RB_ENABLE/IB_ENABLE 0) with the F32
+ * halted (sdma_v6_0_enable(false), sdma_v6_0.c:440-466). After a pass (phase 3.4 step 3) the CP gfx
+ * ring 0 (with MEC ME1) and SDMA0 queue 0 stay running with the EOP and trap enables off; the
+ * run-time path at the end of this file uses them, and gfx_engines_stop halts them the same way
+ * at unload. The GFXHUB stays programmed.
  * S7 and S8 pass only with GCVM_L2_PROTECTION_FAULT_STATUS still 0 after every step (fault_ok).
  *
  * Phase 3.2 (S9.ih, GATE_IH) runs between S6 and S7: IH ring 0 and its MSI (or INTx) handler. The
@@ -28,6 +30,7 @@
 #include <string.h>
 
 #include "gfx_ring.h"
+#include "gpu3d_ring.h"
 
 #define WAIT_US		100000	/* usec_timeout (amdgpu.h:278) */
 #define SEQ		1	/* the one fence value each IB test waits for */
@@ -37,6 +40,9 @@
 
 static int sW;
 static bool sFault;
+/* step 3: the rings after S7/S8 passed (live: running, not halted) */
+static struct gpu3d_ring sGfx, sSdma;
+static bool sCpLive, sSdmaLive;
 static uint32 sPkt[GFX_CSB_DWORDS + 256];	/* packet staging: the clear state + its pad */
 
 static uint32
@@ -440,10 +446,12 @@ ih_seen(uint8 client, uint8 src)
 	return 0;
 }
 
+/* the bits of v under mask into an IH run-time register, atomically (host_run_wr32's lock: the top
+ * half on one CPU and the bottom half on another both read-modify-write IH_RB_CNTL on INTx) */
 static void
-ih_wr(uint32 off, uint32 v)
+ih_wr(uint32 off, uint32 mask, uint32 v)
 {
-	if (host_ih_wr32(off / 4, v))
+	if (host_run_wr32(RUN_IH, off / 4, mask, v))
 		sIh.rptr_writes += off == IH_RB_RPTR;
 	else
 		sIh.refused++;
@@ -461,7 +469,7 @@ ih_irq(void* unused)
 	}
 	atomic_add(&sIh.irqs, 1);
 	if (!sIh.msi)	/* INTx ack: the ring's interrupt off until the bottom half caught up */
-		ih_wr(IH_RB_CNTL, rd(IH_RB_CNTL) & ~IH_ENABLE_INTR);
+		ih_wr(IH_RB_CNTL, IH_ENABLE_INTR, 0);
 	release_sem_etc(sIh.sem, 1, B_DO_NOT_RESCHEDULE);
 	return B_INVOKE_SCHEDULER;
 }
@@ -480,9 +488,8 @@ ih_get_wptr(void)
 	report("IH: ring buffer overflow (wptr 0x%x, rptr 0x%x -> 0x%x)\n", w, sIh.rptr, r);
 	sIh.overflows++;
 	sIh.rptr = r;
-	uint32 c = rd(IH_RB_CNTL);
-	ih_wr(IH_RB_CNTL, c | IH_OVERFLOW_CLEAR);
-	ih_wr(IH_RB_CNTL, c & ~IH_OVERFLOW_CLEAR);
+	ih_wr(IH_RB_CNTL, IH_OVERFLOW_CLEAR, IH_OVERFLOW_CLEAR);
+	ih_wr(IH_RB_CNTL, IH_OVERFLOW_CLEAR, 0);
 	return w;
 }
 
@@ -523,11 +530,11 @@ ih_process(void)
 			ih_count(&e);
 			sIh.rptr = (sIh.rptr + 32) & (IH_RING_BYTES - 1);
 		}
-		ih_wr(IH_RB_RPTR, sIh.rptr);
+		ih_wr(IH_RB_RPTR, ~0u, sIh.rptr);
 		w = ih_get_wptr();
 	}
 	if (!sIh.msi)
-		ih_wr(IH_RB_CNTL, rd(IH_RB_CNTL) | IH_ENABLE_INTR);
+		ih_wr(IH_RB_CNTL, IH_ENABLE_INTR, IH_ENABLE_INTR);
 }
 
 static int32
@@ -581,18 +588,8 @@ gfx_ih_stop(const char* s)
 {
 	if (sIh.irq < 0 && !sIh.up && sIh.thread < 0 && sIh.sem < 0 && sIh.pci == NULL)
 		return;
-	if (sIh.up && gHost.mmio != NULL) {	/* ih_v6_0_irq_disable (ih_v6_0.c:445-452) */
-		int gate = gHost.gate;
-		gHost.gate = GATE_IH;
-		SET(s, IH_CNTL2, 1u << 8, 0);	/* SELF_IV_FORCE_WPTR_UPDATE_ENABLE */
-		w(s, "IH_RB_CNTL", IH_RB_CNTL, rd(IH_RB_CNTL) & ~(IH_RB_ENABLE | IH_ENABLE_INTR),
-			~IH_OVERFLOW_CLEAR);
-		W_NV(s, IH_RB_RPTR, 0);
-		W_NV(s, IH_RB_WPTR, 0);
-		snooze(1000);
-		gHost.gate = gate;
-		sIh.up = false;
-	}
+	if (sIh.up && gHost.mmio != NULL)	/* no new interrupt; the halves may still run, so locked */
+		ih_wr(IH_RB_CNTL, IH_ENABLE_INTR, 0);
 	const pci_info* p = &gHost.pci;
 	if (sIh.irq >= 0) {
 		remove_io_interrupt_handler(sIh.irq, ih_irq, NULL);
@@ -609,6 +606,19 @@ gfx_ih_stop(const char* s)
 	}
 	if (sIh.sem >= 0)
 		delete_sem(sIh.sem);
+	/* ih_v6_0_irq_disable (ih_v6_0.c:445-452), now that no run-time IH writer is left */
+	if (sIh.up && gHost.mmio != NULL) {
+		int gate = gHost.gate;
+		gHost.gate = GATE_IH;
+		SET(s, IH_CNTL2, 1u << 8, 0);	/* SELF_IV_FORCE_WPTR_UPDATE_ENABLE */
+		w(s, "IH_RB_CNTL", IH_RB_CNTL, rd(IH_RB_CNTL) & ~(IH_RB_ENABLE | IH_ENABLE_INTR),
+			~IH_OVERFLOW_CLEAR);
+		W_NV(s, IH_RB_RPTR, 0);
+		W_NV(s, IH_RB_WPTR, 0);
+		snooze(1000);
+		gHost.gate = gate;
+		sIh.up = false;
+	}
 	if (sIh.pci != NULL)
 		put_module(B_PCI_MODULE_NAME);
 	report("%s: IH ring 0 disabled, %s %d handler removed (%d interrupts, %u IVs)\n", s,
@@ -940,8 +950,14 @@ gfx_ring(void)
 		ih_diag(s);
 		goto fail;
 	}
-	cp_halt(s);
-	report("%s: S7 PASS\n", s);
+	/* step 3: the CP stays running (and MEC ME1, as during the tests); only the EOP interrupt goes
+	 * off again until fences complete through the IH (step 4) */
+	SET(s, CP_INT_CNTL_RING0, CP_INT_EOP, 0);
+	gHost.gate = GATE_DMUB;
+	sGfx = (struct gpu3d_ring){ .buf = win(gfx_layout[GFX_SLOT_GFX_RING].off), .dwords = GFX_RING_BYTES / 4,
+		.wptr = wptr, .seq = SEQ };
+	sCpLive = true;
+	report("%s: S7 PASS (CP gfx ring 0 left live: wptr 0x%x, seq %u)\n", s, wptr, SEQ);
 	return true;
 fail:
 	cp_dump("S7.fail");
@@ -1077,8 +1093,12 @@ gfx_sdma(void)
 		ih_diag(s);
 		goto fail;
 	}
-	sdma_halt(s);
-	report("%s: S8 PASS\n", s);
+	SET(s, SDMA0_CNTL, SDMA0_CNTL_TRAP_ENABLE, 0);	/* step 3: queue 0 stays live, the trap off */
+	gHost.gate = GATE_DMUB;
+	sSdma = (struct gpu3d_ring){ .buf = win(gfx_layout[GFX_SLOT_SDMA_RING].off), .dwords = GFX_RING_BYTES / 4,
+		.wptr = wptr, .seq = SEQ };
+	sSdmaLive = true;
+	report("%s: S8 PASS (SDMA0 queue 0 left live: wptr 0x%x dwords, seq %u)\n", s, wptr, SEQ);
 	return true;
 fail:
 	sdma_halt(s);
@@ -1109,6 +1129,199 @@ gfx_rings(const char** why)
 	else
 		return true;
 	gHost.gate = GATE_DMUB;
+	gfx_engines_stop("gfx");	/* the CP, when S7 passed and S8 did not */
 	gfx_ih_stop("gfx");
 	return false;
+}
+
+/*
+ * Step 3 (docs/3D-KERNEL-INTERFACE.md 6.4, 8): the live rings at run time. A kick is the ring
+ * memory, then the write pointer through host_run_wr32 (RUN_GFX: CP_RB0_WPTR/HI, SDMA0 queue 0
+ * RB_WPTR/HI only; never gHost.gate, which the display threads own). Every wait is bounded by
+ * Linux's 2 s job timeout (amdgpu_device.c:3596). shortcut: one run-time submitter at a time
+ * (sRunBusy) and completion by polling; the scheduler (step 7) and the IH fence path (step 4)
+ * replace both.
+ */
+#define JOB_US		2000000
+#define RUN_SLOTS	64	/* IBs per ring: 32-byte slots, their write targets at RUN_DST */
+#define RUN_DST		0x800
+static int32 sRunBusy;
+static bool sRunDead;	/* a run timed out or faulted: no more jobs until reboot */
+
+static void
+gfx_kick(void)
+{
+	host_run_wr32(RUN_GFX, CP_RB0_WPTR / 4, ~0u, (uint32)sGfx.wptr);
+	host_run_wr32(RUN_GFX, CP_RB0_WPTR_HI / 4, ~0u, (uint32)(sGfx.wptr >> 32));
+}
+
+static void
+sdma_kick(void)	/* as sdma_commit: the poll shadow first, in bytes */
+{
+	uint64 b = sSdma.wptr * 4;
+	wb(WB_SDMA_WPTR)[0] = (uint32)b;
+	wb(WB_SDMA_WPTR)[1] = (uint32)(b >> 32);
+	host_run_wr32(RUN_GFX, SDMA0_QUEUE0_RB_WPTR / 4, ~0u, (uint32)b);
+	host_run_wr32(RUN_GFX, SDMA0_QUEUE0_RB_WPTR_HI / 4, ~0u, (uint32)(b >> 32));
+}
+
+static uint64
+gfx_fence(void)	/* RELEASE_MEM DATA_SEL 2 writes all 8 bytes; one aligned 64-bit read */
+{
+	return *(volatile uint64*)wb(WB_GFX_FENCE);
+}
+
+static uint64
+ring_rptr(bool sdma)	/* dwords: the CP writes dwords modulo the ring, SDMA bytes */
+{
+	return sdma ? *wb(WB_SDMA_RPTR) / 4 : *wb(WB_GFX_RPTR);
+}
+
+static bool
+seq_done(bool sdma, uint64 seq)
+{
+	return sdma ? gpu3d_seq32_passed(*wb(WB_SDMA_FENCE), seq) : gfx_fence() >= seq;
+}
+
+/* bounded: seq retired (fence) or, with space, n dwords free in the ring */
+static bool
+run_wait(bool sdma, uint64 seq, uint32 space)
+{
+	struct gpu3d_ring* r = sdma ? &sSdma : &sGfx;
+	bigtime_t t0 = system_time();
+	for (int spin = 0;; spin++) {
+		if (space != 0 ? gpu3d_ring_space(r, ring_rptr(sdma)) >= space : seq_done(sdma, seq))
+			return true;
+		if (system_time() - t0 > JOB_US)
+			return false;
+		if (spin > 64)
+			snooze(5);
+	}
+}
+
+/*
+ * n jobs back to back on one ring: IB k (in slot seq % RUN_SLOTS) writes the low 32 bits of its
+ * seq to its slot's target, the frame's fence then writes seq. Before a slot is reused its last
+ * job must have retired and its target must hold that job's seq (every job ran its own IB). The
+ * fence must never move backwards nor past the last emitted seq. gfx: the 64-bit seq starts
+ * n / 2 below a 2^32 boundary so its low dword wraps half way (RELEASE_MEM DATA_SEL 2).
+ */
+static bool
+run_ring(const char* s, bool sdma, uint32 n)
+{
+	struct gpu3d_ring* r = sdma ? &sSdma : &sGfx;
+	uint32 ibOff = gfx_layout[sdma ? GFX_SLOT_SDMA_IB : GFX_SLOT_GFX_IB].off;
+	volatile uint32* dst = win(ibOff + RUN_DST);
+	uint64 fenceMc = wb_mc(sdma ? WB_SDMA_FENCE : WB_GFX_FENCE);
+	static uint32 p[256];	/* one gfx frame (<= 256 dwords); sRunBusy: one caller */
+	uint32 bad = 0, back = 0, q[32];
+	if (!sdma) {
+		uint64 base = ((r->seq >> 32) + 1) << 32;
+		if (base - n / 2 - 1 > r->seq)
+			r->seq = base - n / 2 - 1;	/* forward only: the timeline stays monotonic */
+	}
+	uint64 first = r->seq + 1, last = sdma ? *wb(WB_SDMA_FENCE) : gfx_fence();
+	bigtime_t t0 = system_time();
+	for (uint32 k = 0; k < n; k++) {
+		uint64 seq = r->seq + 1;
+		uint32 slot = seq % RUN_SLOTS;
+		if (k >= RUN_SLOTS) {
+			if (!run_wait(sdma, seq - RUN_SLOTS, 0))
+				goto timeout;
+			bad += dst[slot] != (uint32)(seq - RUN_SLOTS);
+		}
+		uint32 ibLen = sdma ? sdma_write_linear(q, win_mc(ibOff + RUN_DST + slot * 4), (uint32)seq)
+			: pm4_write_data(q, win_mc(ibOff + RUN_DST + slot * 4), (uint32)seq);
+		while (sdma && ibLen < 8)
+			q[ibLen++] = 0;	/* SDMA_OP_NOP: the 8-dword IB of the S8 test */
+		volatile uint32* ib = win(ibOff + slot * 32);
+		for (uint32 i = 0; i < ibLen; i++)
+			ib[i] = q[i];
+		uint64 ibMc = win_mc(ibOff + slot * 32);
+		uint32 len = sdma ? gpu3d_sdma_job(p, r->wptr, ibMc, ibLen, fenceMc, seq)
+			: gpu3d_gfx_job(p, r->wptr, ibMc, ibLen, fenceMc, seq);
+		if (!run_wait(sdma, 0, len))
+			goto timeout;
+		gpu3d_ring_emit(r, p, len);
+		r->seq = seq;
+		sdma ? sdma_kick() : gfx_kick();
+		uint64 f = sdma ? *wb(WB_SDMA_FENCE) : gfx_fence();
+		/* sdma: the 32-bit fence widened against the seq it trails */
+		if (sdma)
+			f = r->seq - (uint32)((uint32)r->seq - (uint32)f);
+		back += f < last || f > r->seq;
+		last = f;
+	}
+	if (!run_wait(sdma, r->seq, 0))
+		goto timeout;
+	for (uint64 seq = r->seq + 1 > RUN_SLOTS ? r->seq + 1 - RUN_SLOTS : 1; seq <= r->seq; seq++)
+		if (seq >= first)
+			bad += dst[seq % RUN_SLOTS] != (uint32)seq;
+	bigtime_t dt = system_time() - t0;
+	uint64 fin = sdma ? *wb(WB_SDMA_FENCE) : gfx_fence();
+	bool ok = bad == 0 && back == 0 && (sdma ? fin == (uint32)r->seq : fin == r->seq);
+	report("%s: %s: %u jobs (IB + fence) seq 0x%llx..0x%llx in %lld us (%lld us/job): final fence"
+		" 0x%llx, IB targets wrong %u, fence backwards/ahead %u, wptr 0x%llx dwords: %s\n", s,
+		sdma ? "SDMA0 queue 0" : "CP gfx ring 0", n, (unsigned long long)first,
+		(unsigned long long)r->seq, (long long)dt, (long long)(dt / n), (unsigned long long)fin, bad,
+		back, (unsigned long long)r->wptr, ok ? "PASS" : "FAIL");
+	return ok;
+timeout:
+	report("%s: %s: TIMEOUT after %lld us at seq 0x%llx (fence 0x%llx, rptr 0x%llx, wptr 0x%llx);"
+		" ring stopped\n", s, sdma ? "SDMA0" : "CP gfx", (long long)(system_time() - t0),
+		(unsigned long long)r->seq, (unsigned long long)(sdma ? *wb(WB_SDMA_FENCE) : gfx_fence()),
+		(unsigned long long)ring_rptr(sdma), (unsigned long long)r->wptr);
+	sdma ? sdma_diag(s) : cp_diag(s);
+	return false;
+}
+
+status_t
+gfx_run_test(uint32 n)
+{
+	const char* s = "gpu3d-ring";
+	uint32 v;
+	bigtime_t dt;
+	if (!sCpLive || !sSdmaLive || sRunDead) {
+		report("%s: the rings are not live (gfx_bringup off, a stage or an earlier run failed)\n", s);
+		return B_NO_INIT;
+	}
+	if (atomic_test_and_set(&sRunBusy, 1, 0) != 0)
+		return B_BUSY;
+	bool ok = run_ring(s, false, n);
+	bool idle = poll(CP_STAT_REG, ~0u, 0, &v, &dt);
+	report("%s: CP_STAT %s 0x%08x after %lld us, GRBM_STATUS 0x%08x\n", s, idle ? "idle" : "BUSY", v,
+		(long long)dt, rd(GRBM_STATUS_REG));
+	ok &= idle && fault_ok(s, "the gfx jobs");
+	ok = ok && run_ring(s, true, n);
+	ok = ok && fault_ok(s, "the SDMA jobs");
+	report("%s: GCVM_L2_PROTECTION_FAULT_STATUS 0x%08x; %s\n", s, rd(GCVM_L2_PROTECTION_FAULT_STATUS),
+		ok ? "PASS" : "FAIL");
+	/* a ring that timed out or faulted takes no more jobs; it is halted at unload, not here: the
+	 * halt goes through gHost.gate, which the display threads own at run time (R7) */
+	sRunDead = !ok;
+	atomic_set(&sRunBusy, 0);
+	return ok ? B_OK : B_ERROR;
+}
+
+/* the rings idle (bounded), then halted as the stages' failure paths do, through gHost.gate: only
+ * where no display code runs (the bring-up's failure path, uninit_driver) */
+void
+gfx_engines_stop(const char* s)
+{
+	uint32 v;
+	bigtime_t dt;
+	if (sCpLive) {
+		bool idle = run_wait(false, sGfx.seq, 0) && poll(CP_STAT_REG, ~0u, 0, &v, &dt);
+		report("%s: CP gfx ring 0 %s at seq 0x%llx\n", s, idle ? "idle" : "NOT idle",
+			(unsigned long long)sGfx.seq);
+		sCpLive = false;
+		cp_halt(s);
+	}
+	if (sSdmaLive) {
+		bool idle = run_wait(true, sSdma.seq, 0);
+		report("%s: SDMA0 queue 0 %s at seq 0x%llx\n", s, idle ? "idle" : "NOT idle",
+			(unsigned long long)sSdma.seq);
+		sSdmaLive = false;
+		sdma_halt(s);
+	}
 }

@@ -86,6 +86,13 @@ gfx_ih_runtime_allows(uint32 byteoff)
 }
 
 bool
+gfx_run_allows(uint32 byteoff)
+{
+	return byteoff == CP_RB0_WPTR || byteoff == CP_RB0_WPTR_HI || byteoff == SDMA0_QUEUE0_RB_WPTR
+		|| byteoff == SDMA0_QUEUE0_RB_WPTR_HI;
+}
+
+bool
 gfx_gate_allows(int stage, uint32 byteoff)
 {
 	uint32 n;

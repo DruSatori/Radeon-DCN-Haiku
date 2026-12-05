@@ -749,10 +749,12 @@ psp_load_dmcub(void)
 	 */
 	if (gHost.gfx && gfx_load_parts() && gHost.gfx)	/* false/stopped: staging or a fence */
 		gfx_start();
-	if (gHost.gfx)
+	if (gHost.gfx) {
 		report("gfx: 3D S0-S9 PASS: firmware autoloaded, GFXHUB, IH ring 0 and its interrupt, CP gfx"
-			" ring and SDMA0 ring and IB tests with their EOP / trap IVs; CP and SDMA0 left halted,"
-			" IH left enabled\n");
+			" ring and SDMA0 ring and IB tests with their EOP / trap IVs; CP gfx ring 0 and SDMA0"
+			" queue 0 left live, IH left enabled\n");
+		gpu3d_publish();
+	}
 	return B_OK;
 
 fail:

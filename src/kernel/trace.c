@@ -711,18 +711,26 @@ host_revert_wr32(uint32 dword, uint32 v)
 }
 
 /*
- * 3.2: the IH bottom half's run-time writes (IH_RB_RPTR, and IH_RB_CNTL for the overflow clear and
- * the INTx mask), from its thread or the interrupt handler, whatever gate the display code holds.
- * Not recorded in the trace ring and not counted in writes_done: those entries would land inside
- * the seq ranges the commit, modeset and cursor reports classify, and gfx.c's w() reads
- * writes_done to detect a refusal. The caller counts them.
+ * Run-time writes (D11; 3.2 IH halves, step 3 ring kicks): from a thread or the interrupt handler,
+ * whatever gate the display code holds, never through gHost.gate. Not recorded in the trace ring
+ * and not counted in writes_done: those entries would land inside the seq ranges the commit,
+ * modeset and cursor reports classify, and gfx.c's w() reads writes_done to detect a refusal. The
+ * callers count them. One spinlock, interrupts off, for every class: a read-modify-write here is
+ * atomic against the IH top half on another CPU.
  */
+static spinlock sRunLock = B_SPINLOCK_INITIALIZER;
+
 bool
-host_ih_wr32(uint32 dword, uint32 v)
+host_run_wr32(int cls, uint32 dword, uint32 mask, uint32 v)
 {
-	if (gHost.mmio == NULL || !gfx_ih_runtime_allows(dword * 4))
+	bool ok = cls == RUN_IH ? gfx_ih_runtime_allows(dword * 4) : cls == RUN_GFX && gfx_run_allows(dword * 4);
+	if (gHost.mmio == NULL || !ok)
 		return false;
-	gHost.mmio[dword] = v;
+	cpu_status cs = disable_interrupts();
+	acquire_spinlock(&sRunLock);
+	gHost.mmio[dword] = mask == ~0u ? v : (gHost.mmio[dword] & ~mask) | (v & mask);
+	release_spinlock(&sRunLock);
+	restore_interrupts(cs);
 	return true;
 }
 

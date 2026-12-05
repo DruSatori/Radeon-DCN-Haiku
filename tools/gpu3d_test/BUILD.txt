@@ -1,0 +1,5 @@
+Build/run on Haiku from the repo root (talks to the 3D node /dev/gpu/radeon_dcn_<bdf>, published
+only when the setting gfx_bringup is true and the 3D stages S0-S9 passed; no GPU access in step 2):
+  gcc -O2 -Wall -Iinclude -o gpu3d_test tools/gpu3d_test/gpu3d_test.c
+  ./gpu3d_test info | cycles <n> | neg | hold <s> [node]
+Exit status: 0 = every check passed, 1 = a check failed, 2 = usage or no node.

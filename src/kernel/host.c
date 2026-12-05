@@ -64,7 +64,9 @@
  * GATE_COMMIT; the gate is closed after it); exclusive with the commands
  * above. Settings ~/config/settings/kernel/drivers/radeon_dcn: disabled,
  * fail_at <step>, stop_after <step|none>, framebuffer_accelerant, gfx_bringup (3D S0-S9, psp.c, gfx.c;
- * the dev command ih prints the IH counters, read only).
+ * the dev command ih prints the IH counters, read only; after S0-S9 passed the CP gfx ring 0 and
+ * SDMA0 queue 0 stay live, gpu3d-ring <n> runs n WRITE_DATA-IB + fence jobs on each, and the 3D node
+ * /dev/gpu/radeon_dcn_<bus><dev><fn> is published, gpu3d_dev.c).
  * P2a.5: the signature is radeon_dcn.accelerant (framebuffer_accelerant true:
  * framebuffer.accelerant as in P2a.4); RDCN_GET_RETRACE_SEM gives the caller's
  * team a semaphore that a read-only poller thread releases once per frame.
@@ -176,7 +178,7 @@ static spinlock sReportLock = B_SPINLOCK_INITIALIZER;
 static char sReport[REPORT_SIZE];
 static size_t sReportLen;
 #define TRACE_DEVICE	DEVICE_NAME "_trace"
-static const char* sDevices[] = { DEVICE_NAME, TRACE_DEVICE, NULL, NULL };	/* [2]: graphics */
+static const char* sDevices[] = { DEVICE_NAME, TRACE_DEVICE, NULL, NULL, NULL };	/* [2] graphics, [3] gpu3d */
 #define TRACE_COOKIE	((void*)1)
 #define GFX_COOKIE	((void*)2)
 /* P2a.5; settings framebuffer_accelerant true: the stock one, P2a.4 (plan 3.1 stage 1) */
@@ -3978,6 +3980,7 @@ uninit_driver(void)
 		atomic_set(&sAdoptStop, 1);
 		wait_for_thread(sAdoptThread, &r);
 	}
+	gfx_engines_stop("unload");	/* the CP and SDMA0 rings stay live after the bring-up (3D step 3) */
 	gfx_ih_stop("unload");	/* the handler's code is in this add-on */
 	/* do not leave the PSP pointing at our ring (as P1b) */
 	if (gHost.mmio != NULL) {
@@ -4193,6 +4196,21 @@ rdcn_write(void* cookie, off_t pos, const void* buf, size_t* len)
 		gfx_ih_report();
 		return B_OK;
 	}
+	if (strncmp(cmd, "gpu3d-ring ", 11) == 0) {	/* 3D step 3: n jobs on each live ring */
+		const char* p = cmd + 11;
+		uint32 n = parse_num(&p);
+		if (*p != '\0' || n < 1 || n > 1000000) {
+			*len = 0;
+			return B_BAD_VALUE;
+		}
+		int32 missed = atomic_get(&sPollMissed);
+		status_t st = gfx_run_test(n);
+		report("gpu3d-ring: retrace poller missed %d frames during the run\n",
+			atomic_get(&sPollMissed) - missed);
+		if (st != B_OK)
+			*len = 0;
+		return st;
+	}
 	if (strcmp(cmd, "selftest") == 0) {
 		worker_selftest();
 		scanout_selftest();
@@ -4279,6 +4297,7 @@ static device_hooks sHooks = {
 EXPORT const char**
 publish_devices(void)
 {
+	sDevices[3] = sDevices[2] != NULL ? gpu3d_node() : NULL;	/* 3D needs the bring-up, so sReady */
 	return sDevices;
 }
 
@@ -4286,5 +4305,5 @@ EXPORT device_hooks*
 find_device(const char* name)
 {
 	return strcmp(name, DEVICE_NAME) == 0 || strcmp(name, TRACE_DEVICE) == 0
-		|| (sDevices[2] != NULL && strcmp(name, sGfxName) == 0) ? &sHooks : NULL;
+		|| (sDevices[2] != NULL && strcmp(name, sGfxName) == 0) ? &sHooks : gpu3d_find(name);
 }

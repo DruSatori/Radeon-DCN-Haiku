@@ -13,9 +13,12 @@
  * box's dry cursor plans replayed through GATE_CURSOR, with mutated copies; (3D S2) the GFX
  * firmware part parser (gfx_fw.c) on the fetched firmware (argv[2] or $RDCN_FW_DIR, the
  * amdgpu/ directory of tools/fetch_firmware.sh; SKIPPED without it); (3D S5-S8) the GFX window
- * layout, ring and SDMA packets and gate lists (gfx_ring.c). Built and run by tools/check_build.sh:
- *   cc -Iinclude -Isrc/kernel tests/host_selftest.c src/kernel/modeset.c
+ * layout, ring and SDMA packets and gate lists (gfx_ring.c); (3D phase 3.4 steps 1, 3) the gpu3d
+ * headers (include/, with the Haiku stand-ins of tests/haiku) and the live-ring code (gpu3d_ring.c).
+ * Built and run by tools/check_build.sh:
+ *   cc -Iinclude -Isrc/kernel -Itests/haiku tests/host_selftest.c src/kernel/modeset.c
  *     src/kernel/gate_modeset.c src/kernel/gate_cursor.c src/kernel/gfx_fw.c src/kernel/gfx_ring.c
+ *     src/kernel/gpu3d_ring.c
  *   ./a.out tests/fixtures firmware/amdgpu
  */
 #include <errno.h>
@@ -32,6 +35,9 @@
 #include "rdcn_cursor.h"
 #include "gfx_fw.h"
 #include "gfx_ring.h"
+#include "gpu3d_ring.h"
+#include "gpu3d_amdgpu.h"
+#include "rdcn_ioctl.h"
 #define P1A_HOST_TYPES
 #include "../include/p1a_gate.h"
 
@@ -1955,6 +1961,103 @@ ih_cases(void)
 		"IH ring 256 KiB, base 256-byte aligned, wptr write-back slot in the write-back page");
 }
 
+/*
+ * Phase 3.4 step 1 (docs/3D-KERNEL-INTERFACE.md 3.2, 4.1, 8): the gpu3d headers compile on the host
+ * (their _Static_asserts hold the stated sizes), every opcode is distinct and inside its range, and
+ * none is a radeon_dcn graphics-node op (rdcn_ioctl.h, the VESA ops END + 1..3).
+ */
+static void
+gpu3d_header_cases(void)
+{
+	static const uint32 kOps[] = { GPU3D_GET_INFO, GPU3D_CLIENT_INIT, GPU3D_CONTEXT_CREATE,
+		GPU3D_CONTEXT_DESTROY, GPU3D_CONTEXT_QUERY_STATE, GPU3D_CONTEXT_GET_FENCE, GPU3D_BO_CREATE,
+		GPU3D_BO_CLOSE, GPU3D_BO_MAP, GPU3D_BO_UNMAP, GPU3D_BO_IMPORT_AREA, GPU3D_BO_EXPORT,
+		GPU3D_BO_IMPORT, GPU3D_BO_QUERY, GPU3D_BO_CPU_ACCESS, GPU3D_BO_WAIT_IDLE, GPU3D_FENCE_CREATE,
+		GPU3D_FENCE_DESTROY, GPU3D_FENCE_SIGNAL, GPU3D_FENCE_WAIT, GPU3D_FENCE_QUERY, GPU3D_FENCE_RESET,
+		GPU3D_FENCE_TRANSFER, GPU3D_FENCE_EXPORT, GPU3D_FENCE_IMPORT, GPU3D_SUBMIT,
+		GPU3D_AMDGPU_INFO, GPU3D_AMDGPU_VA_OP, GPU3D_AMDGPU_BO_METADATA };
+	static const uint32 kRdcn[] = { B_DEVICE_OP_CODES_END + 1, B_DEVICE_OP_CODES_END + 2,
+		B_DEVICE_OP_CODES_END + 3, RDCN_GET_RETRACE_SEM, RDCN_GET_MODES, RDCN_SET_MODE,
+		RDCN_CURSOR_SET, RDCN_CURSOR_MOVE, RDCN_CURSOR_RESET };
+	const uint32 n = sizeof(kOps) / sizeof(kOps[0]);
+	bool ok = GPU3D_OP_BASE == 34575 && GPU3D_SUBMIT == GPU3D_OP_BASE + 25 && n == 29;
+	for (uint32 i = 0; i < n; i++) {
+		ok &= i < 26 ? kOps[i] >= GPU3D_OP_BASE && kOps[i] < GPU3D_OP_AMDGPU
+			: kOps[i] >= GPU3D_OP_AMDGPU && kOps[i] < GPU3D_OP_VIRTGPU;
+		for (uint32 k = 0; k < i; k++)
+			ok &= kOps[k] != kOps[i];
+		for (size_t k = 0; k < sizeof(kRdcn) / sizeof(kRdcn[0]); k++)
+			ok &= kRdcn[k] != kOps[i];
+	}
+	check(ok, "gpu3d opcodes: 26 common in [END + 0x6000, + 0x100), 3 amdgpu in [+ 0x100, + 0x200),"
+		" all distinct, none a graphics-node (rdcn_ioctl.h / VESA) op");
+	check(sizeof(struct gpu3d_info) == 128 && sizeof(struct gpu3d_client_init) == 48
+		&& sizeof(struct gpu3d_submit) == 80 && sizeof(struct gpu3d_bo_create) == 40
+		&& sizeof(struct gpu3d_fence_wait) == 40 && sizeof(struct gpu3d_amdgpu_info) == 48
+		&& sizeof(struct gpu3d_amdgpu_va_op) == 56 && sizeof(struct gpu3d_amdgpu_bo_metadata) == 288
+		&& offsetof(struct gpu3d_info, features) == 16 && offsetof(struct gpu3d_info, reserved) == 96
+		&& offsetof(struct gpu3d_submit, point) == 64 && offsetof(struct gpu3d_bo_create, address) == 32,
+		"gpu3d struct sizes as stated (spec 3.2, 4.1; every size also a _Static_assert in the headers)");
+}
+
+/*
+ * Phase 3.4 step 3 (gpu3d_ring.c, gfx_ring.c): ring space against the engine's read pointer in
+ * both write-back forms, emit across the end of the ring, the wrap-safe 32-bit fence compare,
+ * RELEASE_MEM with the 64-bit seq, the two job frames, and the run-time allow-lists.
+ */
+static void
+gpu3d_ring_cases(void)
+{
+	static uint32 mem[64];
+	struct gpu3d_ring r = { .buf = mem, .dwords = 64, .wptr = 0x1000000038ull, .seq = 0 };
+	bool ok = gpu3d_ring_space(&r, 0x38) == 63 && gpu3d_ring_space(&r, 0x1000000038ull) == 63
+		&& gpu3d_ring_space(&r, 0x38 + 1) == 0 && gpu3d_ring_space(&r, 0x18) == 31
+		&& gpu3d_ring_space(&r, 0x1000000018ull) == 31;
+	uint32 p[300], q[300];
+	for (uint32 i = 0; i < 16; i++)
+		p[i] = 0x100 + i;
+	gpu3d_ring_emit(&r, p, 16);
+	ok &= r.wptr == 0x1000000048ull && mem[0x38] == 0x100 && mem[0x3f] == 0x107 && mem[0] == 0x108
+		&& mem[7] == 0x10f && gpu3d_ring_space(&r, 0x38) == 47;
+	check(ok, "gpu3d ring: space with rptr modulo the ring (CP) or monotonic (SDMA), one dword kept"
+		" free, emit wraps at the ring end, 64-bit wptr");
+	check(gpu3d_seq32_passed(5, 5) && gpu3d_seq32_passed(6, 5) && !gpu3d_seq32_passed(4, 5)
+		&& gpu3d_seq32_passed(2, 0xfffffffeull) && gpu3d_seq32_passed(0, 0x1ffffffffull)
+		&& !gpu3d_seq32_passed(0xffffffff, 0x100000000ull) && gpu3d_seq32_passed(0x10, 0x100000005ull)
+		&& !gpu3d_seq32_passed(0x80000005, 5),
+		"gpu3d seq32: equal and later pass, earlier not, across the 2^32 wrap both ways");
+	uint32 n = pm4_release_mem64(p, 0x8004a03018ull, 0x123456789ull, false);
+	ok = n == 8 && p[0] == 0xc0064900 && p[1] == 0x06603514 && p[2] == 0x40000000 && p[3] == 0x04a03018
+		&& p[4] == 0x80 && p[5] == 0x23456789 && p[6] == 1 && p[7] == 0;
+	n = pm4_release_mem64(p, 0x8004a03018ull, 0xffffffffull, true);
+	ok &= p[2] == 0x42000000 && p[5] == 0xffffffff && p[6] == 0;
+	check(ok, "PM4 RELEASE_MEM64: DATA_SEL 2 (0x40000000, | INT_SEL 2 0x42000000), seq lo, seq hi");
+	ok = true;
+	for (uint64 w = 0x900; w < 0x900 + 512; w += 37) {
+		n = gpu3d_gfx_job(p, w, 0x8004a08020ull, 5, 0x8004a03018ull, 0x100000001ull);
+		ok &= (w + n) % 256 == 0 && n <= 256 && n >= 12 && p[0] == 0xc0023f00 && p[1] == 0x04a08020
+			&& p[3] == 5 && p[4] == 0xc0064900 && p[6] == 0x40000000 && p[9] == 1 && p[10] == 1;
+		n = gpu3d_sdma_job(q, w, 0x8004a09020ull, 8, 0x8004a03040ull, 0x100000007ull);
+		ok &= (w + n) % 16 == 0 && n <= 32;
+		uint32 f = 0;
+		while (f < n && q[f] != 0x00030005)
+			f++;
+		ok &= f + 3 < n && q[f + 1] == 0x04a03040 && q[f + 3] == 7 && q[f - 6] == 4
+			&& (w + f) % 8 == 0;
+	}
+	check(ok, "gpu3d jobs: gfx INDIRECT_BUFFER + RELEASE_MEM64 padded to 256 dwords; SDMA INDIRECT"
+		" ending on 8 dwords + FENCE (low 32 bits) padded to 16");
+	ok = gfx_run_allows(CP_RB0_WPTR) && gfx_run_allows(CP_RB0_WPTR_HI) && gfx_run_allows(SDMA0_QUEUE0_RB_WPTR)
+		&& gfx_run_allows(SDMA0_QUEUE0_RB_WPTR_HI);
+	uint32 hits = 0;
+	for (uint32 b = 0; b < 0x80000; b += 4)
+		hits += gfx_run_allows(b) + gfx_ih_runtime_allows(b);
+	ok &= hits == 6 && !gfx_run_allows(IH_RB_RPTR) && !gfx_ih_runtime_allows(CP_RB0_WPTR)
+		&& !gfx_run_allows(CP_RB0_BASE) && !gfx_run_allows(CP_ME_CNTL) && !gfx_run_allows(SDMA0_QUEUE0_RB_CNTL);
+	check(ok, "run-time allow-lists: RUN_GFX CP_RB0_WPTR/HI + SDMA0 queue 0 RB_WPTR/HI, RUN_IH"
+		" IH_RB_RPTR/CNTL; 6 of the 128 Ki BAR5 dwords, the classes disjoint");
+}
+
 int
 main(int argc, char** argv)
 {
@@ -2001,6 +2104,8 @@ main(int argc, char** argv)
 	gfx_cases(argc > 2 ? argv[2] : getenv("RDCN_FW_DIR"));
 	gfx_ring_cases();
 	ih_cases();
+	gpu3d_header_cases();
+	gpu3d_ring_cases();
 	printf("host selftest: %s (%d failed, %d skipped)\n", sBad == 0 ? "PASS" : "FAIL", sBad,
 		sSkipped);
 	return sBad != 0;

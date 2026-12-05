@@ -89,8 +89,8 @@ FW=${FW:-firmware}
 [ -f "$FW/amdgpu/sdma_6_0_1.bin" ] || tools/fetch_firmware.sh "$FW" > "$T/fw" 2>&1 || { cat "$T/fw"; }
 echo "== host selftest (P2b.0: EDID lists, test pattern, modeset machine, slots; P2b.3b: GATE_MODESET replay; P2c.0a: cursor, GATE_CURSOR)"
 ${HOSTCC:-cc} -std=gnu11 -O2 -Wall -Wextra -Wno-unused-parameter -Wno-missing-field-initializers \
-	-Wno-sign-compare -Werror -Iinclude -Isrc/kernel tests/host_selftest.c src/kernel/modeset.c \
-	src/kernel/gate_modeset.c src/kernel/gate_cursor.c src/kernel/gfx_fw.c src/kernel/gfx_ring.c -o "$T/host_selftest" > "$T/hst" 2>&1 && "$T/host_selftest" tests/fixtures "$FW/amdgpu" >> "$T/hst" 2>&1
+	-Wno-sign-compare -Werror -Iinclude -Isrc/kernel -Itests/haiku tests/host_selftest.c src/kernel/modeset.c \
+	src/kernel/gate_modeset.c src/kernel/gate_cursor.c src/kernel/gfx_fw.c src/kernel/gfx_ring.c src/kernel/gpu3d_ring.c -o "$T/host_selftest" > "$T/hst" 2>&1 && "$T/host_selftest" tests/fixtures "$FW/amdgpu" >> "$T/hst" 2>&1
 r=$?
 grep -E '^(FAIL|SKIPPED|     want)|error' "$T/hst"
 grep -q '^SKIPPED' "$T/hst" && r=1

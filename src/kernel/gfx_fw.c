@@ -122,3 +122,12 @@ gfx_fw_parts(const struct gfx_fw_file f[GFX_FW_FILES], struct gfx_fw_part p[GFX_
 	*total = (uint32)slot;
 	return n;
 }
+
+void
+gfx_fw_versions(const struct gfx_fw_file f[GFX_FW_FILES], uint32 ver[GFX_FW_FILES][2])
+{
+	for (int i = 0; i < GFX_FW_FILES; i++) {
+		ver[i][0] = F(i, 16);
+		ver[i][1] = i == GFX_FW_IMU || i == GFX_FW_MES || i == GFX_FW_MES1 ? 0 : F(i, 32);
+	}
+}

@@ -98,6 +98,7 @@
 #define RLC_CSIB_ADDR_LO			0x2a61c
 #define RLC_CSIB_ADDR_HI			0x2a620
 #define RLC_CSIB_LENGTH				0x2a624
+#define GRBM_GFX_INDEX				0x30800	/* step 11: regGRBM_GFX_INDEX 0x2200, BASE_IDX 1 (S6 CU reads) */
 /* S7 CP gfx ring 0, register path (gfx_v11_0.c:3834-3932) */
 #define CP_RB_WPTR_DELAY			0x08704
 #define CP_RB_VMID				0x0c144

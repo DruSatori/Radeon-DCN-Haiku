@@ -28,6 +28,7 @@
 #include "host.h"
 
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "gfx_ring.h"
@@ -356,6 +357,97 @@ out:
 }
 
 /*
+ * Phase 3.4 step 11 (GPU3D_AMDGPU_INFO DEV_INFO, docs/3D-KERNEL-INTERFACE.md 4.3), at the end of S6 while
+ * nothing runs on the GC: (1) the IP discovery binary, read as amdgpu_discovery_init reads it, from VRAM
+ * (RCC_CONFIG_MEMSIZE << 20) - 64 KiB (amdgpu_discovery.c:340-342) through MM_INDEX/MM_INDEX_HI/MM_DATA
+ * (amdgpu_device_mm_access, amdgpu_device.c:725-750; the CPU alias of that range reads all-ones, PSP
+ * firewall), under GATE_VRAM_IDX, checked by g3i_disc_parse; (2) the registers gfx_v11_0_constants_init
+ * reads (setup_rb, get_cu_info per SE/SA through GRBM_GFX_INDEX, get_tcc_info, TA_CNTL2;
+ * gfx_v11_0.c:2082-2246, 7365-7446), the select left at broadcast as get_cu_info leaves it; (3) the
+ * VBIOS clocks, the DMCUB version and PCI. A discovery failure is logged and only leaves gHost.g3.disc/regs
+ * false (DEV_INFO answers B_NO_INIT); the 3D path goes on. A refused GRBM_GFX_INDEX write fails S6 as any.
+ * Byte offsets: gc_11_0_0_offset.h dword + GC segment (BASE_IDX 0 0x1260, 1 0xa000), * 4; nbio_7_7_0
+ * regRCC_DEV0_EPF0_0_RCC_CONFIG_MEMSIZE (nbio_v7_7.c:61) dword 0xde3 (seg 2 0xd20 + 0xc3).
+ */
+#define CC_GC_SHADER_ARRAY_CONFIG	0x089bc	/* 0x100f, 0 */
+#define GC_USER_SHADER_ARRAY_CONFIG	0x3ee40	/* 0x5b90, 1 */
+#define CC_GC_SA_UNIT_DISABLE		0x08924	/* 0x0fe9, 0 */
+#define GC_USER_SA_UNIT_DISABLE		0x3ee48	/* 0x5b92, 1 */
+#define CC_RB_BACKEND_DISABLE		0x098f4	/* 0x13dd, 0 */
+#define GC_USER_RB_BACKEND_DISABLE	0x3ee50	/* 0x5b94, 1 */
+#define CGTS_TCC_DISABLE		0x3c018	/* 0x5006, 1 */
+#define CGTS_USER_TCC_DISABLE		0x3ee58	/* 0x5b96, 1 */
+#define TA_CNTL2			0x09514	/* 0x12e5, 0 */
+#define RCC_CONFIG_MEMSIZE		0x0378c
+#define MM_INDEX_DW	0	/* dwords: mmMM_INDEX, mmMM_DATA, mmMM_INDEX_HI */
+#define MM_DATA_DW	1
+#define MM_INDEX_HI_DW	6
+
+/* n dwords of VRAM at pos through the index pair; false: a write was refused */
+static bool
+mm_read(uint64 pos, uint32* out, uint32 n, uint32* hi)
+{
+	for (uint32 i = 0; i < n; i++, pos += 4) {
+		uint32 done = gHost.writes_done + 1;
+		host_wr32(&gHost, MM_INDEX_DW, (uint32)pos | 0x80000000u, "gfx disc");
+		if ((uint32)(pos >> 31) != *hi) {
+			*hi = (uint32)(pos >> 31);
+			host_wr32(&gHost, MM_INDEX_HI_DW, *hi, "gfx disc");
+			done++;
+		}
+		if (gHost.writes_done != done)
+			return false;
+		out[i] = host_rd32(&gHost, MM_DATA_DW);
+	}
+	return true;
+}
+
+static void
+gfx_config(const char* s)
+{
+	struct g3i_hw* h = &gHost.g3;
+	const char* why = "the MM_INDEX writes were refused";
+	h->device_id = gHost.pci.device_id;
+	h->pci_rev = gHost.pci.revision;
+	h->rev_id = gHost.hw_rev_id;
+	h->dmcub = gHost.fw.ucode_version;
+	g3i_vbios(gHost.vbios, gHost.vbios != NULL ? gHost.vbios_size : 0, h);
+	uint64 pos = ((uint64)rd(RCC_CONFIG_MEMSIZE) << 20) - G3I_DISC_OFFSET;
+	uint32* bin = malloc(G3I_DISC_MAX);
+	uint32 hi = ~0u, n = 0;
+	gHost.gate = GATE_VRAM_IDX;
+	bool ok = bin != NULL && mm_read(pos, bin, 3, &hi);
+	if (ok && (n = g3i_disc_size((const uint8*)bin, 12)) == 0)
+		why = "no IP discovery binary signature";
+	ok = ok && n != 0 && mm_read(pos + 12, bin + 3, (n - 12 + 3) / 4, &hi)
+		&& g3i_disc_parse((const uint8*)bin, n, h, &why);
+	gHost.gate = GATE_GC;
+	free(bin);
+	report("%s: IP discovery at VRAM 0x%llx, %u bytes: %s; GC %u.%u.%u (seg0 0x%x), SDMA0 %u.%u.%u, SMUIO"
+		" seg1 0x%x; gc_info SE %u SA/SE %u WGP/SA %u RB/SE %u GL2C %u\n", s, (unsigned long long)pos, n,
+		ok ? "ok" : why, h->gc_ip >> 16, h->gc_ip >> 8 & 0xff, h->gc_ip & 0xff, h->gc_base0, h->sdma_ip >> 16,
+		h->sdma_ip >> 8 & 0xff, h->sdma_ip & 0xff, h->smuio_base1, h->num_se, h->sa_per_se,
+		h->wgp0_per_sa + h->wgp1_per_sa, h->rb_per_se, h->gl2c);
+	report("%s: VBIOS sclk %u mclk %u refclk %u (10 kHz)\n", s, h->sclk, h->mclk, h->refclk);
+	if (!ok)
+		return;
+	h->sa_disable = rd(CC_GC_SA_UNIT_DISABLE) | rd(GC_USER_SA_UNIT_DISABLE);
+	h->rb_disable = rd(CC_RB_BACKEND_DISABLE) | rd(GC_USER_RB_BACKEND_DISABLE);
+	h->tcc_disable = rd(CGTS_TCC_DISABLE) | rd(CGTS_USER_TCC_DISABLE);
+	h->ta_cntl2 = rd(TA_CNTL2);
+	for (uint32 se = 0; se < h->num_se; se++)
+		for (uint32 sa = 0; sa < h->sa_per_se; sa++) {
+			W_NV(s, GRBM_GFX_INDEX, se << 16 | sa << 8 | 1u << 30);	/* INSTANCE_BROADCAST_WRITES */
+			h->wgp_inactive[se][sa] = rd(CC_GC_SHADER_ARRAY_CONFIG) | rd(GC_USER_SHADER_ARRAY_CONFIG);
+		}
+	W_NV(s, GRBM_GFX_INDEX, 0xe0000000u);	/* SE, SA and INSTANCE broadcast */
+	h->regs = !sFault;
+	report("%s: SA_UNIT_DISABLE 0x%08x RB_BACKEND_DISABLE 0x%08x TCC_DISABLE 0x%08x TA_CNTL2 0x%08x,"
+		" SHADER_ARRAY_CONFIG SE0 0x%08x 0x%08x\n", s, h->sa_disable, h->rb_disable, h->tcc_disable,
+		h->ta_cntl2, h->wgp_inactive[0][0], h->wgp_inactive[0][1]);
+}
+
+/*
  * S6 (spec 9.3): gfx_v11_0_init_golden_registers (gfx_v11_0.c:512-531, the 11.0.1 list then the
  * 11.0 one, soc15_program_register_sequence RMW), and from gfx_v11_0_constants_init (2231-2279)
  * only GRBM_CNTL.READ_TIMEOUT 0xff and SH_MEM_CONFIG of VMID 0 (DEFAULT_SH_MEM_CONFIG 0xc00c:
@@ -416,6 +508,8 @@ gfx_golden(void)
 	W(s, RLC_CSIB_ADDR_LO, (uint32)csbMc & ~3u);
 	W(s, RLC_CSIB_LENGTH, n);
 	SET(s, RLC_SRM_CNTL, 3, 3);
+	if (!sFault)
+		gfx_config("S6.cfg");
 	gHost.gate = GATE_DMUB;
 	report("%s: %s\n", s, sFault ? "S6 FAIL" : "S6 PASS");
 	return !sFault;

@@ -16,16 +16,18 @@
  * layout, ring and SDMA packets and gate lists (gfx_ring.c); (3D phase 3.4 steps 1, 3) the gpu3d
  * headers (include/, with the Haiku stand-ins of tests/haiku) and the live-ring code (gpu3d_ring.c);
  * (steps 4, 5) the fence semantics (gpu3d_fence.c) and the 3D heap allocator fuzz (gpu3d_heap.c);
- * (step 6) the VM (gpu3d_vm.c); (step 7) every row of the SUBMIT validator (gpu3d_submit.c).
+ * (step 6) the VM (gpu3d_vm.c); (step 7) every row of the SUBMIT validator (gpu3d_submit.c); (step 11)
+ * GPU3D_AMDGPU_INFO (gpu3d_info.c) on haiku780's IP discovery binary.
  * Built and run by tools/check_build.sh:
  *   cc -Iinclude -Isrc/kernel -Itests/haiku tests/host_selftest.c src/kernel/modeset.c
  *     src/kernel/gate_modeset.c src/kernel/gate_cursor.c src/kernel/gfx_fw.c src/kernel/gfx_ring.c
  *     src/kernel/gpu3d_ring.c src/kernel/gpu3d_fence.c src/kernel/gpu3d_heap.c src/kernel/gpu3d_vm.c
- *     src/kernel/gpu3d_submit.c
+ *     src/kernel/gpu3d_submit.c src/kernel/gpu3d_info.c
  *   ./a.out tests/fixtures firmware/amdgpu
  */
 #include <errno.h>
 #include <stdarg.h>
+#include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -44,7 +46,9 @@
 #include "gpu3d_vm.h"
 #include "gpu3d_submit.h"
 #include "gpu3d_amdgpu.h"
+#include "gpu3d_info.h"
 #include "rdcn_ioctl.h"
+#include "../upstream/linux/include/uapi/drm/amdgpu_drm.h"
 #define P1A_HOST_TYPES
 #include "../include/p1a_gate.h"
 
@@ -1792,6 +1796,16 @@ gfx_cases(const char* fwdir)
 	check(n == 16 && p[13].fw_type == 48 && p[15].fw_type == 8, "gfx firmware: an RLC IRAM of"
 		" size 0 skipped");
 	check(gfx_parts_ok(f), "gfx firmware: the files unchanged after the mutations");
+	/* step 11 FW_VERSION: ucode_version / ucode_feature_version of the 20261019 files (read with
+	 * od at +16/+32); IMU and MES feature 0 */
+	uint32 ver[GFX_FW_FILES][2];
+	gfx_fw_versions(f, ver);
+	check(ver[GFX_FW_PFP][0] == 111 && ver[GFX_FW_PFP][1] == 35 && ver[GFX_FW_ME][0] == 103
+		&& ver[GFX_FW_ME][1] == 35 && ver[GFX_FW_MEC][0] == 70 && ver[GFX_FW_MEC][1] == 35
+		&& ver[GFX_FW_RLC][0] == 140 && ver[GFX_FW_RLC][1] == 1 && ver[GFX_FW_SDMA][0] == 24
+		&& ver[GFX_FW_SDMA][1] == 60 && ver[GFX_FW_IMU][0] == 184626432 && ver[GFX_FW_IMU][1] == 0
+		&& ver[GFX_FW_MES][1] == 0, "gfx firmware: versions PFP 111/35 ME 103/35 MEC 70/35 RLC 140/1"
+		" SDMA 24/60 IMU 0x0b012000/0");
 	for (int i = 0; i < GFX_FW_FILES; i++)
 		free(sGfxImg[i]);
 }
@@ -1904,7 +1918,7 @@ gfx_ring_cases(void)
 	gc &= gfx_gate_allows(GFX_GATE_RING, CP_INT_CNTL_RING0) && !gfx_gate_allows(GFX_GATE_IH, CP_INT_CNTL_RING0)
 		&& gfx_gate_allows(GFX_GATE_IH, IH_RB_CNTL) && !gfx_gate_allows(GFX_GATE_SDMA, IH_RB_CNTL)
 		&& !gfx_gate_allows(GFX_GATE_IH, IH_CHICKEN) && !gfx_gate_allows(GFX_GATE_IH, SDMA0_CNTL);
-	check(gc && total == 34 + 77 + 18 + 34 + 21 + 13 + 2, "gfx gates: 199 GC/OSSSYS registers in five stage"
+	check(gc && total == 34 + 77 + 19 + 34 + 21 + 13 + 2, "gfx gates: 200 GC/OSSSYS registers in five stage"
 		" lists; display, PSP, SMU, MMHUB, IH_CHICKEN and the other stages' registers refused");
 	/* step 6: VMIDs 1-15 CNTL/START/END (header offsets, U16) and engine 0's range in GATE_GC_HUB,
 	 * never a PT base (the ring writes those) nor the next register after each run; SH_MEM_BASES in
@@ -2771,6 +2785,290 @@ su_run(const struct g3s_env* e)
 	return st != B_OK ? st : g3s_resolve(&o, e, &sSuReq);
 }
 
+/*
+ * Phase 3.4 step 11 (gpu3d_info.c): the IP discovery parser on haiku780's binary (and mutations), then
+ * every GPU3D_AMDGPU_INFO query against a source made of that binary, haiku780's GC registers (gfx_survey,
+ * 2026-12-05: SA_UNIT_DISABLE 0x00fffc01|0x00fffc00, RB 0x1, TCC 0x1, TA_CNTL2 0x40000, SHADER_ARRAY_CONFIG
+ * 0xfff80001) and a fake MMIO; DEV_INFO compared with Mesa's recorded Linux answer for Phoenix
+ * (amdgpu_devices.c:2317-2445) where the two must agree.
+ */
+static uint32 sInfoRd;
+static uint32
+info_rd(uint32 dword)
+{
+	sInfoRd++;
+	return dword == 0x263e ? 0x242 : dword == 0x16a2d ? 0x14 : dword == 0x16a2e ? 0x89abcdef : 0xdead0000 | dword;
+}
+
+static void
+gpu3d_info_cases(const char* dir)
+{
+	static uint8 bin[G3I_DISC_MAX];
+	char path[512], line[256];
+	uint32 n = 0;
+	snprintf(path, sizeof(path), "%s/ipdisc-haiku780-bin.txt", dir);
+	FILE* fp = fopen(path, "r");
+	while (fp != NULL && fgets(line, sizeof(line), fp) != NULL) {
+		unsigned v;
+		for (char* c = line; line[0] != '#' && n < sizeof(bin) && sscanf(c, "%2x", &v) == 1; c += 2)
+			bin[n++] = (uint8)v;
+	}
+	if (fp != NULL)
+		fclose(fp);
+	struct g3i_hw hw;
+	const char* why = "";
+	memset(&hw, 0, sizeof(hw));
+	check(n == 1212 && g3i_disc_size(bin, n) == 1212 && g3i_disc_parse(bin, n, &hw, &why) && hw.disc
+		&& hw.gc_ip == 0xb0001 && hw.sdma_ip == 0x60001 && hw.gc_base0 == 0x1260 && hw.smuio_base1 == 0x16a00
+		&& hw.num_se == 1 && hw.sa_per_se == 2 && hw.wgp0_per_sa == 3 && hw.wgp1_per_sa == 0
+		&& hw.rb_per_se == 4 && hw.gl2c == 4 && hw.gprs == 1024 && hw.gsprim_buff_depth == 1792
+		&& hw.tcp_l1_size == 32 && hw.gl1c_per_sa == 4 && hw.gl1c_size == 64 && hw.gl2c_size == 2048,
+		"gpu3d info: haiku780's discovery binary: GC 11.0.1 at 0x1260, SDMA0 6.0.1, SMUIO seg1 0x16a00,"
+		" gc_info v1.2 SE 1 SA 2 WGP 3 RB 4 GL2C 4");
+	if (n != 1212) {
+		printf("     %s: %u bytes\n", path, n);
+		return;
+	}
+	static const struct { uint32 off; uint8 x; const char* what; } kMut[] = {
+		{ 0, 1, "signature" }, { 4, 1, "header version 2" }, { 8, 1, "binary checksum" },
+		{ 0x200, 1, "a byte of the IP table (its checksum)" }, { 0x3f0, 1, "a byte of the GC table" },
+		{ 0x3b4, 3, "GC table version 2.2" }, { 0x3b6, 2, "GC table version 1.0" },
+		{ 0x3c, 0x20, "IP table signature" }, { 0x48, 1, "no die" },
+		{ 0x1b8, 7, "GC 12.0.1 (hw_id 11's major)" }, { 0x2c, 0x10, "a MALL_INFO table offset" },
+	};
+	uint32 bad = 0;
+	for (size_t i = 0; i < sizeof(kMut) / sizeof(kMut[0]); i++) {
+		struct g3i_hw m;
+		bin[kMut[i].off] ^= kMut[i].x;
+		/* keep the binary checksum right, so the inner checks are the ones refusing */
+		uint32 sum = 0;
+		for (uint32 k = 10; k < n; k++)
+			sum += bin[k];
+		uint8 c0 = bin[8], c1 = bin[9];
+		if (kMut[i].off != 8 && kMut[i].off != 0) {
+			bin[8] = sum & 0xff;
+			bin[9] = sum >> 8 & 0xff;
+		}
+		if (g3i_disc_parse(bin, n, &m, &why) || m.disc) {
+			printf("     not refused: %s\n", kMut[i].what);
+			bad++;
+		}
+		bin[8] = c0;
+		bin[9] = c1;
+		bin[kMut[i].off] ^= kMut[i].x;
+	}
+	check(bad == 0 && g3i_disc_parse(bin, n, &hw, &why) && !g3i_disc_parse(bin, 1000, &hw, &why)
+		&& g3i_disc_size(bin, 11) == 0, "gpu3d info: 11 mutated discovery binaries and a short one refused");
+	g3i_disc_parse(bin, n, &hw, &why);
+	/* VBIOS: a synthetic image with the master data table, firmwareinfo v3.4 and smu_info v4.0 */
+	static uint8 rom[0x400];
+	memset(rom, 0, sizeof(rom));
+	put32(rom + 0x48, 0x100);
+	put32(rom + 0x120, 0x200);
+	rom[0x200 + 4 + 8] = 0x80; rom[0x200 + 4 + 9] = 0x02;	/* firmwareinfo at 0x280 */
+	rom[0x200 + 4 + 16] = 0x00; rom[0x200 + 4 + 17] = 0x03;	/* smu_info at 0x300 */
+	rom[0x282] = 3; rom[0x283] = 4;
+	put32(rom + 0x288, 270000);
+	put32(rom + 0x28c, 93700);
+	rom[0x302] = 4;
+	put32(rom + 0x310, 10000);
+	g3i_vbios(rom, sizeof(rom), &hw);
+	bool vb = hw.sclk == 270000 && hw.mclk == 93700 && hw.refclk == 10000;
+	/* haiku780's tables: smu_info v3.1 4800, gfx_info v3.0 (entry 14) 10000 at +40: gfx_info wins */
+	put32(rom + 0x310, 4800);
+	rom[0x302] = 3;
+	rom[0x200 + 4 + 28] = 0x80; rom[0x200 + 4 + 29] = 0x03;	/* gfx_info at 0x380 */
+	rom[0x382] = 3;
+	put32(rom + 0x380 + 40, 10000);
+	g3i_vbios(rom, sizeof(rom), &hw);
+	vb = vb && hw.refclk == 10000;
+	rom[0x382] = 2; rom[0x383] = 1;	/* gfx_info v2.1: no refclk field, smu_info's */
+	g3i_vbios(rom, sizeof(rom), &hw);
+	vb = vb && hw.refclk == 4800;
+	rom[0x382] = 3;
+	rom[0x282] = 2;
+	struct g3i_hw h2 = hw;
+	g3i_vbios(rom, 0x300, &h2);
+	check(vb && h2.sclk == 0 && h2.refclk == 0, "gpu3d info: VBIOS clocks; firmwareinfo v2 and a truncated"
+		" image give 0");
+	rom[0x282] = 3;
+	g3i_vbios(rom, sizeof(rom), &hw);
+	check(hw.refclk == 10000, "gpu3d info: VBIOS gfx_info refclk restored");
+	hw.sa_disable = 0x00fffc01 | 0x00fffc00;
+	hw.rb_disable = 0x1;
+	hw.tcc_disable = 0x1;
+	hw.ta_cntl2 = 0x40000;
+	hw.wgp_inactive[0][0] = hw.wgp_inactive[0][1] = 0xfff80001;
+	hw.device_id = 0x1900;
+	hw.pci_rev = 0xc4;
+	hw.rev_id = 0xc;
+	hw.fw[GFX_FW_ME][0] = 103;
+	hw.fw[GFX_FW_ME][1] = 35;
+	hw.fw[GFX_FW_SDMA][0] = 24;
+	hw.dmcub = 0x08004d00;
+	struct g3i_src src = { .hw = &hw, .heap = 3712ull << 20, .heap_used = 9ull << 20, .heap_kernel = 8ull << 20,
+		.gtt = 8ull << 30, .gtt_used = 1 << 20, .dma = false, .fault_addr = 0x1234000, .fault_status = 0x5,
+		.rd = info_rd };
+	uint64 out[G3I_OUT_MAX / 8];
+	uint32 p0[4] = { 0 }, len = 0;
+	check(g3i_answer(&src, AMDGPU_INFO_DEV_INFO, p0, out, &len) == B_NO_INIT, "gpu3d info: DEV_INFO before the"
+		" GC registers: B_NO_INIT");
+	hw.regs = true;
+	struct drm_amdgpu_info_device* d = (void*)out;
+	bool di = g3i_answer(&src, AMDGPU_INFO_DEV_INFO, p0, out, &len) == B_OK && len == sizeof(*d);
+	/* the fields Mesa's Phoenix record has and haiku780 must match */
+	di = di && d->family == AMDGPU_FAMILY_GC_11_0_1 && d->num_shader_engines == 1
+		&& d->num_shader_arrays_per_engine == 2 && d->gpu_counter_freq == 99810 && d->cu_active_number == 12
+		&& d->cu_bitmap[0][0] == 0x3f && d->cu_bitmap[0][1] == 0x3f && d->cu_bitmap[1][0] == 0
+		&& d->enabled_rb_pipes_mask == 0xf && d->num_rb_pipes == 4 && d->num_hw_gfx_contexts == 8
+		&& d->virtual_address_offset == 0x10000 && d->virtual_address_max == 0x800000000000ull
+		&& d->virtual_address_alignment == 4096 && d->gart_page_size == 4096 && d->wave_front_size == 32
+		&& d->num_shader_visible_vgprs == 1024 && d->num_cu_per_sh == 6 && d->num_tcc_blocks == 4
+		&& d->gs_vgt_table_depth == 32 && d->gs_prim_buffer_depth == 1792 && d->max_gs_waves_per_vgt == 32
+		&& d->high_va_offset == 0xffff800000000000ull && d->tcc_disabled_mask == 0 && d->tcp_cache_size == 32
+		&& d->num_sqc_per_wgp == 1 && d->sqc_data_cache_size == 16 && d->sqc_inst_cache_size == 32
+		&& d->gl1c_cache_size == 256 && d->gl2c_cache_size == 2048 && d->mall_size == 0;
+	/* haiku780's own: ids, VA top (2^48 - AMDGPU_VA_RESERVED_TOP), boot clocks, flags without GANG/TMZ */
+	di = di && d->device_id == 0x1900 && d->chip_rev == 0xc && d->external_rev == 0xd && d->pci_rev == 0xc4
+		&& d->high_va_max == 0xffffffffffbf0000ull && d->ids_flags == 0x9 && d->max_engine_clock == 2700000
+		&& d->min_engine_clock == 2700000 && d->max_memory_clock == 937000 && d->pte_fragment_size == 4096;
+	if (!di)
+		printf("     dev %x rev %x/%x/%x fam %u se %u sa %u xclk %u cu %u bm %x %x rb %x/%u ctx %u va %llx %llx %llx %llx"
+			" al %u frag %u gart %u wave %u vgpr %u cush %u tcc %u gs %u %u %u tccdis %llx caches %u %u %u %u %u %u"
+			" mall %llx flags %llx clk %llu %llu %llu\n", d->device_id, d->chip_rev, d->external_rev, d->pci_rev,
+			d->family, d->num_shader_engines, d->num_shader_arrays_per_engine, d->gpu_counter_freq,
+			d->cu_active_number, d->cu_bitmap[0][0], d->cu_bitmap[0][1], d->enabled_rb_pipes_mask, d->num_rb_pipes,
+			d->num_hw_gfx_contexts, (unsigned long long)d->virtual_address_offset,
+			(unsigned long long)d->virtual_address_max, (unsigned long long)d->high_va_offset,
+			(unsigned long long)d->high_va_max, d->virtual_address_alignment, d->pte_fragment_size,
+			d->gart_page_size, d->wave_front_size, d->num_shader_visible_vgprs, d->num_cu_per_sh,
+			d->num_tcc_blocks, d->gs_vgt_table_depth, d->gs_prim_buffer_depth, d->max_gs_waves_per_vgt,
+			(unsigned long long)d->tcc_disabled_mask, d->tcp_cache_size, d->num_sqc_per_wgp, d->sqc_data_cache_size,
+			d->sqc_inst_cache_size, d->gl1c_cache_size, d->gl2c_cache_size, (unsigned long long)d->mall_size,
+			(unsigned long long)d->ids_flags, (unsigned long long)d->max_engine_clock,
+			(unsigned long long)d->min_engine_clock, (unsigned long long)d->max_memory_clock);
+	check(di, "gpu3d info: DEV_INFO matches Mesa's Phoenix record (CU, RB, caches, VA bottom/low max) and"
+		" haiku780's ids, VA top, flags FUSION|TRUNC_COORD");
+	hw.wgp_inactive[0][1] = 0xfffc0001;	/* SA1: WGP 2 off */
+	hw.sa_disable = 0x00fffe00;		/* SA1 disabled */
+	g3i_answer(&src, AMDGPU_INFO_DEV_INFO, p0, out, &len);
+	check(d->cu_active_number == 6 && d->cu_bitmap[0][1] == 0 && d->enabled_rb_pipes_mask == 0x3,
+		"gpu3d info: a disabled SA drops its CUs and RBs");
+	hw.sa_disable = 0x00fffc01;
+	g3i_answer(&src, AMDGPU_INFO_DEV_INFO, p0, out, &len);
+	check(d->cu_active_number == 10 && d->cu_bitmap[0][1] == 0xf, "gpu3d info: an inactive WGP drops 2 CUs");
+	hw.wgp_inactive[0][1] = 0xfff80001;
+	/* HW_IP_INFO / COUNT */
+	struct drm_amdgpu_info_hw_ip* ip = (void*)out;
+	uint32 pg[4] = { AMDGPU_HW_IP_GFX, 0, 0, 0 }, pc[4] = { AMDGPU_HW_IP_COMPUTE }, pd[4] = { AMDGPU_HW_IP_DMA };
+	bool hi = g3i_answer(&src, AMDGPU_INFO_HW_IP_INFO, pg, out, &len) == B_OK && len == sizeof(*ip)
+		&& ip->hw_ip_version_major == 11 && ip->hw_ip_version_minor == 0 && ip->ip_discovery_version == 0xb0001
+		&& ip->available_rings == 1 && ip->ib_start_alignment == 32 && ip->ib_size_alignment == 32
+		&& ip->capabilities_flags == 0;
+	hi = hi && g3i_answer(&src, AMDGPU_INFO_HW_IP_INFO, pc, out, &len) == B_OK && ip->available_rings == 0
+		&& ip->ip_discovery_version == 0xb0001;
+	hi = hi && g3i_answer(&src, AMDGPU_INFO_HW_IP_INFO, pd, out, &len) == B_OK && ip->available_rings == 0
+		&& ip->ip_discovery_version == 0x60001 && ip->ib_start_alignment == 256 && ip->ib_size_alignment == 4;
+	src.dma = true;
+	hi = hi && g3i_answer(&src, AMDGPU_INFO_HW_IP_INFO, pd, out, &len) == B_OK && ip->available_rings == 1;
+	uint32 pv[4] = { AMDGPU_HW_IP_VCN_DEC }, pn[4] = { AMDGPU_HW_IP_NUM }, pi[4] = { 0, 1 }, pr[4] = { 0, 0, 1 };
+	hi = hi && g3i_answer(&src, AMDGPU_INFO_HW_IP_INFO, pv, out, &len) == B_OK && ip->available_rings == 0
+		&& ip->hw_ip_version_major == 0 && g3i_answer(&src, AMDGPU_INFO_HW_IP_INFO, pn, out, &len) == B_BAD_VALUE
+		&& g3i_answer(&src, AMDGPU_INFO_HW_IP_INFO, pi, out, &len) == B_BAD_VALUE
+		&& g3i_answer(&src, AMDGPU_INFO_HW_IP_INFO, pr, out, &len) == B_BAD_VALUE;
+	uint32* u = (uint32*)out;
+	hi = hi && g3i_answer(&src, AMDGPU_INFO_HW_IP_COUNT, pg, out, &len) == B_OK && len == 4 && u[0] == 1
+		&& g3i_answer(&src, AMDGPU_INFO_HW_IP_COUNT, pd, out, &len) == B_OK && u[0] == 1
+		&& g3i_answer(&src, AMDGPU_INFO_HW_IP_COUNT, pv, out, &len) == B_BAD_VALUE;
+	hi = hi && g3i_answer(&src, AMDGPU_INFO_MAX_IBS, p0, out, &len) == B_OK && len == 40 && u[0] == 16
+		&& u[1] == 0 && u[2] == 16;
+	src.dma = false;
+	hi = hi && g3i_answer(&src, AMDGPU_INFO_MAX_IBS, p0, out, &len) == B_OK && u[2] == 0;
+	check(hi, "gpu3d info: HW_IP_INFO GFX 1 ring 32/32 v0xb0001, COMPUTE 0 rings, DMA 0 or 1 ring 256/4, VCN"
+		" zeros, bad type/instance/param refused; HW_IP_COUNT; MAX_IBS 16 per offered engine");
+	/* FW_VERSION */
+	struct drm_amdgpu_info_firmware* fw = (void*)out;
+	uint32 pme[4] = { AMDGPU_INFO_FW_GFX_ME }, pm2[4] = { AMDGPU_INFO_FW_GFX_MEC, 0, 1 },
+		pm3[4] = { AMDGPU_INFO_FW_GFX_MEC, 0, 2 }, ps1[4] = { AMDGPU_INFO_FW_SDMA, 0, 1 },
+		pin[4] = { AMDGPU_INFO_FW_GFX_ME, 1 }, pdm[4] = { AMDGPU_INFO_FW_DMCUB },
+		pvc[4] = { AMDGPU_INFO_FW_VCN }, psd[4] = { AMDGPU_INFO_FW_SDMA }, ppd[4] = { AMDGPU_INFO_FW_GFX_ME, 0, 0, 1 };
+	bool fv = g3i_answer(&src, AMDGPU_INFO_FW_VERSION, pme, out, &len) == B_OK && len == 8 && fw->ver == 103
+		&& fw->feature == 35 && g3i_answer(&src, AMDGPU_INFO_FW_VERSION, psd, out, &len) == B_OK && fw->ver == 24
+		&& g3i_answer(&src, AMDGPU_INFO_FW_VERSION, pm2, out, &len) == B_OK && fw->ver == 0 && fw->feature == 0
+		&& g3i_answer(&src, AMDGPU_INFO_FW_VERSION, pdm, out, &len) == B_OK && fw->ver == 0x08004d00
+		&& g3i_answer(&src, AMDGPU_INFO_FW_VERSION, pm3, out, &len) == B_BAD_VALUE
+		&& g3i_answer(&src, AMDGPU_INFO_FW_VERSION, ps1, out, &len) == B_BAD_VALUE
+		&& g3i_answer(&src, AMDGPU_INFO_FW_VERSION, pin, out, &len) == B_BAD_VALUE
+		&& g3i_answer(&src, AMDGPU_INFO_FW_VERSION, ppd, out, &len) == B_BAD_VALUE
+		&& g3i_answer(&src, AMDGPU_INFO_FW_VERSION, pvc, out, &len) == B_UNSUPPORTED;
+	check(fv, "gpu3d info: FW_VERSION ME/SDMA/DMCUB from the headers, MEC2 0, bad index/instance/pad"
+		" B_BAD_VALUE, VCN B_UNSUPPORTED");
+	/* READ_MMR_REG: Mesa's GB_ADDR_CONFIG read, the status dump, refusals */
+	uint32 pgb[4] = { 0x263e, 1, 0xffffffff, 0 }, prb[4] = { 0x263d, 1, 0xffffffff, 0 },
+		pspan[4] = { 0x263e, 2, 0xffffffff, 0 }, pcp[4] = { 0x1260 + 0xe24, 6, 0xffffffff, 0 },
+		pse[4] = { 0x263e, 1, 0x04, 0 }, psh[4] = { 0x263e, 1, 0x0200, 0 }, pcn[4] = { 0x263e, 129, ~0u, 0 },
+		pfl[4] = { 0x263e, 1, ~0u, 1 }, p0c[4] = { 0x263e, 0, ~0u, 0 }, ps0[4] = { 0x263e, 1, 0x0103, 0 };
+	sInfoRd = 0;
+	bool mm = g3i_answer(&src, AMDGPU_INFO_READ_MMR_REG, pgb, out, &len) == B_OK && len == 4 && u[0] == 0x242
+		&& g3i_answer(&src, AMDGPU_INFO_READ_MMR_REG, pcp, out, &len) == B_OK && len == 24
+		&& u[0] == (0xdead0000 | 0x2084) && u[5] == (0xdead0000 | 0x2089)
+		&& g3i_answer(&src, AMDGPU_INFO_READ_MMR_REG, ps0, out, &len) == B_OK
+		&& g3i_answer(&src, AMDGPU_INFO_READ_MMR_REG, p0c, out, &len) == B_OK && len == 0;
+	uint32 reads = sInfoRd;
+	mm = mm && g3i_answer(&src, AMDGPU_INFO_READ_MMR_REG, prb, out, &len) == B_NOT_ALLOWED
+		&& g3i_answer(&src, AMDGPU_INFO_READ_MMR_REG, pspan, out, &len) == B_NOT_ALLOWED
+		&& g3i_answer(&src, AMDGPU_INFO_READ_MMR_REG, pse, out, &len) == B_BAD_VALUE
+		&& g3i_answer(&src, AMDGPU_INFO_READ_MMR_REG, psh, out, &len) == B_BAD_VALUE
+		&& g3i_answer(&src, AMDGPU_INFO_READ_MMR_REG, pcn, out, &len) == B_BAD_VALUE
+		&& g3i_answer(&src, AMDGPU_INFO_READ_MMR_REG, pfl, out, &len) == B_BAD_VALUE && sInfoRd == reads;
+	uint32 allowed = 0;
+	for (uint32 r = 0; r < 0x40000; r++) {
+		uint32 pa[4] = { r, 1, ~0u, 0 };
+		allowed += g3i_answer(&src, AMDGPU_INFO_READ_MMR_REG, pa, out, &len) == B_OK;
+	}
+	check(mm && allowed == 18, "gpu3d info: READ_MMR_REG GB_ADDR_CONFIG 0x242 and the CP status block; 18"
+		" registers allowed in 2^18, CC_RB_BACKEND_DISABLE and a span past the list B_NOT_ALLOWED with no read,"
+		" SE/SH/count/flags checked");
+	/* TIMESTAMP, memory, statistics, GPUVM_FAULT, unknown */
+	struct drm_amdgpu_memory_info* mi = (void*)out;
+	struct drm_amdgpu_info_vram_gtt* vg = (void*)out;
+	struct drm_amdgpu_info_gpuvm_fault* vf = (void*)out;
+	uint32 p1[4] = { 1 };
+	bool me = g3i_answer(&src, AMDGPU_INFO_TIMESTAMP, p0, out, &len) == B_OK && len == 8
+		&& out[0] == 0x1489abcdefull && g3i_answer(&src, AMDGPU_INFO_TIMESTAMP, p1, out, &len) == B_BAD_VALUE;
+	me = me && g3i_answer(&src, AMDGPU_INFO_MEMORY, p0, out, &len) == B_OK && len == sizeof(*mi)
+		&& mi->vram.total_heap_size == 3712ull << 20 && mi->vram.usable_heap_size == 3704ull << 20
+		&& mi->vram.heap_usage == 9ull << 20 && mi->vram.max_allocation == (3704ull << 20) * 3 / 4
+		&& mi->cpu_accessible_vram.total_heap_size == 3712ull << 20 && mi->gtt.total_heap_size == 8ull << 30
+		&& mi->gtt.heap_usage == 1 << 20 && mi->gtt.max_allocation == 6ull << 30;
+	me = me && g3i_answer(&src, AMDGPU_INFO_VRAM_GTT, p0, out, &len) == B_OK && len == sizeof(*vg)
+		&& vg->vram_size == 3704ull << 20 && vg->vram_cpu_accessible_size == 3704ull << 20
+		&& vg->gtt_size == 8ull << 30;
+	me = me && g3i_answer(&src, AMDGPU_INFO_VRAM_USAGE, p0, out, &len) == B_OK && out[0] == 9ull << 20
+		&& g3i_answer(&src, AMDGPU_INFO_VIS_VRAM_USAGE, p0, out, &len) == B_OK && out[0] == 9ull << 20
+		&& g3i_answer(&src, AMDGPU_INFO_GTT_USAGE, p0, out, &len) == B_OK && out[0] == 1 << 20
+		&& g3i_answer(&src, AMDGPU_INFO_NUM_EVICTIONS, p0, out, &len) == B_OK && out[0] == 0 && len == 8
+		&& g3i_answer(&src, AMDGPU_INFO_VRAM_LOST_COUNTER, p0, out, &len) == B_OK && len == 4 && u[0] == 0
+		&& g3i_answer(&src, AMDGPU_INFO_NUM_BYTES_MOVED, p1, out, &len) == B_BAD_VALUE;
+	me = me && g3i_answer(&src, AMDGPU_INFO_GPUVM_FAULT, p0, out, &len) == B_OK && len == 16
+		&& vf->addr == 0x1234000 && vf->status == 5 && vf->vmhub == 0;
+	me = me && g3i_answer(&src, AMDGPU_INFO_ACCEL_WORKING, p0, out, &len) == B_UNSUPPORTED
+		&& g3i_answer(&src, AMDGPU_INFO_SENSOR, p1, out, &len) == B_UNSUPPORTED
+		&& g3i_answer(&src, AMDGPU_INFO_VIDEO_CAPS, p0, out, &len) == B_UNSUPPORTED
+		&& g3i_answer(&src, AMDGPU_INFO_UQ_FW_AREAS, p0, out, &len) == B_UNSUPPORTED
+		&& g3i_answer(&src, 0x7fffffff, p0, out, &len) == B_UNSUPPORTED;
+	check(me, "gpu3d info: TIMESTAMP hi/lo, MEMORY/VRAM_GTT/usage over the heap and GTT cap, zero statistics,"
+		" GPUVM_FAULT, the rest B_UNSUPPORTED");
+	/* layout: the offsets ac_gpu_info.c reads, as in Mesa 26.3's copy (pad moved, same layout on x86_64) */
+	/* Mesa's copy: device_info 448 (a trailing pad), hw_ip 32 (no userq_num_slots); every field Mesa reads at
+	 * the same offset, and a shorter return_size gets the prefix (amdgpu_kms.c's min()) */
+	check(sizeof(struct drm_amdgpu_info_device) == 440 && offsetof(struct drm_amdgpu_info_device, high_va_max) == 344
+		&& offsetof(struct drm_amdgpu_info_device, tcc_disabled_mask) == 360
+		&& offsetof(struct drm_amdgpu_info_device, userq_ip_mask) == 436
+		&& sizeof(struct drm_amdgpu_memory_info) == 96 && sizeof(struct drm_amdgpu_info_hw_ip) == 40,
+		"gpu3d info: amdgpu_drm.h structure sizes and offsets (Linux 65e4fd94's copy)");
+}
+
 static void
 gpu3d_submit_cases(void)
 {
@@ -2973,6 +3271,7 @@ main(int argc, char** argv)
 	gpu3d_heap_cases();
 	gpu3d_vm_cases();
 	gpu3d_submit_cases();
+	gpu3d_info_cases(dir);
 	printf("host selftest: %s (%d failed, %d skipped)\n", sBad == 0 ? "PASS" : "FAIL", sBad,
 		sSkipped);
 	return sBad != 0;

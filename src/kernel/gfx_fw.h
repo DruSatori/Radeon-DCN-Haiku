@@ -45,4 +45,12 @@ extern const char* const gfx_fw_mes_fallback;
 int gfx_fw_parts(const struct gfx_fw_file f[GFX_FW_FILES], struct gfx_fw_part p[GFX_FW_MAX_PARTS],
 	uint32* total, const char** why);
 
+/*
+ * Phase 3.4 step 11 (GPU3D_AMDGPU_INFO FW_VERSION): each file's ucode_version (common header +16) and
+ * ucode_feature_version (+32 in gfx v1.0, rlc v2.x and sdma v2.0), as Linux reads them
+ * (amdgpu_gfx.c:1490-1560, amdgpu_rlc.c:291-292, amdgpu_sdma.c:149-150); IMU and MES: feature 0
+ * (imu_v11_0.c:69,83; MES is not answered). Only after gfx_fw_parts accepted f (headers checked).
+ */
+void gfx_fw_versions(const struct gfx_fw_file f[GFX_FW_FILES], uint32 ver[GFX_FW_FILES][2]);
+
 #endif	/* RDCN_GFX_FW_H */

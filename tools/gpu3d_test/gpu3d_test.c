@@ -51,6 +51,8 @@
  *   dma-inject    step 10: one hung DMA job beside a soak
  *   dma-hostile [N|N+]  step 10, U1 for SDMA: SRBM_WRITE to privileged registers, POLL_REGMEM of one, a
  *                 VM_INVALIDATION, COPY/WRITE through unmapped and FB MC addresses, from user DMA IBs
+ *   amdgpu-info   step 11: every GPU3D_AMDGPU_INFO query decoded as ac_gpu_info.c does, checked against GET_INFO,
+ *                 gfx_survey -r (GB_ADDR_CONFIG), the firmware files (FW_VERSION) and system_time (TIMESTAMP)
  *   sched-cpu <s> step 10: the gpu3d scheduler thread's CPU over s seconds
  *   soak <s> [clients [depth [dma]]]: with dma (default 1) each batch adds a DMA copy waiting on its GFX jobs
  * fence, bo, vm*, hostile, submit* and hang* use the dev commands gpu3d, gpu3d-fence, gpu3d-bo, gpu3d-vm
@@ -72,6 +74,11 @@
 #include <unistd.h>
 
 #include "gpu3d_amdgpu.h"
+/* AMDGPU_INFO structures and ids (amdgpu-info, neg): the vendored Linux header, or Mesa's copy */
+#ifndef AMDGPU_DRM_H_PATH
+#define AMDGPU_DRM_H_PATH "../../upstream/linux/include/uapi/drm/amdgpu_drm.h"
+#endif
+#include AMDGPU_DRM_H_PATH
 
 static char sNode[B_PATH_NAME_LENGTH];
 static int sBad;
@@ -233,8 +240,52 @@ cmd_neg(void)
 	memset(&ai, 0, sizeof(ai));
 	ai.return_pointer = (addr_t)fl;
 	ai.return_size = sizeof(fl);
-	ai.query = 0x16;	/* DEV_INFO: step 11 */
-	expect("AMDGPU_INFO DEV_INFO (step 11)", io(fd, GPU3D_AMDGPU_INFO, &ai, sizeof(ai)), B_UNSUPPORTED);
+	ai.query = AMDGPU_INFO_SENSOR;	/* step 11: answered queries are amdgpu-info's; SENSOR is not one */
+	ai.param[0] = 1;
+	expect("AMDGPU_INFO SENSOR (not answered)", io(fd, GPU3D_AMDGPU_INFO, &ai, sizeof(ai)), B_UNSUPPORTED);
+	ai.param[0] = 0;
+	ai.query = AMDGPU_INFO_DEV_INFO;
+	ai.return_size = 0;
+	expect("AMDGPU_INFO DEV_INFO with return_size 0", io(fd, GPU3D_AMDGPU_INFO, &ai, sizeof(ai)), B_BAD_VALUE);
+	ai.return_size = sizeof(fl);
+	ai.return_pointer = 0;
+	expect("AMDGPU_INFO DEV_INFO with return_pointer 0", io(fd, GPU3D_AMDGPU_INFO, &ai, sizeof(ai)), B_BAD_VALUE);
+	ai.return_pointer = (addr_t)fl;
+	ai.param[2] = 1;
+	expect("AMDGPU_INFO DEV_INFO with a param set", io(fd, GPU3D_AMDGPU_INFO, &ai, sizeof(ai)), B_BAD_VALUE);
+	ai.param[2] = 0;
+	expect("AMDGPU_INFO DEV_INFO truncated to 16 bytes", io(fd, GPU3D_AMDGPU_INFO, &ai, sizeof(ai)), B_OK);
+	ai.return_pointer = 0x1000;	/* below the user range */
+	expect("AMDGPU_INFO DEV_INFO to a bad address", io(fd, GPU3D_AMDGPU_INFO, &ai, sizeof(ai)), B_BAD_ADDRESS);
+	ai.return_pointer = (addr_t)fl;
+	ai.query = AMDGPU_INFO_READ_MMR_REG;
+	ai.param[0] = 0x263d;	/* CC_RB_BACKEND_DISABLE: Mesa reads it only before GFX9; not in the allow-list */
+	ai.param[1] = 1;
+	ai.param[2] = 0xffffffff;
+	expect("AMDGPU_INFO READ_MMR_REG of CC_RB_BACKEND_DISABLE", io(fd, GPU3D_AMDGPU_INFO, &ai, sizeof(ai)), B_NOT_ALLOWED);
+	ai.param[0] = 0x2000;	/* GRBM_CNTL: writable, readable, not a status register */
+	expect("AMDGPU_INFO READ_MMR_REG of GRBM_CNTL", io(fd, GPU3D_AMDGPU_INFO, &ai, sizeof(ai)), B_NOT_ALLOWED);
+	ai.param[0] = 0x263e;
+	ai.param[3] = 1;
+	expect("AMDGPU_INFO READ_MMR_REG with flags 1", io(fd, GPU3D_AMDGPU_INFO, &ai, sizeof(ai)), B_BAD_VALUE);
+	ai.param[3] = 0;
+	ai.param[2] = 4;	/* SE 4 */
+	expect("AMDGPU_INFO READ_MMR_REG of SE 4", io(fd, GPU3D_AMDGPU_INFO, &ai, sizeof(ai)), B_BAD_VALUE);
+	ai.param[2] = 0xffffffff;
+	ai.param[1] = 129;
+	expect("AMDGPU_INFO READ_MMR_REG of 129 registers", io(fd, GPU3D_AMDGPU_INFO, &ai, sizeof(ai)), B_BAD_VALUE);
+	ai.param[1] = 1;
+	expect("AMDGPU_INFO READ_MMR_REG of GB_ADDR_CONFIG", io(fd, GPU3D_AMDGPU_INFO, &ai, sizeof(ai)), B_OK);
+	ai.query = AMDGPU_INFO_HW_IP_INFO;
+	ai.param[0] = AMDGPU_HW_IP_NUM;
+	ai.param[1] = ai.param[2] = 0;
+	expect("AMDGPU_INFO HW_IP_INFO type 10", io(fd, GPU3D_AMDGPU_INFO, &ai, sizeof(ai)), B_BAD_VALUE);
+	ai.query = AMDGPU_INFO_FW_VERSION;
+	ai.param[0] = AMDGPU_INFO_FW_GFX_ME;
+	ai.param[1] = 1;
+	expect("AMDGPU_INFO FW_VERSION ip_instance 1", io(fd, GPU3D_AMDGPU_INFO, &ai, sizeof(ai)), B_BAD_VALUE);
+	ai.param[0] = ai.param[1] = 0;
+	memset(fl, 0xff, sizeof(fl));
 	ai.query = 0x23;
 	ai.param[1] = 1;
 	expect("AMDGPU_INFO GPUVM_FAULT with a param set", io(fd, GPU3D_AMDGPU_INFO, &ai, sizeof(ai)), B_BAD_VALUE);
@@ -4387,6 +4438,293 @@ cmd_soak(long seconds, int nclients, int depth, bool dma)
 	return sBad != 0;
 }
 
+/* ---- step 11: GPU3D_AMDGPU_INFO ---- */
+
+/* one query into buf (size bytes; the rest of buf keeps its 0xa5 fill) */
+static status_t
+ainfo(int fd, uint32 q, uint32 p0, uint32 p1, uint32 p2, uint32 p3, void* buf, uint32 size)
+{
+	struct gpu3d_amdgpu_info a;
+	memset(&a, 0, sizeof(a));
+	a.return_pointer = (addr_t)buf;
+	a.return_size = size;
+	a.query = q;
+	a.param[0] = p0;
+	a.param[1] = p1;
+	a.param[2] = p2;
+	a.param[3] = p3;
+	return io(fd, GPU3D_AMDGPU_INFO, &a, sizeof(a));
+}
+
+/* a firmware file's ucode_version (+16) and ucode_feature_version (+32), as the driver read it at boot */
+static bool
+fw_header(const char* name, uint32* ver, uint32* feat)
+{
+	static const char* const kDir[] = { "/boot/system/non-packaged/data/firmware/amdgpu/",
+		"/boot/system/data/firmware/amdgpu/" };	/* psp.c's search order */
+	for (int i = 0; i < 2; i++) {
+		char path[B_PATH_NAME_LENGTH];
+		uint8 h[36];
+		snprintf(path, sizeof(path), "%s%s", kDir[i], name);
+		FILE* f = fopen(path, "rb");
+		if (f == NULL)
+			continue;
+		bool ok = fread(h, 1, sizeof(h), f) == sizeof(h);
+		fclose(f);
+		*ver = h[16] | h[17] << 8 | h[18] << 16 | (uint32)h[19] << 24;
+		*feat = h[32] | h[33] << 8 | h[34] << 16 | (uint32)h[35] << 24;
+		return ok;
+	}
+	return false;
+}
+
+static unsigned
+bits(uint64 v)
+{
+	return __builtin_popcountll(v);
+}
+
+/*
+ * amdgpu-info: every answered query printed, decoded where ac_gpu_info.c (Mesa 26.3) derives radeon_info
+ * from it (the formulas cited), and checked: against GET_INFO (VA range, heap sizes, engines), the box
+ * (GB_ADDR_CONFIG by gfx_survey -r; FW versions from the firmware files; TIMESTAMP against system_time),
+ * itself (CU count against the bitmap) and the contract (truncation, refusals). Build with
+ * -DAMDGPU_DRM_H_PATH='"<Mesa>/include/drm-uapi/amdgpu_drm.h"' to decode with Mesa's copy of the header.
+ */
+static int
+cmd_amdgpu_info(void)
+{
+	uint32 id;
+	struct gpu3d_info gi;
+	int fd = open_node();
+	if (fd < 0)
+		return 1;
+	check(init(fd, &id) == B_OK && io(fd, GPU3D_GET_INFO, &gi, sizeof(gi)) == B_OK, "CLIENT_INIT, GET_INFO");
+	bool dma = (gi.engine_mask & 1u << GPU3D_ENGINE_DMA) != 0;
+	printf("     header %s: drm_amdgpu_info_device %zu bytes, drm_amdgpu_info_hw_ip %zu\n", AMDGPU_DRM_H_PATH,
+		sizeof(struct drm_amdgpu_info_device), sizeof(struct drm_amdgpu_info_hw_ip));
+
+	/* DEV_INFO (ac_gpu_info.c:1526, ac_drm_query_gpu_info ac_linux_drm.c:687-) */
+	struct drm_amdgpu_info_device d;
+	memset(&d, 0xa5, sizeof(d));
+	status_t st = ainfo(fd, AMDGPU_INFO_DEV_INFO, 0, 0, 0, 0, &d, sizeof(d));
+	check(st == B_OK, "DEV_INFO: %s", strerror(st));
+	printf("     device_id 0x%x chip_rev 0x%x external_rev 0x%x pci_rev 0x%x family %u ids_flags 0x%llx\n",
+		d.device_id, d.chip_rev, d.external_rev, d.pci_rev, d.family, (unsigned long long)d.ids_flags);
+	printf("     SE %u SA/SE %u CU/SA %u CUs %u bitmap [0] 0x%x 0x%x 0x%x 0x%x ao 0x%x RB %u mask 0x%x hi 0x%x\n",
+		d.num_shader_engines, d.num_shader_arrays_per_engine, d.num_cu_per_sh, d.cu_active_number,
+		d.cu_bitmap[0][0], d.cu_bitmap[0][1], d.cu_bitmap[0][2], d.cu_bitmap[0][3], d.cu_ao_mask, d.num_rb_pipes,
+		d.enabled_rb_pipes_mask, d.enabled_rb_pipes_mask_hi);
+	printf("     gpu_counter_freq %u kHz engine clock %llu-%llu kHz memory %llu-%llu kHz vram type %u width %u"
+		" pcie gen %u x%u\n", d.gpu_counter_freq, (unsigned long long)d.min_engine_clock,
+		(unsigned long long)d.max_engine_clock, (unsigned long long)d.min_memory_clock,
+		(unsigned long long)d.max_memory_clock, d.vram_type, d.vram_bit_width, d.pcie_gen, d.pcie_num_lanes);
+	printf("     va 0x%llx-0x%llx high 0x%llx-0x%llx align %u pte_fragment %u gart_page %u\n",
+		(unsigned long long)d.virtual_address_offset, (unsigned long long)d.virtual_address_max,
+		(unsigned long long)d.high_va_offset, (unsigned long long)d.high_va_max, d.virtual_address_alignment,
+		d.pte_fragment_size, d.gart_page_size);
+	printf("     wave %u vgprs %u tcc %u (disabled 0x%llx) gs table %u prim buffer %u gs waves %u lds double %u"
+		" hw contexts %u ce_ram %u tile_steering %u\n", d.wave_front_size, d.num_shader_visible_vgprs,
+		d.num_tcc_blocks, (unsigned long long)d.tcc_disabled_mask, d.gs_vgt_table_depth, d.gs_prim_buffer_depth,
+		d.max_gs_waves_per_vgt, d.gc_double_offchip_lds_buf, d.num_hw_gfx_contexts, d.ce_ram_size,
+		d.pa_sc_tile_steering_override);
+	printf("     caches KiB: tcp %u sqc data %u inst %u (per WGP %u) gl1c %u gl2c %u mall %llu; shadow %u csa %u"
+		" userq 0x%x\n", d.tcp_cache_size, d.sqc_data_cache_size, d.sqc_inst_cache_size, d.num_sqc_per_wgp,
+		d.gl1c_cache_size, d.gl2c_cache_size, (unsigned long long)d.mall_size, d.shadow_size, d.csa_size,
+		d.userq_ip_mask);
+	/* ac_fill_hw_info (ac_gpu_info.c:1219-1290): cu_mask[i][j] = cu_bitmap[i % 4][(i / 4) * 2 + j] */
+	unsigned numCu = 0, minCu = ~0u, maxCu = 0;
+	for (unsigned i = 0; i < d.num_shader_engines && i < 8; i++)
+		for (unsigned j = 0; j < d.num_shader_arrays_per_engine && j < 2; j++) {
+			unsigned c = bits(d.cu_bitmap[i % 4][(i / 4) * 2 + j]);
+			if (c) {
+				numCu += c;
+				minCu = c < minCu ? c : minCu;
+				maxCu = c > maxCu ? c : maxCu;
+			}
+		}
+	printf("     radeon_info: num_cu %u good CU/SA %u-%u max_gpu_freq_mhz %llu clock_crystal_freq %u"
+		" l2 %u l1 %u tcp %u B, has_dedicated_vram %d, tcc %llu, max_gflops %llu\n", numCu, minCu, maxCu,
+		(unsigned long long)d.max_engine_clock / 1000, d.gpu_counter_freq, d.gl2c_cache_size * 1024,
+		d.gl1c_cache_size * 1024, d.tcp_cache_size * 1024, !(d.ids_flags & AMDGPU_IDS_FLAGS_FUSION),
+		d.num_tcc_blocks - (unsigned long long)bits(d.tcc_disabled_mask),
+		256ull * numCu * (d.max_engine_clock / 1000) / 1000);
+	check(st == B_OK && d.family == AMDGPU_FAMILY_GC_11_0_1 && d.device_id == gi.pci_device
+		&& d.pci_rev == gi.pci_revision && d.external_rev == d.chip_rev + 1, "DEV_INFO ids: family 148, device"
+		" and revision as GET_INFO, external_rev = chip_rev + 1");
+	check(numCu == d.cu_active_number && numCu > 0 && numCu <= d.num_shader_engines
+		* d.num_shader_arrays_per_engine * d.num_cu_per_sh && bits(d.enabled_rb_pipes_mask) <= d.num_rb_pipes
+		&& bits(d.enabled_rb_pipes_mask) > 0 && d.wave_front_size == 32 && d.gpu_counter_freq != 0
+		&& (d.ids_flags & AMDGPU_IDS_FLAGS_FUSION), "DEV_INFO consistent: cu_active_number = the bitmap's"
+		" CUs, RBs within num_rb_pipes, wave32, a counter frequency, FUSION");
+	check(d.virtual_address_offset == gi.va_start && d.high_va_max == gi.va_end + 1
+		&& d.virtual_address_max == 0x800000000000ull && d.high_va_offset == 0xffff800000000000ull
+		&& d.virtual_address_alignment == (uint32)gi.page_size && d.gart_page_size == (uint32)gi.page_size,
+		"DEV_INFO VA: [0x%llx, 2^47) and [hole end, 0x%llx) = GET_INFO's range without the hole",
+		(unsigned long long)gi.va_start, (unsigned long long)gi.va_end + 1);
+	uint8 t8[16];
+	memset(t8, 0xa5, sizeof(t8));
+	st = ainfo(fd, AMDGPU_INFO_DEV_INFO, 0, 0, 0, 0, t8, 8);
+	check(st == B_OK && memcmp(t8, &d, 8) == 0 && t8[8] == 0xa5 && t8[15] == 0xa5, "DEV_INFO truncated to"
+		" return_size 8: 8 bytes written");
+
+	/* HW_IP_INFO / HW_IP_COUNT for every IP type (ac_gpu_info.c:1543-1554, ac_fill_hw_ip_info :495-541) */
+	static const char* const kIp[] = { "GFX", "COMPUTE", "DMA", "UVD", "VCE", "UVD_ENC", "VCN_DEC", "VCN_ENC",
+		"VCN_JPEG", "VPE" };
+	bool ipOk = true;
+	for (uint32 t = 0; t < AMDGPU_HW_IP_NUM; t++) {
+		struct drm_amdgpu_info_hw_ip ip;
+		uint32 count = 0xa5a5a5a5;
+		memset(&ip, 0xa5, sizeof(ip));
+		status_t s1 = ainfo(fd, AMDGPU_INFO_HW_IP_INFO, t, 0, 0, 0, &ip, sizeof(ip));
+		status_t s2 = ainfo(fd, AMDGPU_INFO_HW_IP_COUNT, t, 0, 0, 0, &count, 4);
+		unsigned align = ip.ib_start_alignment > ip.ib_size_alignment ? ip.ib_start_alignment : ip.ib_size_alignment;
+		printf("     %-8s info %s v%u.%u discovery %u.%u.%u rings 0x%x (num_queues %u) ib align %u/%u (ib_alignment"
+			" %u) caps 0x%llx; count %s %u\n", kIp[t], strerror(s1), ip.hw_ip_version_major,
+			ip.hw_ip_version_minor, ip.ip_discovery_version >> 16 & 0xff, ip.ip_discovery_version >> 8 & 0xff,
+			ip.ip_discovery_version & 0xff, ip.available_rings, bits(ip.available_rings), ip.ib_start_alignment,
+			ip.ib_size_alignment, align > 256 ? align : 256, (unsigned long long)ip.capabilities_flags,
+			strerror(s2), s2 == B_OK ? count : 0);
+		uint32 want = t == AMDGPU_HW_IP_GFX ? 1 : t == AMDGPU_HW_IP_DMA ? dma : 0;
+		ipOk &= s1 == B_OK && ip.available_rings == want && ip.capabilities_flags == 0;
+		if (t == AMDGPU_HW_IP_GFX)
+			ipOk &= ip.hw_ip_version_major == 11 && ip.ip_discovery_version == 0xb0001 && ip.ib_start_alignment == 32
+				&& ip.ib_size_alignment == 32 && s2 == B_OK && count == 1;
+		else if (t == AMDGPU_HW_IP_COMPUTE)
+			ipOk &= ip.ip_discovery_version == 0xb0001 && s2 == B_OK && count == 1;
+		else if (t == AMDGPU_HW_IP_DMA)
+			ipOk &= ip.hw_ip_version_major == 6 && ip.ip_discovery_version >> 16 == 6 && ip.ib_start_alignment == 256
+				&& ip.ib_size_alignment == 4 && s2 == B_OK && count == 1;
+		else
+			ipOk &= ip.hw_ip_version_major == 0 && s2 == B_BAD_VALUE;
+	}
+	check(ipOk, "HW_IP_INFO/COUNT: GFX 1 ring (GC 11.0.1), COMPUTE 0 rings, DMA %u ring%s (SDMA 6), the rest absent",
+		dma, dma ? "" : "s (gpu3d_user_dma off)");
+	struct drm_amdgpu_info_hw_ip ipb;
+	check(ainfo(fd, AMDGPU_INFO_HW_IP_INFO, AMDGPU_HW_IP_NUM, 0, 0, 0, &ipb, sizeof(ipb)) == B_BAD_VALUE
+		&& ainfo(fd, AMDGPU_INFO_HW_IP_INFO, 0, 1, 0, 0, &ipb, sizeof(ipb)) == B_BAD_VALUE,
+		"HW_IP_INFO type 10 and instance 1: B_BAD_VALUE");
+
+	/* FW_VERSION (ac_gpu_info.c:1557-1576) against the firmware files */
+	static const struct { uint32 type, index; const char* file; } kFw[] = {
+		{ AMDGPU_INFO_FW_GFX_ME, 0, "gc_11_0_1_me.bin" }, { AMDGPU_INFO_FW_GFX_PFP, 0, "gc_11_0_1_pfp.bin" },
+		{ AMDGPU_INFO_FW_GFX_MEC, 0, "gc_11_0_1_mec.bin" }, { AMDGPU_INFO_FW_GFX_RLC, 0, "gc_11_0_1_rlc.bin" },
+		{ AMDGPU_INFO_FW_SDMA, 0, "sdma_6_0_1.bin" }, { AMDGPU_INFO_FW_IMU, 0, "gc_11_0_1_imu.bin" },
+		{ AMDGPU_INFO_FW_DMCUB, 0, "dcn_3_1_4_dmcub.bin" }, { AMDGPU_INFO_FW_GFX_MEC, 1, NULL },
+	};
+	bool fwOk = true;
+	for (size_t i = 0; i < sizeof(kFw) / sizeof(kFw[0]); i++) {
+		struct drm_amdgpu_info_firmware f = { ~0u, ~0u };
+		uint32 v = 0, ft = 0;
+		st = ainfo(fd, AMDGPU_INFO_FW_VERSION, kFw[i].type, 0, kFw[i].index, 0, &f, sizeof(f));
+		bool have = kFw[i].file == NULL || fw_header(kFw[i].file, &v, &ft);
+		if (kFw[i].type == AMDGPU_INFO_FW_IMU || kFw[i].type == AMDGPU_INFO_FW_DMCUB)
+			ft = 0;	/* Linux reports no feature version for these */
+		printf("     FW type 0x%02x index %u: %s ver %u (0x%08x) feature %u; file %s: %u / %u\n", kFw[i].type,
+			kFw[i].index, strerror(st), f.ver, f.ver, f.feature, kFw[i].file ? kFw[i].file : "(MEC2: none)", v, ft);
+		fwOk &= st == B_OK && have && f.ver == v && f.feature == ft;
+	}
+	struct drm_amdgpu_info_firmware fb;
+	check(fwOk && ainfo(fd, AMDGPU_INFO_FW_VERSION, AMDGPU_INFO_FW_VCN, 0, 0, 0, &fb, 8) == B_UNSUPPORTED
+		&& ainfo(fd, AMDGPU_INFO_FW_VERSION, AMDGPU_INFO_FW_SDMA, 0, 1, 0, &fb, 8) == B_BAD_VALUE
+		&& ainfo(fd, AMDGPU_INFO_FW_VERSION, AMDGPU_INFO_FW_GFX_ME, 1, 0, 0, &fb, 8) == B_BAD_VALUE,
+		"FW_VERSION: ME/PFP/MEC/RLC/SDMA/IMU/DMCUB = the firmware files' headers, MEC2 0; VCN B_UNSUPPORTED,"
+		" SDMA index 1 and instance 1 B_BAD_VALUE");
+
+	/* READ_MMR_REG (ac_linux_drm.c:730) against gfx_survey -r */
+	uint32 gb = 0xa5a5a5a5, sv = 0, cp[7];
+	uint32 svOff = 0x98f8;
+	st = ainfo(fd, AMDGPU_INFO_READ_MMR_REG, 0x263e, 1, 0xffffffff, 0, &gb, 4);
+	bool svOk = survey(&svOff, 1, &sv);
+	printf("     GB_ADDR_CONFIG 0x%08x (%s), gfx_survey 0x%08x: NUM_PIPES %u PIPE_INTERLEAVE %u NUM_PKRS %u"
+		" NUM_SE %u NUM_RB_PER_SE %u\n", gb, strerror(st), sv, 1u << (gb & 7), 256u << (gb >> 3 & 7),
+		1u << (gb >> 8 & 7), 1u << (gb >> 19 & 3), 1u << (gb >> 26 & 3));
+	check(st == B_OK && svOk && gb == sv && gb != 0, "READ_MMR_REG GB_ADDR_CONFIG = the register (gfx_survey -r)");
+	memset(cp, 0xa5, sizeof(cp));
+	st = ainfo(fd, AMDGPU_INFO_READ_MMR_REG, 0x1260 + 0xe24, 6, 0xffffffff, 0, cp, 24);
+	printf("     CP_CPC_STATUS..CP_CPF_STALLED_STAT1 %s: %08x %08x %08x %08x %08x %08x; GRBM_STATUS:",
+		strerror(st), cp[0], cp[1], cp[2], cp[3], cp[4], cp[5]);
+	uint32 gs = 0;
+	status_t s3 = ainfo(fd, AMDGPU_INFO_READ_MMR_REG, 0x2004, 1, 0xffffffff, 0, &gs, 4);
+	printf(" 0x%08x (%s)\n", gs, strerror(s3));
+	check(st == B_OK && cp[6] == 0xa5a5a5a5 && s3 == B_OK
+		&& ainfo(fd, AMDGPU_INFO_READ_MMR_REG, 0x263d, 1, 0xffffffff, 0, &gb, 4) == B_NOT_ALLOWED
+		&& ainfo(fd, AMDGPU_INFO_READ_MMR_REG, 0x263e, 2, 0xffffffff, 0, cp, 8) == B_NOT_ALLOWED
+		&& ainfo(fd, AMDGPU_INFO_READ_MMR_REG, 0x2004, 129, 0xffffffff, 0, cp, 8) == B_BAD_VALUE,
+		"READ_MMR_REG: the CP status block and GRBM_STATUS read; CC_RB_BACKEND_DISABLE, a span past"
+		" GB_ADDR_CONFIG: B_NOT_ALLOWED; 129 registers: B_BAD_VALUE");
+
+	/* MEMORY, VRAM_GTT and usage (ac_fill_memory_info ac_gpu_info.c:551-560) against GET_INFO */
+	struct drm_amdgpu_memory_info m;
+	struct drm_amdgpu_info_vram_gtt vg;
+	uint64 vu = 0, vvu = 0, gu = 0;
+	check(ainfo(fd, AMDGPU_INFO_MEMORY, 0, 0, 0, 0, &m, sizeof(m)) == B_OK
+		&& ainfo(fd, AMDGPU_INFO_VRAM_GTT, 0, 0, 0, 0, &vg, sizeof(vg)) == B_OK
+		&& ainfo(fd, AMDGPU_INFO_VRAM_USAGE, 0, 0, 0, 0, &vu, 8) == B_OK
+		&& ainfo(fd, AMDGPU_INFO_VIS_VRAM_USAGE, 0, 0, 0, 0, &vvu, 8) == B_OK
+		&& ainfo(fd, AMDGPU_INFO_GTT_USAGE, 0, 0, 0, 0, &gu, 8) == B_OK, "MEMORY, VRAM_GTT, *_USAGE");
+	printf("     vram total %llu usable %llu used %llu max %llu; visible total %llu; gtt total %llu usable %llu"
+		" used %llu max %llu\n", (unsigned long long)m.vram.total_heap_size,
+		(unsigned long long)m.vram.usable_heap_size, (unsigned long long)m.vram.heap_usage,
+		(unsigned long long)m.vram.max_allocation, (unsigned long long)m.cpu_accessible_vram.total_heap_size,
+		(unsigned long long)m.gtt.total_heap_size, (unsigned long long)m.gtt.usable_heap_size,
+		(unsigned long long)m.gtt.heap_usage, (unsigned long long)m.gtt.max_allocation);
+	printf("     vram_gtt: vram %llu visible %llu gtt %llu; usage vram %llu visible %llu gtt %llu;"
+		" radeon_info vram_size_kb %llu gart_size_kb %llu all_vram_visible %d\n",
+		(unsigned long long)vg.vram_size, (unsigned long long)vg.vram_cpu_accessible_size,
+		(unsigned long long)vg.gtt_size, (unsigned long long)vu, (unsigned long long)vvu, (unsigned long long)gu,
+		(unsigned long long)(m.vram.total_heap_size + 1023) / 1024,
+		(unsigned long long)(m.gtt.total_heap_size + 1023) / 1024,
+		(m.vram.total_heap_size / 1024) * 0.9 < m.cpu_accessible_vram.total_heap_size / 1024);
+	check(m.vram.total_heap_size == gi.domain_size[1] && m.gtt.total_heap_size == gi.domain_size[0]
+		&& m.cpu_accessible_vram.total_heap_size == m.vram.total_heap_size && vg.vram_size == m.vram.usable_heap_size
+		&& vg.gtt_size == gi.domain_size[0] && m.vram.usable_heap_size < m.vram.total_heap_size
+		&& vu == vvu && vu >= m.vram.total_heap_size - m.vram.usable_heap_size,
+		"memory: VRAM = GET_INFO domain_size[1] (the 3D heap), GTT = domain_size[0], all VRAM visible,"
+		" usage covers the page-table pool");
+
+	/* TIMESTAMP against system_time, at gpu_counter_freq */
+	uint64 t0 = 0, t1 = 0;
+	bigtime_t s0 = system_time();
+	status_t ts = ainfo(fd, AMDGPU_INFO_TIMESTAMP, 0, 0, 0, 0, &t0, 8);
+	snooze(200000);
+	ts |= ainfo(fd, AMDGPU_INFO_TIMESTAMP, 0, 0, 0, 0, &t1, 8);
+	bigtime_t s1 = system_time();
+	double ratio = d.gpu_counter_freq ? (double)(t1 - t0) / d.gpu_counter_freq * 1000.0 / (double)(s1 - s0) : 0;
+	printf("     TIMESTAMP 0x%llx -> 0x%llx: %llu ticks in %lld us = %.4f of gpu_counter_freq\n",
+		(unsigned long long)t0, (unsigned long long)t1, (unsigned long long)(t1 - t0), (long long)(s1 - s0), ratio);
+	check(ts == B_OK && t1 > t0 && ratio > 0.98 && ratio < 1.02, "TIMESTAMP advances at gpu_counter_freq"
+		" (within 2 %%)");
+
+	/* MAX_IBS (ac_gpu_info.c:1709), statistics, GPUVM_FAULT, unanswered */
+	uint32 ibs[AMDGPU_HW_IP_NUM];
+	uint64 z[3] = { 1, 1, 1 };
+	uint32 lost = 1;
+	struct drm_amdgpu_info_gpuvm_fault vf;
+	memset(ibs, 0xa5, sizeof(ibs));
+	st = ainfo(fd, AMDGPU_INFO_MAX_IBS, 0, 0, 0, 0, ibs, sizeof(ibs));
+	printf("     MAX_IBS %s: GFX %u COMPUTE %u DMA %u UVD %u\n", strerror(st), ibs[0], ibs[1], ibs[2], ibs[3]);
+	check(st == B_OK && ibs[0] == 16 && ibs[1] == 0 && ibs[2] == (dma ? 16u : 0u) && ibs[9] == 0,
+		"MAX_IBS: 16 IBs per SUBMIT on each offered engine");
+	check(ainfo(fd, AMDGPU_INFO_NUM_BYTES_MOVED, 0, 0, 0, 0, &z[0], 8) == B_OK
+		&& ainfo(fd, AMDGPU_INFO_NUM_EVICTIONS, 0, 0, 0, 0, &z[1], 8) == B_OK
+		&& ainfo(fd, AMDGPU_INFO_NUM_VRAM_CPU_PAGE_FAULTS, 0, 0, 0, 0, &z[2], 8) == B_OK
+		&& ainfo(fd, AMDGPU_INFO_VRAM_LOST_COUNTER, 0, 0, 0, 0, &lost, 4) == B_OK && z[0] == 0 && z[1] == 0
+		&& z[2] == 0 && lost == 0, "statistics: bytes moved, evictions, VRAM CPU faults, VRAM lost: 0");
+	check(ainfo(fd, AMDGPU_INFO_GPUVM_FAULT, 0, 0, 0, 0, &vf, sizeof(vf)) == B_OK && vf.addr == 0 && vf.status == 0,
+		"GPUVM_FAULT of a fresh client: 0");
+	static const uint32 kNo[] = { AMDGPU_INFO_ACCEL_WORKING, AMDGPU_INFO_SENSOR, AMDGPU_INFO_VIDEO_CAPS,
+		AMDGPU_INFO_UQ_FW_AREAS, AMDGPU_INFO_GDS_CONFIG, AMDGPU_INFO_VBIOS, AMDGPU_INFO_NUM_HANDLES,
+		AMDGPU_INFO_VCE_CLOCK_TABLE, AMDGPU_INFO_RAS_ENABLED_FEATURES, AMDGPU_INFO_CRTC_FROM_ID };
+	bool no = true;
+	for (size_t i = 0; i < sizeof(kNo) / sizeof(kNo[0]); i++)
+		no &= ainfo(fd, kNo[i], 1, 0, 0, 0, z, 8) == B_UNSUPPORTED;
+	check(no, "ACCEL_WORKING, SENSOR, VIDEO_CAPS, UQ_FW_AREAS and the other unanswered queries: B_UNSUPPORTED");
+	close(fd);
+	printf("amdgpu-info: %s\n", sBad == 0 ? "PASS" : "FAIL");
+	return sBad != 0;
+}
+
 int
 main(int argc, char** argv)
 {
@@ -4421,6 +4759,8 @@ main(int argc, char** argv)
 		return cmd_info();
 	if (strcmp(argv[1], "cycles") == 0)
 		return cmd_cycles(atol(argv[2]));
+	if (strcmp(argv[1], "amdgpu-info") == 0)
+		return cmd_amdgpu_info();
 	if (strcmp(argv[1], "neg") == 0)
 		return cmd_neg();
 	if (strcmp(argv[1], "hold") == 0)

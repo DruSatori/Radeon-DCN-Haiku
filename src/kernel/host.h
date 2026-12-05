@@ -14,6 +14,7 @@
 #include <SupportDefs.h>
 
 #include "dcn_backend.h"
+#include "gpu3d_info.h"
 
 #define DRIVER_NAME	"radeon_dcn"
 #define DEVICE_NAME	"misc/" DRIVER_NAME
@@ -55,6 +56,7 @@ enum {
 	GATE_GC_RING,	/* S7 CP gfx ring 0, CP_ME_CNTL, SCRATCH_REG0 */
 	GATE_SDMA,	/* S8 SDMA0 queue 0 and F32 */
 	GATE_IH,	/* 3.2 IH ring 0 (gfx_ring.c), NBIO ih_control via PCIE_INDEX2/DATA2 */
+	GATE_VRAM_IDX,	/* 3.4 step 11 (gfx.c S6): MM_INDEX / MM_INDEX_HI only, the IP discovery read */
 };
 /* P2c.0b: 0 = no cursor call reaches the backend and GATE_CURSOR refuses every write; P2c.2
  * (the first real cursor, a U stage) sets 1; the setting hw_cursor still gates every call */
@@ -77,6 +79,7 @@ struct host {
 	bool gfx;			/* setting gfx_bringup and the 3D path not stopped (psp.c) */
 	bool user_dma;			/* setting gpu3d_user_dma (default false): SUBMIT on engine DMA offered */
 	uint8* gfx_carve;		/* the GFX staging window (GFX_CARVE_OFFSET), uncached */
+	struct g3i_hw g3;		/* step 11: what GPU3D_AMDGPU_INFO reports (psp.c, gfx.c S6) */
 	dcn_host_ops ops;
 };
 

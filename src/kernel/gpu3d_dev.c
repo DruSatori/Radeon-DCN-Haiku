@@ -43,6 +43,7 @@
  * down, the queued jobs run. If L1 fails, L3: 3D is DEAD (SUBMIT B_NOT_ALLOWED until reboot, GET_INFO still
  * works, the display is not touched) and the quarantine stays. GPU3D_AMDGPU_INFO answers GPUVM_FAULT from
  * the client's latched fault.
+ * Step 11: GPU3D_AMDGPU_INFO answers the queries of spec 4.3 (gpu3d_info.c).
  * Step 10: engine DMA ring 0 (SDMA0 queue 0) in the same model: per ring (struct eng) an emitted list,
  * timer, hang state and L1 (gfx.c sdma_reset: SDMA0 soft reset and S8 again; it fails into a DMA-only DEAD);
  * per (context, engine) a queue and a queue timeline. Engines are ordered only by wait points. One VMID per
@@ -2801,28 +2802,44 @@ client_init(struct client* c, void* arg, size_t len)
 	return B_OK;
 }
 
+static uint32
+mmio_rd(uint32 dword)
+{
+	return host_rd32(&gHost, dword);
+}
+
 /*
- * GPU3D_AMDGPU_INFO (spec 4.1, 4.3). Step 9: AMDGPU_INFO_GPUVM_FAULT (0x23) only, as amdgpu_info_ioctl
- * (amdgpu_kms.c:1403-1421): struct drm_amdgpu_info_gpuvm_fault { u64 addr; u32 status; u32 vmhub; } from
- * the client's latched fault (gpu3d_vm_fault; zeros before one), vmhub AMDGPU_VMHUB_TYPE_GFX (0) with
- * index 0, copied out up to return_size bytes. The other ids are B_UNSUPPORTED until step 11.
+ * GPU3D_AMDGPU_INFO (spec 4.1, 4.3; step 11): every query of the 4.3 table through g3i_answer (gpu3d_info.c),
+ * from what bring-up read (gHost.g3) and the state below; reserved fields 0, return_size and return_pointer
+ * non-zero (amdgpu_kms.c:677), the answer copied out up to return_size bytes. GPUVM_FAULT (step 9) is the
+ * client's latched fault (gpu3d_vm_fault; zeros before one). VRAM is the 3D heap; its page-table pool is
+ * the kernel's share (Linux's pinned VRAM).
  */
-#define AMDGPU_INFO_GPUVM_FAULT	0x23
 static status_t
 amdgpu_info(struct client* c, void* arg, size_t len)
 {
 	struct gpu3d_amdgpu_info a;
 	CIN(a);
-	if (a.reserved[0] != 0 || a.reserved[1] != 0 || a.reserved[2] != 0 || a.reserved[3] != 0)
+	if (a.reserved[0] != 0 || a.reserved[1] != 0 || a.reserved[2] != 0 || a.reserved[3] != 0
+		|| a.return_size == 0 || a.return_pointer == 0)
 		return B_BAD_VALUE;
-	if (a.query != AMDGPU_INFO_GPUVM_FAULT)
-		return B_UNSUPPORTED;
-	if (a.param[0] != 0 || a.param[1] != 0 || a.param[2] != 0 || a.param[3] != 0 || a.return_size == 0)
-		return B_BAD_VALUE;
+	struct g3i_src s = { .hw = &gHost.g3, .rd = mmio_rd };
 	lock();
-	struct { uint64 addr; uint32 status, vmhub; } f = { c->fault_addr, c->fault_status, 0 };
+	s.heap = sHeapBytes;
+	s.heap_used = (uint64)sHeap.used * B_PAGE_SIZE;
+	s.heap_kernel = (uint64)PT_POOL_PAGES * B_PAGE_SIZE;
+	s.gtt = sGttCap;
+	s.gtt_used = sGttUsed;
+	s.dma = !eng_dead(E_DMA) && gHost.user_dma;
+	s.fault_addr = c->fault_addr;
+	s.fault_status = c->fault_status;
 	unlock();
-	return cout(a.return_pointer, &f, a.return_size < sizeof(f) ? a.return_size : sizeof(f));
+	uint64 out[G3I_OUT_MAX / 8];
+	uint32 n = 0;
+	status_t st = g3i_answer(&s, a.query, a.param, out, &n);
+	if (st != B_OK)
+		return st;
+	return cout(a.return_pointer, out, a.return_size < n ? a.return_size : n);
 }
 
 static status_t

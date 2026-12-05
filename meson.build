@@ -143,7 +143,7 @@ host_lib = static_library('host',
   'src/kernel/scanout.c', 'src/kernel/modeset.c', 'src/kernel/gate_modeset.c',
   'src/kernel/gate_cursor.c', 'src/kernel/gfx_fw.c', 'src/kernel/gfx_ring.c', 'src/kernel/gfx.c',
   'src/kernel/gpu3d_dev.c', 'src/kernel/gpu3d_ring.c', 'src/kernel/gpu3d_fence.c', 'src/kernel/gpu3d_heap.c',
-  'src/kernel/gpu3d_vm.c', 'src/kernel/gpu3d_submit.c',
+  'src/kernel/gpu3d_vm.c', 'src/kernel/gpu3d_submit.c', 'src/kernel/gpu3d_info.c',
   c_args: addon_args + haiku_inc + haiku_kernel_inc + dc_nofpu + ours + [
     isys, sysroot / 'headers/private/graphics/common',
     # P2a: vesa_info.h (the framebuffer driver's ioctls and shared info) and its Accelerant.h

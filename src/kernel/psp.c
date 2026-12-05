@@ -330,6 +330,7 @@ gfx_prepare(void)
 		gfx_stop("firmware headers refused");
 		return;
 	}
+	gfx_fw_versions(f, gHost.g3.fw);	/* step 11: FW_VERSION (the files are freed after S2) */
 	for (int i = 0; i < sGfxN; i++)
 		report("gfx: part %2d %-24s fw_type %2u %s +0x%05x size 0x%05x slot 0x%06x\n", i + 1,
 			sGfxPart[i].name, sGfxPart[i].fw_type, gfx_fw_names[sGfxPart[i].file],

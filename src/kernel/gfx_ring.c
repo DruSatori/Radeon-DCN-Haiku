@@ -35,6 +35,7 @@ static const uint32 kGc[] = {	/* S6: golden settings (11.0.1 list, then 11.0), G
 	PA_SC_ENHANCE_3, PA_SC_VRS_SURFACE_CNTL_1, TA_CNTL_AUX, TCP_CNTL2, TCP_CNTL, GRBM_CNTL,
 	GRBM_GFX_CNTL, SH_MEM_CONFIG, RLC_SRM_CNTL, RLC_CSIB_ADDR_HI, RLC_CSIB_ADDR_LO, RLC_CSIB_LENGTH,
 	SH_MEM_BASES,	/* step 6: per VMID 1-15 through GRBM_GFX_CNTL */
+	GRBM_GFX_INDEX,	/* step 11: the SE/SA select of the CU configuration reads (gfx.c gfx_config) */
 };
 static const uint32 kRing[] = {	/* S7: cp_set_doorbell_range, cp_gfx_resume/start/enable, the ring test */
 	CP_RB_WPTR_DELAY, CP_RB_VMID, GRBM_GFX_CNTL, CP_RB0_CNTL, CP_RB0_WPTR, CP_RB0_WPTR_HI,

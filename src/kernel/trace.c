@@ -559,6 +559,8 @@ allowed(struct host* h, uint32 dword, uint32 v)
 			return gfx_gate_allows(h->gate - GATE_GC_HUB + GFX_GATE_HUB, dword * 4)
 				|| (h->gate == GATE_IH
 					&& gfx_ih_nbio_allows(dword * 4, v, h->mmio[PCIE_INDEX2]));
+		case GATE_VRAM_IDX:	/* amdgpu_device_mm_access: mmMM_INDEX 0, mmMM_INDEX_HI 6 (MM_DATA only read) */
+			return dword == 0 || dword == 6;
 		case GATE_SMU:
 			if (dword == C2PMSG_67)
 				return smu_allowed(v);

@@ -33,7 +33,8 @@ REG_RX = re.compile(r'(/asic_reg/|amd/include/[a-z0-9_]+_offset\.h$)')
 # <linux/...>, <drm/...>, <asm/...> is the clean-room shim in shim/include).
 VENDOR_INCLUDES = ['include/drm/display/drm_dp.h', 'include/drm/display/drm_dp_helper.h',
                    'include/drm/display/drm_dsc.h', 'include/drm/display/drm_dsc_helper.h',
-                   'include/drm/amd_asic_type.h']
+                   'include/drm/amd_asic_type.h',
+                   'include/uapi/drm/amdgpu_drm.h']   # GPU3D_AMDGPU_INFO structs (3D-KERNEL-INTERFACE D2)
 
 
 def sha256(path):

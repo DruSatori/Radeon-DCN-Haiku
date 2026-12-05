@@ -48,6 +48,7 @@ enum {
 	GATE_GC,	/* S6 golden registers, GRBM_CNTL, SH_MEM_CONFIG */
 	GATE_GC_RING,	/* S7 CP gfx ring 0, CP_ME_CNTL, SCRATCH_REG0 */
 	GATE_SDMA,	/* S8 SDMA0 queue 0 and F32 */
+	GATE_IH,	/* 3.2 IH ring 0 (gfx_ring.c), NBIO ih_control via PCIE_INDEX2/DATA2 */
 };
 /* P2c.0b: 0 = no cursor call reaches the backend and GATE_CURSOR refuses every write; P2c.2
  * (the first real cursor, a U stage) sets 1; the setting hw_cursor still gates every call */
@@ -79,6 +80,8 @@ size_t report_read(off_t pos, void* buf, size_t len);
 /* trace.c: the only register write path */
 uint32 host_rd32(void* h, uint32 dword);
 void host_wr32(void* h, uint32 dword, uint32 v, const char* who);
+/* 3.2 IH bottom half: IH_RB_RPTR / IH_RB_CNTL only, any gate, untraced; false: refused */
+bool host_ih_wr32(uint32 dword, uint32 v);
 
 uint32 trace_seq(void);
 /* reports the writes since seq: totals, refused per register (with caller), SMU messages */
@@ -143,6 +146,10 @@ bool psp_checks(struct p1a_gate* g);
 status_t psp_load_dmcub(void);
 /* gfx.c: 3D S5-S8 after S4 passed; false with *why: psp.c stops the 3D path */
 bool gfx_rings(const char** why);
+/* gfx.c 3.2: the IH ring and its interrupt stay up after S8 passed; stop disables the ring and
+ * removes the handler (any failure, unload; idempotent); report: the "ih" command's counters */
+void gfx_ih_stop(const char* s);
+void gfx_ih_report(void);
 void psp_ring_stop(const char* s);
 void psp_free(void);
 

@@ -1,7 +1,7 @@
 /*
  * Copyright 2026 Druware. Distributed under the terms of the MIT License.
  *
- * 3D stages S5-S8 (docs/3D-BRINGUP-SEQUENCE.md 3), run by psp.c right after S4 passed, only with
+ * 3D stages S5-S9 (docs/3D-BRINGUP-SEQUENCE.md 3), run by psp.c right after S4 passed, only with
  * the setting gfx_bringup: the GFXHUB (S5, GATE_GC_HUB), the golden registers and constants (S6,
  * GATE_GC), the register-only CP gfx ring with its ring and IB tests (S7, GATE_GC_RING), SDMA0
  * queue 0 with its ring and IB tests (S8, GATE_SDMA). Every poll is bounded (100 ms, Linux's
@@ -14,6 +14,12 @@
  * still programmed, and SDMA0 queue 0 disabled (RB_ENABLE/IB_ENABLE 0) with the F32 halted
  * (sdma_v6_0_enable(false), sdma_v6_0.c:440-466). The GFXHUB stays programmed. Nothing runs.
  * S7 and S8 pass only with GCVM_L2_PROTECTION_FAULT_STATUS still 0 after every step (fault_ok).
+ *
+ * Phase 3.2 (S9.ih, GATE_IH) runs between S6 and S7: IH ring 0 and its MSI (or INTx) handler. The
+ * S7 IB test's RELEASE_MEM then requests the CP EOP interrupt and the S8 IB test's fence is
+ * followed by an SDMA TRAP; each test passes only if its IV is decoded within 100 ms. The EOP and
+ * trap enables are cleared again with the halts; the IH ring and handler stay up after a pass
+ * (gfx_ih_stop on any failure and at unload). The display's vblank polling is not touched.
  *
  * Linux citations: 65e4fd94, drivers/gpu/drm/amd/amdgpu/.
  */
@@ -361,6 +367,7 @@ cp_halt(const char* s)	/* gfx_v11_0_cp_gfx_enable(false), gfx_v11_0.c:3234-3253 
 	gHost.gate = GATE_GC_RING;
 	SET(s, CP_ME_CNTL, 1u << 26 | 1u << 28, 1u << 26 | 1u << 28);
 	SET(s, CP_MEC_CNTL, 1u << 30, 1u << 30);	/* MEC_ME1 halted again, as the firmware left it */
+	SET(s, CP_INT_CNTL_RING0, CP_INT_EOP, 0);	/* set_gfx_eop_interrupt_state(DISABLE) */
 	bool idle = poll(CP_STAT_REG, ~0u, 0, &v, &dt);
 	report("%s: CP PFP/ME halted: CP_ME_CNTL 0x%08x, CP_STAT %s 0x%08x after %lld us\n", s,
 		rd(CP_ME_CNTL), idle ? "idle" : "BUSY", v, (long long)dt);
@@ -396,6 +403,354 @@ fault_ok(const char* s, const char* step)
 		(st >> 18) & 1 ? "write" : "read", (st >> 20) & 0xf, st & 1, (st >> 1) & 7, (st >> 4) & 0xf,
 		(st >> 8) & 1, (unsigned long long)a, lo, hi);
 	return false;
+}
+
+/*
+ * 3.2: IH 6.0.1 ring 0 and its interrupt (spec 6). Haiku side (as intel_extreme.cpp:445-480 at the
+ * RenkuOS tree): pci_module_info get_msi_count / configure_msi(1 vector) / enable_msi, else the
+ * legacy INTx line (pci_info interrupt_line), install_io_interrupt_handler. Linux asks for exactly
+ * one vector (amdgpu_irq_init, amdgpu_irq.c:358-414); one MSI is enough, IH raises one message.
+ * Top half (ih_irq): reads the wptr write-back; MSI needs no ack (RPTR_REARM: the IH sends no new
+ * message until the rptr is written), INTx is acked by clearing ENABLE_INTR; then it releases the
+ * bottom half (a kernel thread) and returns. Bottom half (ih_process): amdgpu_ih_process
+ * (amdgpu_ih.c:209-250) with ih_v6_0_get_wptr's overflow handling (ih_v6_0.c:462-516): walks the
+ * 32-byte IVs from rptr to wptr, decodes and counts them, writes IH_RB_RPTR, re-reads the wptr.
+ */
+#define IH_LOG_MAX	32	/* IVs logged one by one; later ones only counted */
+#define IH_SRCS		16	/* distinct (client, source) pairs counted */
+static struct {
+	pci_module_info* pci;
+	int32 irq;		/* -1: no handler installed */
+	bool msi, up;		/* up: the ring is enabled */
+	sem_id sem;
+	thread_id thread;
+	int32 stop, irqs, spurious;
+	volatile uint32 rptr;	/* bytes; the bottom half's */
+	uint32 entries, overflows, rptr_writes, refused, other;
+	struct { uint8 client, src; uint32 n; } src[IH_SRCS];
+	bigtime_t t0;
+} sIh = { .irq = -1, .sem = -1, .thread = -1 };
+
+static uint32
+ih_seen(uint8 client, uint8 src)
+{
+	for (int i = 0; i < IH_SRCS; i++)
+		if (sIh.src[i].n != 0 && sIh.src[i].client == client && sIh.src[i].src == src)
+			return sIh.src[i].n;
+	return 0;
+}
+
+static void
+ih_wr(uint32 off, uint32 v)
+{
+	if (host_ih_wr32(off / 4, v))
+		sIh.rptr_writes += off == IH_RB_RPTR;
+	else
+		sIh.refused++;
+}
+
+static int32
+ih_irq(void* unused)
+{
+	bool of;
+	uint32 w = ih_wptr(*wb(WB_IH_WPTR), IH_RING_BYTES, &of);
+	if (!of && w == sIh.rptr) {
+		if (!sIh.msi)
+			return B_UNHANDLED_INTERRUPT;	/* a shared INTx line: not ours */
+		atomic_add(&sIh.spurious, 1);
+	}
+	atomic_add(&sIh.irqs, 1);
+	if (!sIh.msi)	/* INTx ack: the ring's interrupt off until the bottom half caught up */
+		ih_wr(IH_RB_CNTL, rd(IH_RB_CNTL) & ~IH_ENABLE_INTR);
+	release_sem_etc(sIh.sem, 1, B_DO_NOT_RESCHEDULE);
+	return B_INVOKE_SCHEDULER;
+}
+
+static uint32
+ih_get_wptr(void)
+{
+	bool of;
+	uint32 w = ih_wptr(*wb(WB_IH_WPTR), IH_RING_BYTES, &of);
+	if (!of)
+		return w;
+	w = ih_wptr(rd(IH_RB_WPTR), IH_RING_BYTES, &of);
+	if (!of)
+		return w;
+	uint32 r = ih_overflow_rptr(w, IH_RING_BYTES);
+	report("IH: ring buffer overflow (wptr 0x%x, rptr 0x%x -> 0x%x)\n", w, sIh.rptr, r);
+	sIh.overflows++;
+	sIh.rptr = r;
+	uint32 c = rd(IH_RB_CNTL);
+	ih_wr(IH_RB_CNTL, c | IH_OVERFLOW_CLEAR);
+	ih_wr(IH_RB_CNTL, c & ~IH_OVERFLOW_CLEAR);
+	return w;
+}
+
+static void
+ih_count(const struct ih_entry* e)
+{
+	int i = 0;
+	while (i < IH_SRCS && sIh.src[i].n != 0
+		&& (sIh.src[i].client != e->client || sIh.src[i].src != e->src))
+		i++;
+	if (i == IH_SRCS)
+		sIh.other++;
+	else {
+		sIh.src[i].client = e->client;
+		sIh.src[i].src = e->src;
+		sIh.src[i].n++;
+	}
+	if (sIh.entries++ < IH_LOG_MAX)
+		report("IH: IV %u at rptr 0x%x: client 0x%02x src 0x%02x (%u) ring_id 0x%02x vmid %u%s pasid"
+			" %u node %u timestamp 0x%llx%s src_data 0x%08x 0x%08x 0x%08x 0x%08x\n", sIh.entries,
+			sIh.rptr, e->client, e->src, e->src, e->ring, e->vmid, e->vmid_src ? " (src)" : "",
+			e->pasid, e->node, (unsigned long long)e->ts, e->ts_src ? " (src)" : "", e->data[0],
+			e->data[1], e->data[2], e->data[3]);
+}
+
+static void
+ih_process(void)
+{
+	volatile uint32* ring = win(gfx_layout[GFX_SLOT_IH_RING].off);
+	uint32 w = ih_get_wptr(), budget = IH_RING_BYTES / 32;
+	while (sIh.rptr != w && budget > 0) {
+		while (sIh.rptr != w && budget-- > 0) {
+			uint32 dw[8];
+			struct ih_entry e;
+			for (int i = 0; i < 8; i++)
+				dw[i] = ring[sIh.rptr / 4 + i];
+			ih_decode(dw, &e);
+			ih_count(&e);
+			sIh.rptr = (sIh.rptr + 32) & (IH_RING_BYTES - 1);
+		}
+		ih_wr(IH_RB_RPTR, sIh.rptr);
+		w = ih_get_wptr();
+	}
+	if (!sIh.msi)
+		ih_wr(IH_RB_CNTL, rd(IH_RB_CNTL) | IH_ENABLE_INTR);
+}
+
+static int32
+ih_thread(void* unused)
+{
+	while (acquire_sem(sIh.sem) == B_OK && atomic_get(&sIh.stop) == 0)
+		ih_process();
+	return 0;
+}
+
+/* GATE_IH: an SMN register's value through the index pair (0xffffffff: the index did not stick) */
+static uint32
+smn_rd(const char* s, uint32 smn)
+{
+	W(s, PCIE_INDEX2_REG, smn);
+	return rd(PCIE_INDEX2_REG) == smn ? rd(PCIE_DATA2_REG) : 0xffffffff;
+}
+
+static void
+ih_diag(const char* s)
+{
+	uint32 r = sIh.rptr;
+	bool of;
+	volatile uint32* e = win(gfx_layout[GFX_SLOT_IH_RING].off + r);
+	report("%s: IH_RB_CNTL 0x%08x IH_RB_WPTR 0x%08x IH_RB_RPTR 0x%08x wptr wb 0x%08x IH_STATUS 0x%08x"
+		" CP_INT_STATUS_RING0 0x%08x; interrupts %d (spurious %d), IVs %u, %u pending in the ring; at"
+		" rptr 0x%x: %08x %08x %08x %08x\n", s, rd(IH_RB_CNTL), rd(IH_RB_WPTR), rd(IH_RB_RPTR),
+		*wb(WB_IH_WPTR), rd(IH_STATUS), rd(CP_INT_STATUS_RING0), atomic_get(&sIh.irqs),
+		atomic_get(&sIh.spurious), sIh.entries,
+		ih_pending(r, ih_wptr(rd(IH_RB_WPTR), IH_RING_BYTES, &of), IH_RING_BYTES), r, e[0], e[1], e[2],
+		e[3]);
+}
+
+/* the IV (client, src) counted more than before within WAIT_US */
+static bool
+ih_wait(uint8 client, uint8 src, uint32 before, bigtime_t* dt)
+{
+	bigtime_t t0 = system_time();
+	for (;;) {
+		*dt = system_time() - t0;
+		if (ih_seen(client, src) > before)
+			return true;
+		if (*dt > WAIT_US)
+			return false;
+		snooze(10);
+	}
+}
+
+void
+gfx_ih_stop(const char* s)
+{
+	if (sIh.irq < 0 && !sIh.up && sIh.thread < 0 && sIh.sem < 0 && sIh.pci == NULL)
+		return;
+	if (sIh.up && gHost.mmio != NULL) {	/* ih_v6_0_irq_disable (ih_v6_0.c:445-452) */
+		int gate = gHost.gate;
+		gHost.gate = GATE_IH;
+		SET(s, IH_CNTL2, 1u << 8, 0);	/* SELF_IV_FORCE_WPTR_UPDATE_ENABLE */
+		w(s, "IH_RB_CNTL", IH_RB_CNTL, rd(IH_RB_CNTL) & ~(IH_RB_ENABLE | IH_ENABLE_INTR),
+			~IH_OVERFLOW_CLEAR);
+		W_NV(s, IH_RB_RPTR, 0);
+		W_NV(s, IH_RB_WPTR, 0);
+		snooze(1000);
+		gHost.gate = gate;
+		sIh.up = false;
+	}
+	const pci_info* p = &gHost.pci;
+	if (sIh.irq >= 0) {
+		remove_io_interrupt_handler(sIh.irq, ih_irq, NULL);
+		if (sIh.msi) {
+			sIh.pci->disable_msi(p->bus, p->device, p->function);
+			sIh.pci->unconfigure_msi(p->bus, p->device, p->function);
+		}
+	}
+	if (sIh.thread >= 0) {
+		status_t r;
+		atomic_set(&sIh.stop, 1);
+		release_sem(sIh.sem);
+		wait_for_thread(sIh.thread, &r);
+	}
+	if (sIh.sem >= 0)
+		delete_sem(sIh.sem);
+	if (sIh.pci != NULL)
+		put_module(B_PCI_MODULE_NAME);
+	report("%s: IH ring 0 disabled, %s %d handler removed (%d interrupts, %u IVs)\n", s,
+		sIh.msi ? "MSI vector" : "INTx IRQ", sIh.irq, atomic_get(&sIh.irqs), sIh.entries);
+	sIh.irq = sIh.sem = sIh.thread = -1;
+	sIh.pci = NULL;
+}
+
+void
+gfx_ih_report(void)
+{
+	if (sIh.irq < 0) {
+		report("ih: not running\n");
+		return;
+	}
+	report("ih: %s %d, %lld s since enable: interrupts %d (spurious %d), IVs %u, overflows %u, rptr"
+		" writes %u (refused %u), rptr 0x%x, wptr wb 0x%08x\n", sIh.msi ? "MSI vector" : "INTx IRQ",
+		sIh.irq, (long long)((system_time() - sIh.t0) / 1000000), atomic_get(&sIh.irqs),
+		atomic_get(&sIh.spurious), sIh.entries, sIh.overflows, sIh.rptr_writes, sIh.refused, sIh.rptr,
+		*wb(WB_IH_WPTR));
+	for (int i = 0; i < IH_SRCS && sIh.src[i].n != 0; i++)
+		report("ih:   client 0x%02x src 0x%02x: %u\n", sIh.src[i].client, sIh.src[i].src, sIh.src[i].n);
+	if (sIh.other != 0)
+		report("ih:   other pairs: %u\n", sIh.other);
+}
+
+/*
+ * S9.ih: ih_v6_0_irq_init (ih_v6_0.c:303-439) for ring 0 on an APU (no ring 1, no retry CAM, no
+ * doorbell): interrupts off, nbio_v7_7_ih_control (nbio_v7_7.c:168-189: the dummy-read page, the
+ * fault default page of S5, as Linux's dummy_page_addr serves both), IH_CHICKEN left as found
+ * (PSP loading: MC_SPACE_GPA_ENABLE is set only for DIRECT/backdoor loading, 333-341), ring base,
+ * IH_RB_CNTL, wptr write-back, pointers, doorbell off (and nbio ih_doorbell_range SIZE 0),
+ * storm/flood control, then the enable sequence (toggle_ring_interrupts, 127-188) and
+ * force_update_wptr_for_self_int(0, 8, true) (93-118). The ring is in the GFX window at an FB MC
+ * address with MC_SPACE 4, VMID 0 (spec 6 item 4; the IH reaches it through the MMHUB aperture).
+ */
+static bool
+gfx_ih(void)
+{
+	const char* s = "S9.ih";
+	const pci_info* p = &gHost.pci;
+	uint64 ring = win_mc(gfx_layout[GFX_SLOT_IH_RING].off), wptrMc = wb_mc(WB_IH_WPTR);
+	uint64 dummy = win_pa(gfx_layout[GFX_SLOT_DUMMY].off);
+	uint32 msiVec = 0, msiN = 0, v;
+	memset(&sIh, 0, sizeof(sIh));
+	sIh.irq = sIh.sem = sIh.thread = -1;
+	report("%s: IH_RB_CNTL 0x%08x IH_STATUS 0x%08x IH_CHICKEN 0x%08x (left as found: PSP loading);"
+		" ring MC 0x%llx 0x%x bytes, wptr write-back MC 0x%llx\n", s, rd(IH_RB_CNTL), rd(IH_STATUS),
+		rd(IH_CHICKEN), (unsigned long long)ring, IH_RING_BYTES, (unsigned long long)wptrMc);
+	if (get_module(B_PCI_MODULE_NAME, (module_info**)&sIh.pci) != B_OK) {
+		sIh.pci = NULL;
+		report("%s: no PCI module\n", s);
+		return false;
+	}
+	uint32 cmd = sIh.pci->read_pci_config(p->bus, p->device, p->function, PCI_command, 2);
+	msiN = sIh.pci->get_msi_count(p->bus, p->device, p->function);
+	if (msiN >= 1 && sIh.pci->configure_msi(p->bus, p->device, p->function, 1, &msiVec) == B_OK) {
+		if (sIh.pci->enable_msi(p->bus, p->device, p->function) == B_OK)
+			sIh.msi = true;
+		else
+			sIh.pci->unconfigure_msi(p->bus, p->device, p->function);
+	}
+	sIh.irq = sIh.msi ? (int32)msiVec : p->u.h0.interrupt_line;
+	report("%s: PCI COMMAND 0x%04x (BUSMASTER %u), MSI vectors offered %u: %s %d\n", s, cmd,
+		(cmd & PCI_command_master) != 0, msiN, sIh.msi ? "MSI, vector" : "MSI not configured,"
+		" legacy INTx IRQ", sIh.irq);
+	if (!sIh.msi && (sIh.irq == 0 || sIh.irq == 0xff)) {
+		report("%s: no interrupt line either\n", s);
+		sIh.irq = -1;
+		return false;
+	}
+	sIh.sem = create_sem(0, DRIVER_NAME " ih");
+	sIh.thread = sIh.sem < 0 ? sIh.sem : spawn_kernel_thread(ih_thread, DRIVER_NAME " ih",
+		B_URGENT_DISPLAY_PRIORITY, NULL);
+	status_t st = sIh.thread < 0 ? sIh.thread : resume_thread(sIh.thread);
+	if (st == B_OK)
+		st = install_io_interrupt_handler(sIh.irq, ih_irq, NULL, 0);
+	if (st != B_OK) {
+		report("%s: bottom half / handler: %s\n", s, strerror(st));
+		if (sIh.msi) {
+			sIh.pci->disable_msi(p->bus, p->device, p->function);
+			sIh.pci->unconfigure_msi(p->bus, p->device, p->function);
+		}
+		sIh.irq = -1;	/* not installed: gfx_ih_stop skips the removal */
+		return false;
+	}
+	gHost.gate = GATE_IH;
+	sFault = false;
+	/* toggle_interrupts(false) */
+	w(s, "IH_RB_CNTL", IH_RB_CNTL, rd(IH_RB_CNTL) & ~(IH_RB_ENABLE | IH_ENABLE_INTR), ~IH_OVERFLOW_CLEAR);
+	W_NV(s, IH_RB_RPTR, 0);
+	W_NV(s, IH_RB_WPTR, 0);
+	/* nbio_v7_7_ih_control */
+	v = smn_rd(s, SMN_BIF_BX1_INTERRUPT_CNTL2);
+	report("%s: BIF_BX1_INTERRUPT_CNTL2 (SMN 0x%x) 0x%08x\n", s, SMN_BIF_BX1_INTERRUPT_CNTL2, v);
+	if (v != (uint32)(dummy >> 8))
+		W(s, PCIE_DATA2_REG, (uint32)(dummy >> 8));
+	v = smn_rd(s, SMN_BIF_BX1_INTERRUPT_CNTL);
+	report("%s: BIF_BX1_INTERRUPT_CNTL (SMN 0x%x) 0x%08x: IH_DUMMY_RD_OVERRIDE %u IH_REQ_NONSNOOP_EN %u\n",
+		s, SMN_BIF_BX1_INTERRUPT_CNTL, v, v & 1, (v >> 3) & 1);
+	sFault |= v == 0xffffffff;
+	if (v != 0xffffffff && (v & 9) != 0)
+		W(s, PCIE_DATA2_REG, v & ~9u);
+	/* ih_v6_0_enable_ring */
+	W(s, IH_RB_BASE, (uint32)(ring >> 8));
+	W(s, IH_RB_BASE_HI, (uint32)(ring >> 40) & 0xff);
+	w(s, "IH_RB_CNTL", IH_RB_CNTL, ih_rb_cntl(rd(IH_RB_CNTL), IH_RING_BYTES, sIh.msi), ~IH_OVERFLOW_CLEAR);
+	*wb(WB_IH_WPTR) = 0;
+	W(s, IH_RB_WPTR_ADDR_LO, (uint32)wptrMc);
+	W(s, IH_RB_WPTR_ADDR_HI, (uint32)(wptrMc >> 32) & 0xffff);
+	W_NV(s, IH_RB_WPTR, 0);
+	W_NV(s, IH_RB_RPTR, 0);
+	W(s, IH_DOORBELL_RPTR, 0);	/* ENABLE 0 */
+	/* nbio_v7_7_ih_doorbell_range(false): SIZE 0 */
+	v = smn_rd(s, SMN_GDC0_BIF_IH_DOORBELL_RANGE);
+	report("%s: GDC0_BIF_IH_DOORBELL_RANGE (SMN 0x%x) 0x%08x\n", s, SMN_GDC0_BIF_IH_DOORBELL_RANGE, v);
+	sFault |= v == 0xffffffff;
+	if (v != 0xffffffff && (v & 0x1f0000) != 0)
+		W(s, PCIE_DATA2_REG, v & ~0x1f0000u);
+	SET(s, IH_STORM_CLIENT_LIST_CNTL, 1u << 18, 1u << 18);	/* CLIENT18_IS_STORM_CLIENT */
+	SET(s, IH_INT_FLOOD_CNTL, 1u << 3, 1u << 3);		/* FLOOD_CNTL_ENABLE */
+	SET(s, IH_MSI_STORM_CTRL, 0xfff, 3);			/* DELAY 3 */
+	if (sFault) {
+		gHost.gate = GATE_DMUB;
+		report("%s: S9 FAIL (IH registers; the ring was not enabled)\n", s);
+		return false;
+	}
+	/* toggle_ring_interrupts(true): RB_ENABLE with OVERFLOW_CLEAR 0, 1, then 0 with ENABLE_INTR */
+	uint32 c = rd(IH_RB_CNTL) | IH_RB_ENABLE;
+	sIh.t0 = system_time();
+	sIh.up = true;
+	w(s, "IH_RB_CNTL", IH_RB_CNTL, c & ~IH_OVERFLOW_CLEAR, ~IH_OVERFLOW_CLEAR);
+	w(s, "IH_RB_CNTL", IH_RB_CNTL, c | IH_OVERFLOW_CLEAR, ~IH_OVERFLOW_CLEAR);
+	w(s, "IH_RB_CNTL", IH_RB_CNTL, (c & ~IH_OVERFLOW_CLEAR) | IH_ENABLE_INTR, ~IH_OVERFLOW_CLEAR);
+	/* force_update_wptr_for_self_int(0, 8, true): RB_USED_INT_THRESHOLD 0; TIMEOUT 8, ENABLE */
+	SET(s, IH_RB_CNTL_RING1, 0xf000, 0);
+	SET(s, IH_CNTL2, 0x11f, 0x108);
+	gHost.gate = GATE_DMUB;
+	snooze(1000);
+	ih_diag(s);
+	report("%s: %s\n", s, sFault ? "S9 FAIL" : "S9 PASS (IH ring 0 enabled, interrupt handler installed)");
+	return !sFault;
 }
 
 /*
@@ -552,15 +907,18 @@ gfx_ring(void)
 	if (!ringOk)
 		goto fail;
 
-	/* IB test: WRITE_DATA in an IB, then RELEASE_MEM to the fence slot */
+	/* IB test: WRITE_DATA in an IB, then RELEASE_MEM to the fence slot with INT_SEL 2 (3.2: the
+	 * EOP interrupt, enabled as amdgpu_fence_driver_start_ring -> set_gfx_eop_interrupt_state does) */
 	*wb(WB_GFX_IB_DST) = 0xcafedead;
 	*wb(WB_GFX_FENCE) = 0;
+	uint32 eop0 = ih_seen(IH_CLIENT_GRBM_CP, IH_SRC_CP_EOP);
+	SET(s, CP_INT_CNTL_RING0, CP_INT_EOP, CP_INT_EOP);
 	uint32 ibLen = pm4_write_data(sPkt, wb_mc(WB_GFX_IB_DST), 0xdeadbeef);
 	volatile uint32* ib = win(gfx_layout[GFX_SLOT_GFX_IB].off);
 	for (uint32 i = 0; i < ibLen; i++)
 		ib[i] = sPkt[i];
 	n = pm4_ib(sPkt, win_mc(gfx_layout[GFX_SLOT_GFX_IB].off), ibLen);
-	n += pm4_release_mem(sPkt + n, wb_mc(WB_GFX_FENCE), SEQ);
+	n += pm4_release_mem(sPkt + n, wb_mc(WB_GFX_FENCE), SEQ, true);
 	n += pm4_pad(sPkt + n, wptr + n);
 	ring_put(GFX_SLOT_GFX_RING, wptr, n);
 	wptr += n;
@@ -575,6 +933,13 @@ gfx_ring(void)
 	cp_diag(s);
 	if (!ibOk)
 		goto fail;
+	bool irq = ih_wait(IH_CLIENT_GRBM_CP, IH_SRC_CP_EOP, eop0, &dt);
+	report("%s: EOP interrupt (client 0x%02x GRBM_CP, src 0x%02x CP_EOP_INTERRUPT): %s after %lld us\n",
+		s, IH_CLIENT_GRBM_CP, IH_SRC_CP_EOP, irq ? "IV decoded" : "NOT RECEIVED", (long long)dt);
+	if (!irq) {
+		ih_diag(s);
+		goto fail;
+	}
 	cp_halt(s);
 	report("%s: S7 PASS\n", s);
 	return true;
@@ -591,6 +956,7 @@ sdma_halt(const char* s)	/* sdma_v6_0_enable(false) -> gfx_stop, then F32 HALT *
 	gHost.gate = GATE_SDMA;
 	SET(s, SDMA0_QUEUE0_RB_CNTL, 1, 0);
 	SET(s, SDMA0_QUEUE0_IB_CNTL, 1, 0);
+	SET(s, SDMA0_CNTL, SDMA0_CNTL_TRAP_ENABLE, 0);	/* set_trap_irq_state(DISABLE) */
 	SET(s, SDMA0_F32_CNTL, 1, 1);
 	report("%s: SDMA0 queue 0 disabled, F32 halted: F32_CNTL 0x%08x STATUS 0x%08x\n", s,
 		rd(SDMA0_F32_CNTL), rd(SDMA0_STATUS_REG));
@@ -676,9 +1042,12 @@ gfx_sdma(void)
 	if (!ringOk)
 		goto fail;
 
-	/* IB test: WRITE_LINEAR + 3 NOPs in the IB, then FENCE */
+	/* IB test: WRITE_LINEAR + 3 NOPs in the IB, then FENCE and TRAP (3.2: the fence with
+	 * AMDGPU_FENCE_FLAG_INT, sdma_v6_0.c:382-386; TRAP_ENABLE as sdma_v6_0_set_trap_irq_state) */
 	*wb(WB_SDMA_IB_DST) = 0xcafedead;
 	*wb(WB_SDMA_FENCE) = 0;
+	uint32 trap0 = ih_seen(IH_CLIENT_GFX, IH_SRC_SDMA_TRAP);
+	SET(s, SDMA0_CNTL, SDMA0_CNTL_TRAP_ENABLE, SDMA0_CNTL_TRAP_ENABLE);
 	uint32 ibLen = sdma_write_linear(sPkt, wb_mc(WB_SDMA_IB_DST), 0xdeadbeef);
 	while (ibLen < 8)
 		sPkt[ibLen++] = 0;	/* SDMA_OP_NOP */
@@ -687,6 +1056,7 @@ gfx_sdma(void)
 		ib[i] = sPkt[i];
 	n = sdma_ib(sPkt, wptr, win_mc(gfx_layout[GFX_SLOT_SDMA_IB].off), ibLen);
 	n += sdma_fence(sPkt + n, wb_mc(WB_SDMA_FENCE), SEQ);
+	n += sdma_trap(sPkt + n);
 	n += sdma_pad(sPkt + n, wptr + n);
 	ring_put(GFX_SLOT_SDMA_RING, wptr, n);
 	wptr += n;
@@ -700,6 +1070,13 @@ gfx_sdma(void)
 	sdma_diag(s);
 	if (!ibOk)
 		goto fail;
+	bool irq = ih_wait(IH_CLIENT_GFX, IH_SRC_SDMA_TRAP, trap0, &dt);
+	report("%s: trap interrupt (client 0x%02x GFX, src 0x%02x SDMA_TRAP): %s after %lld us\n", s,
+		IH_CLIENT_GFX, IH_SRC_SDMA_TRAP, irq ? "IV decoded" : "NOT RECEIVED", (long long)dt);
+	if (!irq) {
+		ih_diag(s);
+		goto fail;
+	}
 	sdma_halt(s);
 	report("%s: S8 PASS\n", s);
 	return true;
@@ -723,12 +1100,15 @@ gfx_rings(const char** why)
 		*why = "S5 GFXHUB failed";
 	else if (!gfx_golden())
 		*why = "S6 golden registers failed";
+	else if (!gfx_ih())
+		*why = "S9 IH ring / interrupt setup failed";
 	else if (!gfx_ring())
-		*why = "S7 CP gfx ring failed";
+		*why = "S7 CP gfx ring (or its EOP interrupt) failed";
 	else if (!gfx_sdma())
-		*why = "S8 SDMA0 failed";
+		*why = "S8 SDMA0 (or its trap interrupt) failed";
 	else
 		return true;
 	gHost.gate = GATE_DMUB;
+	gfx_ih_stop("gfx");
 	return false;
 }

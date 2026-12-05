@@ -63,7 +63,8 @@
  * set_mode ADOPT with the plane on the GOP surface, no CRC, under
  * GATE_COMMIT; the gate is closed after it); exclusive with the commands
  * above. Settings ~/config/settings/kernel/drivers/radeon_dcn: disabled,
- * fail_at <step>, stop_after <step|none>, framebuffer_accelerant, gfx_bringup (3D S0-S8, psp.c, gfx.c).
+ * fail_at <step>, stop_after <step|none>, framebuffer_accelerant, gfx_bringup (3D S0-S9, psp.c, gfx.c;
+ * the dev command ih prints the IH counters, read only).
  * P2a.5: the signature is radeon_dcn.accelerant (framebuffer_accelerant true:
  * framebuffer.accelerant as in P2a.4); RDCN_GET_RETRACE_SEM gives the caller's
  * team a semaphore that a read-only poller thread releases once per frame.
@@ -3977,6 +3978,7 @@ uninit_driver(void)
 		atomic_set(&sAdoptStop, 1);
 		wait_for_thread(sAdoptThread, &r);
 	}
+	gfx_ih_stop("unload");	/* the handler's code is in this add-on */
 	/* do not leave the PSP pointing at our ring (as P1b) */
 	if (gHost.mmio != NULL) {
 		gHost.gate = GATE_DMUB;
@@ -4185,6 +4187,10 @@ rdcn_write(void* cookie, off_t pos, const void* buf, size_t* len)
 		release_spinlock(&sReportLock);
 		restore_interrupts(cs);
 		report("report: cleared\n");
+		return B_OK;
+	}
+	if (strcmp(cmd, "ih") == 0) {	/* 3.2: the IH counters (read only) */
+		gfx_ih_report();
 		return B_OK;
 	}
 	if (strcmp(cmd, "selftest") == 0) {

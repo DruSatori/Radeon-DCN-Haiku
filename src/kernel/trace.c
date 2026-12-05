@@ -555,7 +555,10 @@ allowed(struct host* h, uint32 dword, uint32 v)
 		case GATE_GC:
 		case GATE_GC_RING:
 		case GATE_SDMA:	/* 3D S5-S8: the stage's exact register list, any value */
-			return gfx_gate_allows(h->gate - GATE_GC_HUB + GFX_GATE_HUB, dword * 4);
+		case GATE_IH:	/* 3.2: IH ring 0, and NBIO ih_control through the SMN index pair */
+			return gfx_gate_allows(h->gate - GATE_GC_HUB + GFX_GATE_HUB, dword * 4)
+				|| (h->gate == GATE_IH
+					&& gfx_ih_nbio_allows(dword * 4, v, h->mmio[PCIE_INDEX2]));
 		case GATE_SMU:
 			if (dword == C2PMSG_67)
 				return smu_allowed(v);
@@ -705,6 +708,22 @@ host_revert_wr32(uint32 dword, uint32 v)
 		return;
 	record(&gHost, dword, v, gHost.mmio[dword], true, false, "revert");
 	gHost.mmio[dword] = v;
+}
+
+/*
+ * 3.2: the IH bottom half's run-time writes (IH_RB_RPTR, and IH_RB_CNTL for the overflow clear and
+ * the INTx mask), from its thread or the interrupt handler, whatever gate the display code holds.
+ * Not recorded in the trace ring and not counted in writes_done: those entries would land inside
+ * the seq ranges the commit, modeset and cursor reports classify, and gfx.c's w() reads
+ * writes_done to detect a refusal. The caller counts them.
+ */
+bool
+host_ih_wr32(uint32 dword, uint32 v)
+{
+	if (gHost.mmio == NULL || !gfx_ih_runtime_allows(dword * 4))
+		return false;
+	gHost.mmio[dword] = v;
+	return true;
 }
 
 void

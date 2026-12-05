@@ -33,7 +33,7 @@ static const uint32 kRing[] = {	/* S7: cp_set_doorbell_range, cp_gfx_resume/star
 	CP_DEVICE_ID, CP_ME_CNTL, SCRATCH_REG0, CP_RB_DOORBELL_RANGE_LOWER, CP_RB_DOORBELL_RANGE_UPPER,
 	CP_MEC_DOORBELL_RANGE_LOWER, CP_MEC_DOORBELL_RANGE_UPPER, CP_MEC_CNTL,
 	CP_RB1_CNTL, CP_RB1_WPTR, CP_RB1_WPTR_HI, CP_RB1_RPTR_ADDR, CP_RB1_RPTR_ADDR_HI, CP_RB1_BASE,
-	CP_RB1_BASE_HI, CP_RB1_ACTIVE, CP_GFX_MQD_BASE_ADDR, CP_GFX_MQD_BASE_ADDR_HI,
+	CP_RB1_BASE_HI, CP_RB1_ACTIVE, CP_GFX_MQD_BASE_ADDR, CP_GFX_MQD_BASE_ADDR_HI, CP_INT_CNTL_RING0,
 };
 static const uint32 kSdma[] = {	/* S8: sdma_v6_0_start / gfx_resume_instance / enable(false) */
 	SDMA0_F32_CNTL, SDMA0_CNTL, SDMA0_SEM_WAIT_FAIL_TIMER_CNTL, SDMA0_QUEUE0_RB_CNTL,
@@ -43,6 +43,11 @@ static const uint32 kSdma[] = {	/* S8: sdma_v6_0_start / gfx_resume_instance / e
 	SDMA0_QUEUE0_RB_BASE_HI, SDMA0_QUEUE0_MINOR_PTR_UPDATE, SDMA0_QUEUE0_DOORBELL,
 	SDMA0_QUEUE0_DOORBELL_OFFSET, SDMA0_WATCHDOG_CNTL, SDMA0_UTCL1_CNTL, SDMA0_UTCL1_PAGE,
 	SDMA0_QUEUE0_IB_CNTL,
+};
+static const uint32 kIh[] = {	/* 3.2: ih_v6_0_irq_init / irq_disable (ring 0, no doorbell, no ring 1) */
+	IH_RB_CNTL, IH_RB_BASE, IH_RB_BASE_HI, IH_RB_RPTR, IH_RB_WPTR, IH_RB_WPTR_ADDR_HI,
+	IH_RB_WPTR_ADDR_LO, IH_DOORBELL_RPTR, IH_RB_CNTL_RING1, IH_CNTL2, IH_INT_FLOOD_CNTL,
+	IH_STORM_CLIENT_LIST_CNTL, IH_MSI_STORM_CTRL,
 };
 
 const uint32*
@@ -54,10 +59,30 @@ gfx_gate_list(int stage, uint32* n)
 		case GFX_GATE_GC:	return L(kGc);
 		case GFX_GATE_RING:	return L(kRing);
 		case GFX_GATE_SDMA:	return L(kSdma);
+		case GFX_GATE_IH:	return L(kIh);
 	}
 #undef L
 	*n = 0;
 	return NULL;
+}
+
+static bool
+smn_ih(uint32 a)
+{
+	return a == SMN_BIF_BX1_INTERRUPT_CNTL || a == SMN_BIF_BX1_INTERRUPT_CNTL2
+		|| a == SMN_GDC0_BIF_IH_DOORBELL_RANGE;
+}
+
+bool
+gfx_ih_nbio_allows(uint32 byteoff, uint32 v, uint32 index_now)
+{
+	return (byteoff == PCIE_INDEX2_REG && smn_ih(v)) || (byteoff == PCIE_DATA2_REG && smn_ih(index_now));
+}
+
+bool
+gfx_ih_runtime_allows(uint32 byteoff)
+{
+	return byteoff == IH_RB_RPTR || byteoff == IH_RB_CNTL;
 }
 
 bool
@@ -84,6 +109,7 @@ const struct gfx_slot gfx_layout[GFX_SLOTS] = {
 	{ "clear-state buffer", 0x20a000, 0x1000, 0x1000 },	/* RLC CSIB, GFX_CSB_DWORDS */
 	{ "gfx ring 1", 0x20b000, GFX_RING_BYTES, 0x1000 },	/* pipe 1 (F32: 2 gfx pipes) */
 	{ "gfx MQD", 0x20d000, 0x1000, 0x1000 },	/* v11_gfx_mqd, 512 dwords */
+	{ "IH ring 0", 0x20e000, IH_RING_BYTES, 0x1000 },	/* base >> 8 */
 };
 
 bool
@@ -184,13 +210,13 @@ pm4_ib(uint32* p, uint64 mc, uint32 len_dw)
 }
 
 uint32
-pm4_release_mem(uint32* p, uint64 mc, uint32 seq)
+pm4_release_mem(uint32* p, uint64 mc, uint32 seq, bool intr)
 {
 	p[0] = PACKET3(0x49, 6);
 	/* GCR_SEQ | GL2_WB | GLM_INV | GLM_WB | CACHE_POLICY(3) | CACHE_FLUSH_AND_INV_TS_EVENT
 	 * (0x14) | EVENT_INDEX(5) (gfx_v11_0_ring_emit_fence) */
 	p[1] = 1u << 22 | 1u << 21 | 1u << 13 | 1u << 12 | 3u << 25 | 0x14 | 5u << 8;
-	p[2] = 1u << 29;	/* DATA_SEL(1): 32-bit, INT_SEL(0) */
+	p[2] = 1u << 29 | (intr ? 2u << 24 : 0);	/* DATA_SEL(1): 32-bit, INT_SEL(2 or 0) */
 	p[3] = (uint32)mc;
 	p[4] = (uint32)(mc >> 32);
 	p[5] = seq;
@@ -300,6 +326,14 @@ sdma_fence(uint32* p, uint64 mc, uint32 seq)
 }
 
 uint32
+sdma_trap(uint32* p)
+{
+	p[0] = 6;	/* SDMA_OP_TRAP (sdma_v6_0_ring_emit_fence, AMDGPU_FENCE_FLAG_INT) */
+	p[1] = 0;	/* INT_CONTEXT 0 */
+	return 2;
+}
+
+uint32
 sdma_ib(uint32* p, uint32 wptr, uint64 mc, uint32 len_dw)
 {
 	uint32 n = (2 - wptr) & 7;	/* sdma_v6_0_ring_emit_ib */
@@ -321,4 +355,49 @@ sdma_pad(uint32* p, uint32 wptr)
 	for (uint32 i = 0; i < n; i++)
 		p[i] = 0;
 	return n;
+}
+
+uint32
+ih_rb_cntl(uint32 old, uint32 bytes, bool msi)
+{
+	/* cleared: RB_ENABLE, RB_SIZE, MC_RO, MC_VMID, MC_SPACE, ENABLE_INTR, RPTR_REARM */
+	uint32 v = old & ~(IH_RB_ENABLE | 0x3eu | 1u << 22 | 0xfu << 24 | 7u << 28 | IH_ENABLE_INTR
+		| 1u << 21);
+	v |= 4u << 28 | IH_OVERFLOW_CLEAR | 1u << 16 | order(bytes / 4) << 1 | 1u << 8 | 1u << 20;
+	return msi ? v | 1u << 21 : v;
+}
+
+void
+ih_decode(const uint32 dw[8], struct ih_entry* e)
+{
+	e->client = dw[0] & 0xff;
+	e->src = (dw[0] >> 8) & 0xff;
+	e->ring = (dw[0] >> 16) & 0xff;
+	e->vmid = (dw[0] >> 24) & 0xf;
+	e->vmid_src = dw[0] >> 31;
+	e->ts = dw[1] | (uint64)(dw[2] & 0xffff) << 32;
+	e->ts_src = dw[2] >> 31;
+	e->pasid = dw[3] & 0xffff;
+	e->node = (dw[3] >> 16) & 0xff;
+	for (int i = 0; i < 4; i++)
+		e->data[i] = dw[4 + i];
+}
+
+uint32
+ih_wptr(uint32 v, uint32 bytes, bool* overflow)
+{
+	*overflow = v & 1;	/* IH_RB_WPTR.RB_OVERFLOW */
+	return v & (bytes - 1) & ~1u;
+}
+
+uint32
+ih_overflow_rptr(uint32 wptr, uint32 bytes)
+{
+	return (wptr + 32) & (bytes - 1);
+}
+
+uint32
+ih_pending(uint32 rptr, uint32 wptr, uint32 bytes)
+{
+	return ((wptr - rptr) & (bytes - 1)) / 32;
 }

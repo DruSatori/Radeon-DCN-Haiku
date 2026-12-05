@@ -1819,10 +1819,13 @@ gfx_ring_cases(void)
 	n = pm4_ib(p, 0x8004a08000ull, 5);
 	check(n == 4 && p[0] == 0xc0023f00 && p[1] == 0x04a08000 && p[2] == 0x80 && p[3] == 5,
 		"PM4 INDIRECT_BUFFER: 0xc0023f00, address, length 5 on VMID 0");
-	n = pm4_release_mem(p, 0x8004a03018ull, 1);
+	n = pm4_release_mem(p, 0x8004a03018ull, 1, false);
 	check(n == 8 && p[0] == 0xc0064900 && p[1] == 0x06603514 && p[2] == 0x20000000 && p[3] == 0x04a03018
 		&& p[5] == 1, "PM4 RELEASE_MEM: 0xc0064900, CACHE_FLUSH_AND_INV_TS_EVENT + GCR 0x06603514,"
 		" DATA_SEL 1 INT_SEL 0, seq");
+	n = pm4_release_mem(p, 0x8004a03018ull, 1, true);
+	check(n == 8 && p[1] == 0x06603514 && p[2] == 0x22000000 && p[5] == 1,
+		"PM4 RELEASE_MEM with the EOP interrupt: DATA_SEL 1 | INT_SEL 2 = 0x22000000");
 	bool pad = true;
 	for (uint32 w = 0; w < 512; w++) {
 		n = pm4_pad(p, w);
@@ -1850,6 +1853,8 @@ gfx_ring_cases(void)
 		"SDMA WRITE_LINEAR: header 2, address, COUNT(0), data (spec 12)");
 	n = sdma_fence(p, 0x8004a03040ull, 1);
 	check(n == 4 && p[0] == 0x00030005 && p[3] == 1, "SDMA FENCE: 0x00030005 (MTYPE UC), seq");
+	n = sdma_trap(p);
+	check(n == 2 && p[0] == 6 && p[1] == 0, "SDMA TRAP: header 6, INT_CONTEXT 0");
 	bool ib = true;
 	for (uint32 w = 0; w < 64; w++) {
 		n = sdma_ib(p, w, 0x8004a09000ull, 8);
@@ -1883,8 +1888,71 @@ gfx_ring_cases(void)
 		&& !gfx_gate_allows(GFX_GATE_HUB, CP_ME_CNTL) && gfx_gate_allows(GFX_GATE_RING, CP_ME_CNTL)
 		&& !gfx_gate_allows(GFX_GATE_RING, SDMA0_F32_CNTL) && gfx_gate_allows(GFX_GATE_SDMA, SDMA0_F32_CNTL)
 		&& !gfx_gate_allows(GFX_GATES, CP_ME_CNTL) && !gfx_gate_allows(-1, CP_ME_CNTL);
-	check(gc && total == 34 + 17 + 33 + 21, "gfx gates: 105 GC registers in four stage lists; display,"
-		" PSP, SMU and MMHUB registers and the other stages' registers refused");
+	gc &= gfx_gate_allows(GFX_GATE_RING, CP_INT_CNTL_RING0) && !gfx_gate_allows(GFX_GATE_IH, CP_INT_CNTL_RING0)
+		&& gfx_gate_allows(GFX_GATE_IH, IH_RB_CNTL) && !gfx_gate_allows(GFX_GATE_SDMA, IH_RB_CNTL)
+		&& !gfx_gate_allows(GFX_GATE_IH, IH_CHICKEN) && !gfx_gate_allows(GFX_GATE_IH, SDMA0_CNTL);
+	check(gc && total == 34 + 17 + 34 + 21 + 13, "gfx gates: 119 GC/OSSSYS registers in five stage"
+		" lists; display, PSP, SMU, MMHUB, IH_CHICKEN and the other stages' registers refused");
+	/* GATE_IH's SMN pair: the index only to the three NBIO IH registers, the data only behind them */
+	check(gfx_ih_nbio_allows(PCIE_INDEX2_REG, SMN_BIF_BX1_INTERRUPT_CNTL, 0)
+		&& gfx_ih_nbio_allows(PCIE_INDEX2_REG, SMN_BIF_BX1_INTERRUPT_CNTL2, 0)
+		&& gfx_ih_nbio_allows(PCIE_INDEX2_REG, SMN_GDC0_BIF_IH_DOORBELL_RANGE, 0)
+		&& !gfx_ih_nbio_allows(PCIE_INDEX2_REG, 0x3b10028, 0)
+		&& gfx_ih_nbio_allows(PCIE_DATA2_REG, 0x1234, SMN_BIF_BX1_INTERRUPT_CNTL2)
+		&& !gfx_ih_nbio_allows(PCIE_DATA2_REG, 0x1234, 0x3b10028)
+		&& !gfx_ih_nbio_allows(0x40, SMN_BIF_BX1_INTERRUPT_CNTL, SMN_BIF_BX1_INTERRUPT_CNTL)
+		&& gfx_ih_runtime_allows(IH_RB_RPTR) && gfx_ih_runtime_allows(IH_RB_CNTL)
+		&& !gfx_ih_runtime_allows(IH_RB_WPTR) && !gfx_ih_runtime_allows(IH_RB_BASE),
+		"GATE_IH: PCIE_INDEX2 only to the 3 NBIO IH SMN registers, PCIE_DATA2 only behind them;"
+		" run time: IH_RB_RPTR and IH_RB_CNTL only");
+}
+
+/*
+ * 3.2 IH v6 (gfx_ring.c): IH_RB_CNTL and the enable sequence (spec 6 item 5), the IV decoder
+ * (amdgpu_ih_decode_iv_helper), and the ring arithmetic: wptr parse with the overflow bit, the
+ * overflow resume point, and pending counts across the wrap.
+ */
+static void
+ih_cases(void)
+{
+	uint32 c = ih_rb_cntl(0x40610000, IH_RING_BYTES, true);
+	uint32 e = c | IH_RB_ENABLE;
+	check(c == 0xc0310120 && ih_rb_cntl(0x40610000, IH_RING_BYTES, false) == 0xc0110120
+		&& (e & ~IH_OVERFLOW_CLEAR) == 0x40310121 && (e | IH_OVERFLOW_CLEAR) == 0xc0310121
+		&& ((e & ~IH_OVERFLOW_CLEAR) | IH_ENABLE_INTR) == 0x40330121
+		&& ih_rb_cntl(0x40330121, IH_RING_BYTES, true) == 0xc0310120,
+		"IH_RB_CNTL 256 KiB from the reset value: 0xc0310120 (MSI) / 0xc0110120 (INTx); enable"
+		" 0x40310121, 0xc0310121, 0x40330121 (spec 6); an enabled value recomputes to the setup one");
+	const uint32 eop[8] = { 0x0000b514, 0x89abcdef, 0x80001234, 0x00050007, 1, 2, 3, 4 };
+	const uint32 trap[8] = { 0x8f2a310a, 0, 0x7fffffff, 0xffff, 0, 0, 0, 0xffffffff };
+	struct ih_entry a, b;
+	ih_decode(eop, &a);
+	ih_decode(trap, &b);
+	check(a.client == IH_CLIENT_GRBM_CP && a.src == IH_SRC_CP_EOP && a.ring == 0 && a.vmid == 0
+		&& !a.vmid_src && a.ts == 0x123489abcdefull && a.ts_src && a.pasid == 7 && a.node == 5
+		&& a.data[0] == 1 && a.data[3] == 4 && b.client == IH_CLIENT_GFX && b.src == IH_SRC_SDMA_TRAP
+		&& b.ring == 0x2a && b.vmid == 0xf && b.vmid_src && b.ts == 0xffff00000000ull && !b.ts_src
+		&& b.pasid == 0xffff && b.node == 0 && b.data[3] == 0xffffffff,
+		"IV decode: client/src/ring/vmid/vmid_src from dw0, 48-bit timestamp + src bit, pasid, node,"
+		" src_data[4]");
+	bool of;
+	uint32 w0 = ih_wptr(0x3ffe1, IH_RING_BYTES, &of);
+	bool of0 = of;
+	uint32 w1 = ih_wptr(0x40020, IH_RING_BYTES, &of);
+	bool of1 = of;
+	uint32 w2 = ih_wptr(0x80040, IH_RING_BYTES, &of);
+	check(w0 == 0x3ffe0 && of0 && w1 == 0x20 && !of1 && w2 == 0x40 && !of,
+		"IH wptr: RB_OVERFLOW (bit 0) split off; RB_LEFT_NONE / RB_MAY_OVERFLOW masked by the ring size");
+	check(ih_overflow_rptr(0x3ffe0, IH_RING_BYTES) == 0 && ih_overflow_rptr(0x100, IH_RING_BYTES) == 0x120,
+		"IH overflow: resume at wptr + 32, wrapping at 256 KiB");
+	check(ih_pending(0x3ffe0, 0x20, IH_RING_BYTES) == 2 && ih_pending(0x40, 0x40, IH_RING_BYTES) == 0
+		&& ih_pending(0x20, 0, IH_RING_BYTES) == IH_RING_BYTES / 32 - 1
+		&& ih_pending(0, 0x3ffe0, IH_RING_BYTES) == IH_RING_BYTES / 32 - 1,
+		"IH pending: across the wrap, empty, and a full ring (one slot short)");
+	const char* why;
+	check(gfx_layout[GFX_SLOT_IH_RING].off % 256 == 0 && gfx_layout[GFX_SLOT_IH_RING].size == IH_RING_BYTES
+		&& WB_IH_WPTR % 4 == 0 && WB_IH_WPTR + 4 <= WB_USED && gfx_layout_ok(0x197000, 4u << 20, &why),
+		"IH ring 256 KiB, base 256-byte aligned, wptr write-back slot in the write-back page");
 }
 
 int
@@ -1932,6 +2000,7 @@ main(int argc, char** argv)
 	cursor_plan_cases(dir);
 	gfx_cases(argc > 2 ? argv[2] : getenv("RDCN_FW_DIR"));
 	gfx_ring_cases();
+	ih_cases();
 	printf("host selftest: %s (%d failed, %d skipped)\n", sBad == 0 ? "PASS" : "FAIL", sBad,
 		sSkipped);
 	return sBad != 0;

@@ -132,13 +132,55 @@
 #define SDMA0_QUEUE0_RB_WPTR_POLL_ADDR_HI	0x04c48
 #define SDMA0_QUEUE0_RB_WPTR_POLL_ADDR_LO	0x04c4c
 #define SDMA0_QUEUE0_MINOR_PTR_UPDATE		0x04c54
+/* the EOP interrupt of gfx pipe 0 (gfx_v11_0_set_gfx_eop_interrupt_state): TIME_STAMP | GENERIC0 */
+#define CP_INT_CNTL_RING0			0x0c1a8
+#define CP_INT_STATUS_RING0			0x0c1b4
+#define CP_INT_EOP				(1u << 26 | 1u << 31)
+#define SDMA0_CNTL_TRAP_ENABLE			1u
+/* 3.2 IH 6.0.1 ring 0 (osssys_6_0_0_offset.h dword + OSSSYS segment 0x10a0, * 4; ih_v6_0.c) */
+#define IH_RB_CNTL				0x04480
+#define IH_RB_BASE				0x04484
+#define IH_RB_BASE_HI				0x04488
+#define IH_RB_RPTR				0x0448c
+#define IH_RB_WPTR				0x04490
+#define IH_RB_WPTR_ADDR_HI			0x04494
+#define IH_RB_WPTR_ADDR_LO			0x04498
+#define IH_DOORBELL_RPTR			0x0449c
+#define IH_RB_CNTL_RING1			0x044b0
+#define IH_CNTL2				0x04584
+#define IH_STATUS				0x04588
+#define IH_INT_FLOOD_CNTL			0x045d4
+#define IH_STORM_CLIENT_LIST_CNTL		0x045e8
+#define IH_MSI_STORM_CTRL			0x04644
+#define IH_CHICKEN				0x048b4	/* read only: PSP loading (ih_v6_0.c:337-345) */
+/* IH_RB_CNTL fields (osssys_6_0_0_sh_mask.h) */
+#define IH_RB_ENABLE		(1u << 0)
+#define IH_ENABLE_INTR		(1u << 17)
+#define IH_OVERFLOW_CLEAR	(1u << 31)
+/* nbio_v7_7_ih_control / ih_doorbell_range: SMN registers through BIF_BX0_PCIE_INDEX2/DATA2 (BAR5
+ * 0x38/0x3c, amdgpu_device_indirect_wreg); byte address (segment + dword) * 4, nbio_7_7_0_offset.h */
+#define PCIE_INDEX2_REG				0x00038
+#define PCIE_DATA2_REG				0x0003c
+#define SMN_BIF_BX1_INTERRUPT_CNTL		0x10123844u	/* (0x4040000 + 0x8e11) * 4 */
+#define SMN_BIF_BX1_INTERRUPT_CNTL2		0x10123848u
+#define SMN_GDC0_BIF_IH_DOORBELL_RANGE		0x01403bc8u	/* (0x10400 + 0x4f0af2) * 4 */
+/* IV client and source ids (soc15_ih_clientid.h, irqsrcs_gfx_11_0_0.h) of the two self-test sources */
+#define IH_CLIENT_GRBM_CP	0x14
+#define IH_SRC_CP_EOP		0xb5	/* GFX_11_0_0__SRCID__CP_EOP_INTERRUPT */
+#define IH_CLIENT_GFX		0x0a	/* SOC21_IH_CLIENTID_GFX: SDMA traps (sdma_v6_0.c:1298) */
+#define IH_SRC_SDMA_TRAP	0x31	/* GFX_11_0_0__SRCID__SDMA_TRAP */
 
-/* gate stages (host.h GATE_GC_HUB .. GATE_SDMA map to these) */
-enum { GFX_GATE_HUB, GFX_GATE_GC, GFX_GATE_RING, GFX_GATE_SDMA, GFX_GATES };
+/* gate stages (host.h GATE_GC_HUB .. GATE_IH map to these) */
+enum { GFX_GATE_HUB, GFX_GATE_GC, GFX_GATE_RING, GFX_GATE_SDMA, GFX_GATE_IH, GFX_GATES };
 /* the stage's allow-list holds this BAR5 byte offset (any value; every write is logged) */
 bool gfx_gate_allows(int stage, uint32 byteoff);
 /* the list itself (count in *n), for the self-test */
 const uint32* gfx_gate_list(int stage, uint32* n);
+/* GATE_IH's indirect NBIO writes: PCIE_INDEX2 only with one of the three SMN addresses, PCIE_DATA2
+ * only while PCIE_INDEX2 (index_now, read from the register) holds one of them */
+bool gfx_ih_nbio_allows(uint32 byteoff, uint32 v, uint32 index_now);
+/* the two registers the IH bottom half writes at run time (no gate stage: host_ih_wr32) */
+bool gfx_ih_runtime_allows(uint32 byteoff);
 
 /*
  * The GFX window (host.h GFX_CARVE_OFFSET): the firmware staging area of S2 first (it must stay
@@ -146,14 +188,16 @@ const uint32* gfx_gate_list(int stage, uint32* n);
  * fb_mc_base + GFX_CARVE_OFFSET + off; physical: the carve-out alias + the same offset.
  */
 enum { GFX_SLOT_FW, GFX_SLOT_PT, GFX_SLOT_SCRATCH, GFX_SLOT_DUMMY, GFX_SLOT_WB, GFX_SLOT_GFX_RING,
-	GFX_SLOT_SDMA_RING, GFX_SLOT_GFX_IB, GFX_SLOT_SDMA_IB, GFX_SLOT_CSB, GFX_SLOT_GFX_RING1, GFX_SLOT_GFX_MQD, GFX_SLOTS };
+	GFX_SLOT_SDMA_RING, GFX_SLOT_GFX_IB, GFX_SLOT_SDMA_IB, GFX_SLOT_CSB, GFX_SLOT_GFX_RING1, GFX_SLOT_GFX_MQD,
+	GFX_SLOT_IH_RING, GFX_SLOTS };
 struct gfx_slot {
 	const char* name;
 	uint32 off, size, align;
 };
 extern const struct gfx_slot gfx_layout[GFX_SLOTS];
-#define GFX_WIN_USED	0x20e000u	/* end of the last slot */
+#define GFX_WIN_USED	0x24e000u	/* end of the last slot */
 #define GFX_RING_BYTES	0x2000u		/* 8 KiB each, Linux's default (spec 5.5) */
+#define IH_RING_BYTES	0x40000u	/* 256 KiB, IH_RING_SIZE (amdgpu_ih.h:30) */
 /* write-back page slots (byte offsets in GFX_SLOT_WB; 8-byte aligned where 64-bit) */
 #define WB_GFX_RPTR	0x00
 #define WB_GFX_WPTR	0x08
@@ -166,7 +210,8 @@ extern const struct gfx_slot gfx_layout[GFX_SLOTS];
 #define WB_SDMA_FENCE	0x40
 #define WB_GFX1_RPTR	0x48	/* gfx ring 1 (pipe 1) */
 #define WB_GFX1_WPTR	0x50
-#define WB_USED		0x58
+#define WB_IH_WPTR	0x58	/* IH ring 0 wptr write-back (IH_RB_WPTR format) */
+#define WB_USED		0x60
 /* the layout fits a window of win bytes, every slot aligned and after the previous one, the
  * firmware (fw_total bytes) inside its slot, the write-back slots inside their page */
 bool gfx_layout_ok(uint32 fw_total, uint64 win, const char** why);
@@ -189,7 +234,8 @@ uint32 sdma_rb_cntl(uint32 old, uint32 bytes, bool wb, bool en);
 uint32 pm4_set_uconfig(uint32* p, uint32 reg_byte, uint32 v);	/* 3 */
 uint32 pm4_write_data(uint32* p, uint64 mc, uint32 v);		/* 5, DST_SEL 5 memory, WR_CONFIRM */
 uint32 pm4_ib(uint32* p, uint64 mc, uint32 len_dw);		/* 4, VMID 0 */
-uint32 pm4_release_mem(uint32* p, uint64 mc, uint32 seq);	/* 8, 32-bit data, no interrupt */
+/* 8, 32-bit data; intr: INT_SEL 2 (interrupt once the data is written), else INT_SEL 0 */
+uint32 pm4_release_mem(uint32* p, uint64 mc, uint32 seq, bool intr);
 /* the commit pad of the gfx ring (align_mask 0xff) after wptr dwords */
 uint32 pm4_pad(uint32* p, uint32 wptr);
 /* the GC 11 clear-state stream (gfx_v11_0_get_csb_buffer / cp_gfx_start): PREAMBLE begin,
@@ -201,9 +247,31 @@ uint32 pm4_clear_state(uint32* p);
 /* SDMA 6.0 (sdma_v6_0_0_pkt_open.h) */
 uint32 sdma_write_linear(uint32* p, uint64 mc, uint32 v);	/* 5 */
 uint32 sdma_fence(uint32* p, uint64 mc, uint32 seq);		/* 4, MTYPE UC */
+uint32 sdma_trap(uint32* p);					/* 2, INT_CONTEXT 0 */
 /* NOPs so the 6-dword INDIRECT ends on 8 dwords (wptr in dwords), then the packet */
 uint32 sdma_ib(uint32* p, uint32 wptr, uint64 mc, uint32 len_dw);
 /* the commit pad (align_mask 0xf, NOP 0) after wptr dwords */
 uint32 sdma_pad(uint32* p, uint32 wptr);
+
+/* IH v6 (ih_v6_0.c, amdgpu_ih.c) */
+/* IH_RB_CNTL of ring 0 from its value old (ih_v6_0_rb_cntl + RPTR_REARM = msi): MC_SPACE 4,
+ * WPTR_OVERFLOW_CLEAR and _ENABLE, RB_SIZE log2(bytes / 4), WPTR_WRITEBACK, MC_SNOOP, MC_RO 0,
+ * MC_VMID 0; ring and interrupt still off */
+uint32 ih_rb_cntl(uint32 old, uint32 bytes, bool msi);
+/* one 32-byte IV (amdgpu_ih_decode_iv_helper) */
+struct ih_entry {
+	uint8 client, src, ring, vmid, vmid_src, ts_src, node;
+	uint16 pasid;
+	uint64 ts;
+	uint32 data[4];
+};
+void ih_decode(const uint32 dw[8], struct ih_entry* e);
+/* a write-back or IH_RB_WPTR value: the byte offset in a ring of bytes, *overflow its RB_OVERFLOW
+ * bit (bit 0) */
+uint32 ih_wptr(uint32 v, uint32 bytes, bool* overflow);
+/* the rptr to resume from after an overflow at wptr (the oldest entry not overwritten) */
+uint32 ih_overflow_rptr(uint32 wptr, uint32 bytes);
+/* entries between rptr and wptr (bytes, wrapping) */
+uint32 ih_pending(uint32 rptr, uint32 wptr, uint32 bytes);
 
 #endif	/* RDCN_GFX_RING_H */

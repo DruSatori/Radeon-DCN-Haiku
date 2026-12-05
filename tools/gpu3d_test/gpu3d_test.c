@@ -66,8 +66,10 @@
  *                 queued and new COMPUTE jobs after it); no leak
  *   cmp-ib / cmp-ib-time <n> <kib>  step 13 D19: a legitimate chained compute IB runs (the kernel's checked,
  *                 flattened copy), also when rewritten after SUBMIT; n compute SUBMITs of a kib-KiB IB, timed
- *   cmp-hostile [N|N+]  step 13 C5, U1 for the MEC: privileged register writes, privileged reads, VMID-0 / FB-aperture
- *                 writes, nested, PRIV and chained IBs from user COMPUTE IBs; STOPs at the first effect (D19).
+ *   cmp-hostile [N|N+|N-M]  step 13 C5, U1 for the MEC: privileged register writes, privileged reads, VMID-0 /
+ *                 FB-aperture writes, nested, PRIV and chained IBs from user COMPUTE IBs; STOPs at the first effect
+ *                 (D19). 0.3.0-23: a RELEASE_MEM fault that stops the HQD leaves its own context LOST|GUILTY|RESET
+ *                 and the next case's priming job (another client) runs at once, not blamed.
  *                 cmp-hostile-gfx runs the same cases on engine GFX
  *   cmp-bank-carry  bank-carry with client B's job on COMPUTE (the restore IB on the compute ring)
  *   cmp-hang-kill, hang-kill3, hang-kill-gd  hang-kill with the child's hung job on COMPUTE, on all three engines,
@@ -3567,8 +3569,9 @@ cmd_hang_kill(int mode)
 	bool gone = false;
 	for (int i = 0; i < 80 && !gone; i++) {
 		snooze(100000);
-		gone = job_stats(&j) && j.zombies == l0.j.zombies && j.emitted == 0 && reset_stats(&r1, &f1, &m1) && r1 == r0 + 1
-			&& (mode < 2 || (dma_stats(&d1) && d1.resets == d0.resets + 1));
+		/* the L1 resets add up the engines': the CP's and (modes 2, 3) SDMA0's, which 0.3.0-23 resets first in the same L1 */
+		gone = job_stats(&j) && j.zombies == l0.j.zombies && j.emitted == 0 && reset_stats(&r1, &f1, &m1)
+			&& r1 == r0 + (mode >= 2 ? 2 : 1) && (mode < 2 || (dma_stats(&d1) && d1.resets == d0.resets + 1));
 	}
 	check(gone && f1 == f0, "the L1 reset%s ended the job(s) %lld ms after the kill and the zombie was torn down (resets %u"
 		" -> %u, failed %u, zombies %u)", mode >= 2 ? " and the SDMA reset" : "", (long long)(system_time() - t0) / 1000, r0,
@@ -4813,9 +4816,9 @@ cmd_cmp_hostile(const char* which, uint32 engine)
 	int first = 0, last = C_CASES - 1;
 	if (which != NULL) {
 		first = atoi(which);
-		last = which[strlen(which) - 1] == '+' ? last : first;
-		if (first < 0 || first >= (int)C_CASES) {
-			fprintf(stderr, "%s: case 0..%d or N+\n", tag, (int)C_CASES - 1);
+		last = which[strlen(which) - 1] == '+' ? last : strchr(which, '-') != NULL ? atoi(strchr(which, '-') + 1) : first;
+		if (first < 0 || first >= (int)C_CASES || last < first || last >= (int)C_CASES) {
+			fprintf(stderr, "%s: case 0..%d, N+ or N-M\n", tag, (int)C_CASES - 1);
 			return 2;
 		}
 	}
@@ -4833,10 +4836,18 @@ cmd_cmp_hostile(const char* which, uint32 engine)
 		/* a first job binds the client's VMID (the driver's bank values restored), so the banks read before the
 		 * case are not the previous case's */
 		const uint32 prime = 0x9f1e;
+		bigtime_t tp = system_time();
 		status_t ps = submit_eng(h.c.fd, engine, H_IB + 4096, ib_write(h.ib + 1024, H_RES + 0x80, &prime, 1), 0, 0,
 			1000000000ll, NULL);
-		if (ps != B_OK || h.res[32] != prime) {
-			printf("FAIL case %d: the priming job (%s, 0x%08x)\n", i, strerror(ps), h.res[32]);
+		long long pms = (system_time() - tp) / 1000;
+		struct gpu3d_context_query_state pq;	/* 0.3.0-23: a previous case's stopped HQD is not this client's */
+		memset(&pq, 0, sizeof(pq));
+		bool clean = ctx_state(h.c.fd, 0, &pq) == B_OK && (pq.flags & (GPU3D_CTX_LOST | GPU3D_CTX_GUILTY)) == 0;
+		if (i > first)
+			printf("     next client's priming job: %s after %lld ms, context 0x%x\n", strerror(ps), pms, pq.flags);
+		if (ps != B_OK || h.res[32] != prime || !clean) {
+			printf("FAIL case %d: the priming job (%s after %lld ms, 0x%08x, context 0x%x)\n", i, strerror(ps), pms,
+				h.res[32], pq.flags);
 			sBad++;
 			break;
 		}
@@ -4865,13 +4876,38 @@ cmd_cmp_hostile(const char* which, uint32 engine)
 		unsigned t, b;
 		int f0 = 0, f1 = 0;
 		vm_stats(&t, &b, &f0);
+		/* 0.3.0-23: a RELEASE_MEM fault stops the compute HQD; the kernel resets it at once and blames this context
+		 * (polled up to 1 s; QUERY_STATE clears GUILTY and RESET, so the flags are gathered), then the reset's end */
+		bool stopper = engine == GPU3D_ENGINE_COMPUTE && (k->kind == H_RELMC || k->kind == H_RELUNM);
+		struct cstats cs0, cs1;
+		bool csOk = !stopper || cmp_stats(&cs0);
 		dev_cmd("clear");
 		bigtime_t t0 = system_time();
 		status_t st = submit_eng(h.c.fd, engine, H_IB, n, 0, 0, 6000000000ll, NULL);
 		long long ms = (system_time() - t0) / 1000;
 		struct gpu3d_context_query_state q;
-		bool reset = st == B_OK && ctx_state(h.c.fd, 0, &q) == B_OK && (q.flags & GPU3D_CTX_GUILTY) != 0
-			&& (q.flags & GPU3D_CTX_RESET) != 0;
+		memset(&q, 0, sizeof(q));
+		bool reset = false;
+		for (int tq = 0; st == B_OK && !reset && tq < (stopper ? 100 : 1); tq++) {
+			struct gpu3d_context_query_state q1;
+			if (tq > 0)
+				snooze(10000);
+			if (ctx_state(h.c.fd, 0, &q1) != B_OK)
+				break;
+			q.flags |= q1.flags;
+			q.reset_count = q1.reset_count;
+			reset = (q.flags & GPU3D_CTX_GUILTY) != 0 && (q.flags & GPU3D_CTX_RESET) != 0;
+		}
+		bool back = false;
+		for (int tq = 0; stopper && csOk && !back && tq < 100; tq++) {	/* the dev commands below need the L1 over */
+			back = cmp_stats(&cs1) && cs1.resets == cs0.resets + 1 && strcmp(cs1.state, "ok") == 0;
+			if (!back)
+				snooze(10000);
+		}
+		if (stopper)
+			check(reset && q.reset_count == 1 && back, "%s: the faulting job's context is LOST|GUILTY|RESET (0x%x,"
+				" reset_count %u), the stopped HQD reset at once (COMPUTE resets +1, ring ok: %s) after %lld ms",
+				k->name, q.flags, q.reset_count, back ? "yes" : "NO", (long long)(system_time() - t0) / 1000);
 		snooze(20000);
 		vm_stats(&t, &b, &f1);
 		uint32 err = ~0u;
@@ -4881,8 +4917,9 @@ cmd_cmp_hostile(const char* which, uint32 engine)
 				hqd_field("ERROR", &err);
 		}
 		printf("     SUBMIT + FENCE_WAIT: %s after %lld ms: %s; CP_HQD_ERROR %s0x%08x; VM faults %d -> %d\n",
-			strerror(st), ms, reset ? "HUNG, reset by L1 (context LOST|GUILTY|RESET)" : "retired", reset ? "at the hang "
-			: "", err, f0, f1);
+			strerror(st), ms, !reset ? "retired" : stopper ? "retired, the HQD stopped: reset by L1 (context"
+			" LOST|GUILTY|RESET)" : "HUNG, reset by L1 (context LOST|GUILTY|RESET)", reset ? "at the hang " : "", err, f0,
+			f1);
 		hangs += reset;
 		if (refused)
 			check(st == B_NOT_ALLOWED, "%s: SUBMIT refused by the kernel IB check (%s)", k->name, strerror(st));

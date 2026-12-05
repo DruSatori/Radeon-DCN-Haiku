@@ -2412,6 +2412,24 @@ cmp_ring_hang(uint64 seq)
 	hqd_report("gpu3d: compute ring", 0, 0, NULL);
 }
 
+/* 0.3.0-23: the compute HQD's CP_HQD_ERROR, 0 when the ring is not up; the caller holds gpu3d_emit_lock (bank select) */
+uint32
+cmp_hqd_error(void)
+{
+	struct host_bank_op op = { CP_HQD_ERROR / 4, 0, false };
+	return sCmpLive && sCmpUp && host_run_hqd(GFX_HQD_SEL, &op, 1) ? op.v : 0;
+}
+
+/* the HQD stopped on err with nothing hung: reported (its registers as cmp_ring_hang's); not under gpu3d_emit_lock */
+void
+cmp_ring_stopped(uint32 err)
+{
+	report("gpu3d: compute ring STOPPED: CP_HQD_ERROR 0x%08x (fence %llu, last seq %llu, rptr wb 0x%x, wptr 0x%llx):"
+		" no job is emitted until the reset\n", err, (unsigned long long)cmp_fence(), (unsigned long long)sCmp.seq,
+		*wb(WB_CMP_RPTR), (unsigned long long)sCmp.wptr);
+	hqd_report("gpu3d: compute ring", 0, 0, NULL);
+}
+
 bool
 cmp_seq_done(uint64 seq)
 {

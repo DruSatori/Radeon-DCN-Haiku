@@ -226,6 +226,9 @@ status_t cmp_vmjob(const struct gpu3d_vmjob* j, void* arg, uint64* seq);
 status_t cmp_kjob(uint32 v, void* arg, uint64* seq);
 uint32 cmp_scratch(void);
 void cmp_ring_hang(uint64 seq);
+/* 0.3.0-23: CP_HQD_ERROR of the compute HQD (0: none, or not up; under gpu3d_emit_lock), and the stop's report */
+uint32 cmp_hqd_error(void);
+void cmp_ring_stopped(uint32 err);
 bool cmp_seq_done(uint64 seq);
 bool cmp_live(void);
 /* step 6: GCVM_L2_PROTECTION_FAULT_STATUS (the dummy read first) and, when it is not 0, the fault

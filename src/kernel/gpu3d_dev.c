@@ -56,6 +56,10 @@
  * other ring's VMIDs. Its hang is recovered by the whole-CP L1 (gfx_reset, D20): a hang on gfx ring 0 or on the
  * compute ring loses the emitted jobs of both (contexts GUILTY / INNOCENT as for one ring), and the reset loads the
  * compute HQD again; if only the compute ring fails to come back, engine COMPUTE is dead, gfx goes on.
+ * 0.3.0-23: a compute HQD stopped by a faulting write (CP_HQD_ERROR, its job retired) is found before the next compute
+ * emission and recovered by the same L1 at once, the context of the job it stopped in or after GUILTY (cmp_stopped,
+ * hang_check); the gfx ring does not stop on such a fault (haiku780: cmp-hostile-gfx 9, 10). A CP reset while SDMA0
+ * has a job in flight resets SDMA0 first and loses its emitted jobs too (sDmaInCp).
  *
  * Other gpu3d opcodes are B_NO_INIT before CLIENT_INIT and B_UNSUPPORTED after it, anything else is
  * B_DEV_INVALID_IOCTL. ioctl rule (spec 3.1): length == sizeof the struct, one copy in, validation of
@@ -268,6 +272,14 @@ struct eng {
 	uint32 ret_irq, ret_poll;	/* step 13 C3: its SUBMIT jobs retired on the IV / by the 1 ms poll */
 };
 static struct eng sEng[E_N];
+/* 0.3.0-23: a user compute IB's faulting write (RELEASE_MEM to an unmapped VA or an FB MC address) retires its job
+ * but leaves the HQD stopped (CP_HQD_ERROR 0x80000, TC_UTCL1_ERROR): the next compute job would hang and take the
+ * blame. CP_HQD_ERROR is read again once compute SUBMIT jobs retired (sCmpRet; the last one's client and context) or
+ * a VM fault came since the last read, before the next compute emission; an error is an L1 that blames the unfinished
+ * head job when it holds the last faulting VMID (sFaultVmid, sLock; a COPY_DATA / DMA_DATA fault stops the HQD inside
+ * its job), else the last retired one (hang_check). sCmpSeen, sCmpErr: the scheduler's, under sEmitLock */
+static int32 sCmpRet, sCmpSeen;
+static uint32 sCmpLastId, sCmpLastCx, sCmpErr, sFaultVmid;
 static uint32 sVmGen[16];		/* bumped at every bind of VMID v */
 static struct client *sZombies, *sReap;
 static uint32 sJobsDone, sJobsCancelled;
@@ -1453,6 +1465,7 @@ gpu3d_vm_fault(uint32 vmid, uint64 addr, uint32 status, bool write, bool iv)
 	if (sLock >= 0) {
 		lock();
 		struct client* c = vmid >= 1 && vmid <= 15 ? sVmids.owner[vmid] : NULL;
+		sFaultVmid = vmid;
 		if (c != NULL) {
 			for (uint32 i = 0; i < MAX_CONTEXTS; i++) {	/* spec 6.3: one VM, every context of it */
 				c->cx[i].flags |= GPU3D_CTX_LOST | GPU3D_CTX_GUILTY | GPU3D_CTX_PAGE_FAULT;
@@ -1731,6 +1744,32 @@ vm_prep(struct client* c, int e, bool* bind, bool* pt, bool* flush, uint64* tlb)
 	return v;
 }
 
+static struct client* find_client(uint32 id);
+
+/* sLock: SUBMIT job j retired; on the compute ring it is the one a stopped HQD blames (not a job the reset ended) */
+static void
+cmp_retired(const struct job* j)
+{
+	if (j->e != E_CMP || j->lost)
+		return;
+	sCmpLastId = j->c->id;
+	sCmpLastCx = (uint32)(j->x - j->c->cx);
+	atomic_add(&sCmpRet, 1);
+}
+
+/* sEmitLock: the compute HQD stopped on an error (CP_HQD_ERROR, read again only after a compute retire or a VM fault);
+ * it stays stopped until a CP reset */
+static bool
+cmp_stopped(void)
+{
+	int32 now = atomic_get(&sCmpRet) + atomic_get(&sVmFaults);
+	if (sCmpErr == 0 && now != sCmpSeen) {
+		sCmpSeen = now;
+		sCmpErr = cmp_hqd_error();
+	}
+	return sCmpErr != 0;
+}
+
 /*
  * The scheduler: one ready job of engine e onto its ring (false: none, no VMID, or no room yet). The job
  * moves to the engine's emitted list before the kick (its fence IV may be handled before this thread runs
@@ -1743,8 +1782,9 @@ emit_one(int e)
 {
 	struct eng* g = &sEng[e];
 	acquire_sem(sEmitLock);
+	bool was = sCmpErr != 0, stopped = e == E_CMP && cmp_stopped();	/* never into a stopped HQD */
 	lock();
-	struct job* j = g->hung || g->dead || sEng[E_GFX].dead ? NULL : pick(e);
+	struct job* j = g->hung || g->dead || sEng[E_GFX].dead || stopped ? NULL : pick(e);
 	if (j != NULL && j->blob != NULL && j->sh_first < 0 && !sh_get(j->c, j))
 		j = NULL;	/* its shadow pages come back as the client's jobs retire */
 	struct client* c = j != NULL ? j->c : NULL;
@@ -1775,6 +1815,8 @@ emit_one(int e)
 	if (j == NULL) {
 		unlock();
 		release_sem(sEmitLock);
+		if (stopped && !was)
+			sched_wake();	/* hang_check resets it now */
 		return false;
 	}
 	j->x->qhead[e] = j->next;
@@ -1815,6 +1857,7 @@ emit_one(int e)
 		if (flush)
 			c->flushed[e] = tlb;
 		if (j->early) {	/* its retire came first and left it to this thread */
+			cmp_retired(j);
 			job_end(j, true);
 			done = j;
 		}
@@ -1848,12 +1891,15 @@ emit_one(int e)
 	return st == B_OK;
 }
 
+/* 0.3.0-23: this CP reset takes SDMA0 too, reset first: it had a job in flight (sLock; hang_check only) */
+static bool sDmaInCp;
+
 /* step 13 (D20): ring k goes down with ring e's reset: gfx_reset resets the whole CP, gfx ring 0 and the compute
- * ring together; sdma_reset only SDMA0 */
+ * ring together (and SDMA0 when sDmaInCp); sdma_reset only SDMA0 */
 static bool
 same_reset(int e, int k)
 {
-	return e == k || (e != E_DMA && k != E_DMA);
+	return e == k || (e != E_DMA && (k != E_DMA || sDmaInCp));
 }
 
 /* sLock: job x (on ring k) is not its context's first emitted job on the rings reset with e (counted once) */
@@ -1877,7 +1923,8 @@ ctx_seen(int e, int k, const struct job* x)
  * the emitted jobs' VMIDs are stuck. L1: gfx_reset (gfx ring 0 and, step 13 D20, the compute ring: the whole CP)
  * or (step 10) sdma_reset under sEmitLock; on success every emitted job of those rings has ended through
  * gpu3d_kjob_done (points signalled, zombies queued for teardown), each ring writes every VMID's PT base and
- * flushes again before its next job there, and the queued jobs run. SDMA and the CP rings do not touch each other.
+ * flushes again before its next job there, and the queued jobs run. An SDMA reset does not touch the CP rings; a CP
+ * reset takes SDMA0 too when it has a job in flight (0.3.0-23, sDmaInCp: SDMA0 reset first).
  * A compute ring that does not come back from a passed CP reset is dead alone (engine COMPUTE B_NOT_ALLOWED, its
  * queued jobs cancelled). L3 (the reset failed): the engine is dead, its queued jobs cancelled (the CP: 3D is
  * dead, every engine's), the emitted jobs, their VMIDs and clients stay as the quarantine left them (a leak until
@@ -1888,30 +1935,58 @@ hang_check(int e)
 {
 	struct eng* g = &sEng[e];
 	struct job* cancelled = NULL;
+	if (e == E_CMP && cmp_live()) {	/* 0.3.0-23: a stopped HQD is recovered now, not by the next job's timeout */
+		acquire_sem(sEmitLock);
+		cmp_stopped();
+		release_sem(sEmitLock);
+	}
 	lock();
 	struct job* h = g->emit;
-	bool hung = h != NULL && !g->hung && !g->dead && h->seq != 0 && system_time() - g->oldest > JOB_TIMEOUT
-		&& !eng_seq_done(e, h->seq);
-	uint32 id = 0, vmid = 0, emitted = 0, ctxs = 0, ncan = sJobsCancelled;
+	bool stop = e == E_CMP && sCmpErr != 0 && !g->hung && !g->dead;
+	bool hung = stop || (h != NULL && !g->hung && !g->dead && h->seq != 0 && system_time() - g->oldest > JOB_TIMEOUT
+		&& !eng_seq_done(e, h->seq));
+	uint32 id = 0, vmid = 0, emitted = 0, ctxs = 0, ncan = sJobsCancelled, err = sCmpErr;
 	uint64 num = 0;
+	bool blamed = false, inHead = false;
 	if (hung) {
-		g->hung_seq = h->seq;
-		g->timeouts++;
-		id = h->c->id;
-		vmid = h->vmid;
-		num = h->num;
-		h->x->flags |= GPU3D_CTX_LOST | GPU3D_CTX_GUILTY;
+		struct g3ctx* gx = NULL;	/* the guilty context: the hung job's, or (stop) the one the HQD stopped in or after */
+		if (stop) {
+			inHead = h != NULL && !eng_seq_done(e, h->seq) && (h->vmid == sFaultVmid || sCmpLastId == 0);
+			struct client* lc = inHead ? h->c : sCmpLastId != 0 ? find_client(sCmpLastId) : NULL;
+			gx = inHead ? h->x : lc != NULL ? &lc->cx[sCmpLastCx] : NULL;
+			id = inHead ? h->c->id : sCmpLastId;
+			sFaultVmid = 0;
+		} else {
+			g->hung_seq = h->seq;
+			g->timeouts++;
+			id = h->c->id;
+			vmid = h->vmid;
+			num = h->num;
+			gx = h->x;
+		}
+		/* 0.3.0-23: a CP|GFX soft reset under an SDMA0 job in flight (a read outstanding) left SDMA0 wedged: its own
+		 * soft reset after that did not take (haiku780 hang-kill-gd: no TH0_RESET, IDLE 0, its ring fetch never came
+		 * back; SDMA0_FREEZE is not writable here). So that job's ring goes down with the CP reset, reset first. */
+		sDmaInCp = false;
+		for (struct job* x = e != E_DMA && !sEng[E_DMA].dead ? sEng[E_DMA].emit : NULL; x != NULL; x = x->next)
+			sDmaInCp |= !eng_seq_done(E_DMA, x->seq);
+		if ((blamed = gx != NULL)) {
+			gx->flags |= GPU3D_CTX_LOST | GPU3D_CTX_GUILTY | GPU3D_CTX_RESET;
+			gx->reset_count++;
+			ctxs++;
+		}
 		for (int k = 0; k < E_N; k++) {
 			if (!same_reset(e, k))
 				continue;
 			sEng[k].hung = true;	/* the other CP ring too: no emission until the reset */
 			for (struct job* x = sEng[k].emit; x != NULL; x = x->next) {
-				if (x->x != h->x)
+				if (x->x != gx) {
 					x->x->flags |= GPU3D_CTX_LOST | GPU3D_CTX_INNOCENT;
-				if (!ctx_seen(e, k, x)) {	/* the context's first emitted job: counted once */
-					x->x->flags |= GPU3D_CTX_RESET;
-					x->x->reset_count++;
-					ctxs++;
+					if (!ctx_seen(e, k, x)) {	/* the context's first emitted job: counted once */
+						x->x->flags |= GPU3D_CTX_RESET;
+						x->x->reset_count++;
+						ctxs++;
+					}
 				}
 				x->lost = true;
 				if (x->vmid != 0)
@@ -1930,19 +2005,33 @@ hang_check(int e)
 	uint32 stuck = sVmids.stuck;
 	unlock();
 	if (hung) {
-		if (e == E_DMA)
+		if (stop)
+			cmp_ring_stopped(err);
+		else if (e == E_DMA)
 			sdma_ring_hang(seq);
 		else if (e == E_CMP)
 			cmp_ring_hang(seq);
 		else
 			gfx_ring_hang(seq);
-		report("gpu3d: %s: client %u job %llu (seq %llu, VMID %u) TIMED OUT (2 s): context LOST|GUILTY; %u emitted"
-			" job(s) lost, %u context(s) RESET (VMIDs 0x%04x stuck until the reset), %u queued job(s) of lost"
-			" contexts cancelled; L1 %s soft reset\n", kEngName[e], id, (unsigned long long)num,
-			(unsigned long long)seq, vmid, emitted, ctxs, stuck, ncan, e == E_DMA ? "SDMA0" : "CP");
+		if (stop)
+			report("gpu3d: %s: the HQD stopped (CP_HQD_ERROR 0x%08x) %s client %u's job: its context LOST|GUILTY%s;"
+				" %u emitted job(s) lost, %u context(s) RESET (VMIDs 0x%04x stuck until the reset), %u queued job(s) of"
+				" lost contexts cancelled; L1 CP soft reset\n", kEngName[e], err, inHead ? "in (its VMID faulted)"
+				: "after the retire of", id, blamed ? "" : " (no live context to blame)", emitted, ctxs, stuck, ncan);
+		else
+			report("gpu3d: %s: client %u job %llu (seq %llu, VMID %u) TIMED OUT (2 s): context LOST|GUILTY; %u emitted"
+				" job(s) lost, %u context(s) RESET (VMIDs 0x%04x stuck until the reset), %u queued job(s) of lost"
+				" contexts cancelled; L1 %s soft reset\n", kEngName[e], id, (unsigned long long)num,
+				(unsigned long long)seq, vmid, emitted, ctxs, stuck, ncan, e == E_DMA ? "SDMA0" : "CP");
 		acquire_sem(sEmitLock);
-		bool cmp = cmp_live();
+		bool cmp = cmp_live(), withDma = sDmaInCp;
+		if (withDma)
+			report("gpu3d: %s: SDMA0 queue 0 has a job in flight: its emitted jobs go with the CP reset, SDMA0 reset"
+				" first\n", kEngName[e]);
+		bool dmaOk = withDma && sdma_reset();	/* idle before the CP reset */
 		bool ok = e == E_DMA ? sdma_reset() : gfx_reset();
+		if (e != E_DMA)
+			sCmpErr = 0;	/* the CP reset loaded the HQD again (or the CP is dead) */
 		lock();
 		uint32 left = 0, queued = 0, zombies = 0;
 		for (int k = 0; k < E_N; k++)
@@ -1950,30 +2039,35 @@ hang_check(int e)
 				left += sEng[k].emitted;
 				queued += sEng[k].queued;
 			}
-		bool dead3d = !ok && e != E_DMA, cmpDead = ok && e != E_DMA && cmp && !cmp_live();
-		if (ok) {
+		bool dead3d = !ok && e != E_DMA, cmpDead = ok && e != E_DMA && cmp && !cmp_live(), dmaDead = withDma && !dmaOk;
+		if (ok)
 			g->resets++;
-			for (int k = 0; k < E_N; k++)
-				if (same_reset(e, k)) {
-					memset(sEng[k].gen, 0, sizeof(sEng[k].gen));	/* every VMID's PT base again on this ring */
-					sEng[k].stuck = 0;
-					sEng[k].hung = false;
-				}
-			sVmids.stuck = stuck_all();
-		} else {
+		else {
 			g->dead = true;
 			g->reset_fails++;
 		}
+		if (withDma) {
+			sEng[E_DMA].resets += dmaOk;
+			sEng[E_DMA].reset_fails += dmaDead;
+			sEng[E_DMA].dead |= dmaDead;
+		}
+		for (int k = 0; k < E_N; k++)
+			if (same_reset(e, k) && (k == E_DMA && withDma ? dmaOk : ok)) {
+				memset(sEng[k].gen, 0, sizeof(sEng[k].gen));	/* every VMID's PT base again on this ring */
+				sEng[k].stuck = 0;
+				sEng[k].hung = false;
+			}
+		sVmids.stuck = stuck_all();
 		if (cmpDead)
 			sEng[E_CMP].dead = true;
 		if (dead3d)
 			sEng[E_GFX].dead = true;	/* the CP reset failed: 3D is dead, whichever CP ring hung */
 		int dq = !ok ? e : cmpDead ? E_CMP : -1;	/* the dead engine whose queues go */
-		for (struct client* c = sClientList; dq >= 0 && c != NULL; c = c->next)
+		for (struct client* c = sClientList; (dq >= 0 || dmaDead) && c != NULL; c = c->next)
 			for (uint32 i = 0; i < MAX_CONTEXTS; i++) {
 				bool any = false;
 				for (int k = 0; k < E_N; k++)
-					any |= c->cx[i].qhead[k] != NULL && (k == dq || dead3d);
+					any |= c->cx[i].qhead[k] != NULL && (k == dq || dead3d || (k == E_DMA && dmaDead));
 				if (any) {
 					c->cx[i].flags |= GPU3D_CTX_LOST | GPU3D_CTX_INNOCENT;
 					cancel_queue(&c->cx[i], E_N, &cancelled);	/* a lost context runs nothing more */
@@ -1981,12 +2075,17 @@ hang_check(int e)
 			}
 		for (struct client* z = sZombies; z != NULL; z = z->next)
 			zombies++;
+		sDmaInCp = false;
 		unlock();
 		release_sem(sEmitLock);
+		if (dmaDead)
+			report("gpu3d: SDMA0 queue 0: its reset before the CP reset FAILED: engine DMA is DEAD (SUBMIT on DMA"
+				" B_NOT_ALLOWED until reboot), every queued DMA job cancelled\n");
 		if (ok)
-			report("gpu3d: %s: L1 reset %u done: emitted jobs left %u, queued %u (they run now), zombies %u%s\n",
+			report("gpu3d: %s: L1 reset %u done: emitted jobs left %u, queued %u (they run now), zombies %u%s%s\n",
 				kEngName[e], g->resets, left, queued, zombies, cmpDead ? "; the compute ring did not come back:"
-				" engine COMPUTE is DEAD (SUBMIT on COMPUTE B_NOT_ALLOWED until reboot), its queued jobs cancelled" : "");
+				" engine COMPUTE is DEAD (SUBMIT on COMPUTE B_NOT_ALLOWED until reboot), its queued jobs cancelled" : "",
+				dmaOk ? "; SDMA0 queue 0 reset with it" : "");
 		else if (e == E_DMA)
 			report("gpu3d: SDMA0 queue 0: L1 reset FAILED: engine DMA is DEAD (SUBMIT on DMA B_NOT_ALLOWED until"
 				" reboot; gfx and the display are not touched); %u emitted job(s) stay quarantined, every queued DMA"
@@ -2461,6 +2560,7 @@ gpu3d_kjob_done(void* arg, bool irq)
 			unlock();
 			return;	/* the unload's retire-all: it may still run, so it keeps everything (a leak) */
 		}
+		cmp_retired(j->job);
 		job_end(j->job, !j->job->lost);	/* lost: reached by the reset's fence, never ran to its end */
 		if (irq)
 			sRetIrq++;

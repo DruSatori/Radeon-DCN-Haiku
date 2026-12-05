@@ -10,7 +10,7 @@ submit* and hang* also write the dev commands gpu3d, gpu3d-fence, gpu3d-bo, gpu3
                | hang-matrix <n> | hang-kill | bank-carry | ctx | wait-idle | cap-map | handles
                | dma | dma-xeng <n> | dma-neg | dma-hang <n> | dma-inject | dma-hostile [N|N+] [node]
                | cmp | cmp-xeng <n> | cmp-hang <n>   (step 13: need the driver setting gpu3d_user_compute true)
-               | cmp-hostile [N|N+] | cmp-hostile-gfx [N|N+] | cmp-bank-carry | cmp-hang-kill | hang-kill3
+               | cmp-hostile [N|N+|N-M] | cmp-hostile-gfx [N|N+|N-M] | cmp-bank-carry | cmp-hang-kill | hang-kill3
                | hang-kill-gd | cmp-inject   (step 13 C5)
                | cmp-ib | cmp-ib-time <n> <kib>   (step 13 D19, driver 0.3.0-22: a nested + chained compute IB
                runs from the kernel's checked copy; the check's SUBMIT cost)

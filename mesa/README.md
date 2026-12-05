@@ -10,7 +10,7 @@ This directory is the source of truth; a Mesa tree is always rebuilt from it wit
 | `PINS` | Mesa version, tarball URL and sha256; the RenkuOSPorts commit whose patches 6 and 7 stage B carries (patches 0001/0002) |
 | `files/` | new files, at their paths in the Mesa tree |
 | `files/src/amd/common/haiku/` | the `ac_drm_*` backend over `/dev/gpu/radeon_dcn_*` (`ac_haiku_*.c`, `gpu3d_client.[ch]`), the `amdgpu.h`, `xf86drm.h` and `sys/ioccom.h` stand-ins, `meson.build` |
-| `files/src/amd/common/haiku/tests/` | `ac_info_probe` (stage A exit test, plan section 5), `radv_icd_smoke`, `radv_submit_test`, `radv_draw_test`, `radv_present_test` (stage B) |
+| `files/src/amd/common/haiku/tests/` | `ac_info_probe` (stage A exit test, plan section 5), `radv_icd_smoke`, `radv_submit_test`, `radv_draw_test`, `radv_present_test` (stage B), `radv_compute_test` (step 13 C6) |
 | `patches/` | `git format-patch` series of changes to existing Mesa files, applied in order |
 | `apply.sh` | tarball + `patches/` + `files/` + `../include/gpu3d*.h` -> a git tree |
 | `make_patchset.sh` | the same tree as one `mesa-<version>.patchset` (HaikuPorts / RenkuOSPorts form) |
@@ -37,6 +37,7 @@ build/src/amd/common/haiku/tests/radv_icd_smoke build/src/amd/vulkan/libvulkan_r
 build/src/amd/common/haiku/tests/radv_submit_test [device]   # needs vulkan_loader_devel and the ICD json below
 build/src/amd/common/haiku/tests/radv_draw_test [iterations] [ppm]  # stage B3: pixel-exact triangle, offscreen
 build/src/amd/common/haiku/tests/radv_present_test 60 fifo build/src/amd/vulkan/libvulkan_radeon.so
+build/src/amd/common/haiku/tests/radv_compute_test [loop <s> | submit <k>]  # step 13 C6: the compute queue family
 ```
 
 `ac_info_probe` needs the radeon_dcn driver with `gfx_bringup true`; it exits 0 when every check passed.
@@ -52,6 +53,13 @@ an empty submit and the idle waits are checked on the CPU. `radv_buffer_meta_pat
 ICD, since Haiku's own loader does not know `VK_RENKU_surface`. The WSI blit runs on SDMA (radeon_dcn 0.3.0-17 or
 later; earlier drivers hung SDMA on the high-VA IB, `RADV_DEBUG=nodma` kept it on GFX). Every 10 s it prints the team's
 CPU per frame and area count (stage B5: a 10-minute run with no growth in either).
+`radv_compute_test` (step 13 C6, needs the driver setting `gpu3d_user_compute true`) creates a device with the
+graphics and the compute-only family (1) and checks on the CPU: dispatches by gid, a prefix sum and reduction, copy +
+transform, push constants with four bindings, 64 dispatches with barriers, indirect dispatch (host- and GPU-written),
+a timeline semaphore between the two queues both ways, and fill/copy/update on the compute queue; then the SUBMIT cost
+on each queue and the throughput of both. Its shaders are GLSL in comments, compiled offline to SPIR-V with
+glslangValidator. `loop <s>` repeats the checks; `submit <k>` times one command buffer of k dispatches (the kernel's
+compute IB check refuses a job over 64 Ki dwords, about 2,840 dispatch + barrier pairs).
 `radv_draw_test` (stage B3) draws a triangle offscreen and checks every pixel off the edges on the CPU; it is also the
 concurrent load of the B5 IMMEDIATE soak.
 

@@ -54,3 +54,14 @@ executable(
   dependencies : [dep_dl, cpp.find_library('be')],
   install : false,
 )
+
+# radv_compute_test: step 13 C6, compute shaders on the compute-only queue family (gpu3d_user_compute true)
+if dep_vulkan_loader.found()
+  executable(
+    'radv_compute_test',
+    'radv_compute_test.c',
+    include_directories : [inc_include],
+    dependencies : [dep_vulkan_loader],
+    install : false,
+  )
+endif

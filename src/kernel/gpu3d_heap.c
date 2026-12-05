@@ -1,0 +1,79 @@
+/*
+ * Copyright 2026 Druware. Distributed under the terms of the MIT License.
+ *
+ * Phase 3.4 step 5: the 3D heap page bitmap (gpu3d_heap.h).
+ */
+#include "gpu3d_heap.h"
+
+#include <stdlib.h>
+
+/* the first page in [i, end) whose bit equals used, else end */
+static uint32
+find(const struct gpu3d_heap* h, uint32 i, uint32 end, bool used)
+{
+	while (i < end) {
+		uint64 w = h->bits[i / 64] ^ (used ? 0 : ~0ull);
+		w &= ~0ull << (i % 64);
+		if (w != 0) {
+			uint32 j = (i & ~63u) + (uint32)__builtin_ctzll(w);
+			return j < end ? j : end;
+		}
+		i = (i & ~63u) + 64;
+	}
+	return end;
+}
+
+static void
+mark(struct gpu3d_heap* h, uint32 i, uint32 n, bool used)
+{
+	for (uint32 k = i; k < i + n; k++)
+		h->bits[k / 64] = used ? h->bits[k / 64] | 1ull << (k % 64) : h->bits[k / 64] & ~(1ull << (k % 64));
+}
+
+bool
+gpu3d_heap_init(struct gpu3d_heap* h, uint32 pages)
+{
+	h->bits = calloc((pages + 63) / 64, sizeof(uint64));
+	h->pages = h->bits != NULL ? pages : 0;
+	h->used = 0;
+	return h->bits != NULL;
+}
+
+void
+gpu3d_heap_fini(struct gpu3d_heap* h)
+{
+	free(h->bits);
+	h->bits = NULL;
+	h->pages = h->used = 0;
+}
+
+int64
+gpu3d_heap_alloc(struct gpu3d_heap* h, uint32 n, uint32 align)
+{
+	if (n == 0 || n > h->pages || align == 0 || (align & (align - 1)) != 0)
+		return -1;
+	uint32 i = 0;
+	for (;;) {
+		i = find(h, i, h->pages, false);
+		i = (uint32)(((uint64)i + align - 1) & ~(uint64)(align - 1));
+		if ((uint64)i + n > h->pages)
+			return -1;
+		uint32 u = find(h, i, i + n, true);
+		if (u == i + n) {
+			mark(h, i, n, true);
+			h->used += n;
+			return i;
+		}
+		i = u;	/* past the used page that broke the run */
+	}
+}
+
+bool
+gpu3d_heap_free(struct gpu3d_heap* h, uint32 first, uint32 n)
+{
+	if (n == 0 || (uint64)first + n > h->pages || find(h, first, first + n, false) != first + n)
+		return false;
+	mark(h, first, n, false);
+	h->used -= n;
+	return true;
+}

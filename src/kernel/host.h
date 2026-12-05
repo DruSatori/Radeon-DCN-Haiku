@@ -29,6 +29,11 @@
  * then the context-0 table, default pages, write-back, rings and IBs (gfx_ring.c gfx_layout) */
 #define GFX_CARVE_OFFSET	(72ull << 20)
 #define GFX_CARVE_MAP		(4ull << 20)
+/* phase 3.4 step 5 (docs/3D-KERNEL-INTERFACE.md 6.1, D7): the 3D heap [256 MiB, VRAM size - 128 MiB),
+ * above the TMR's maximum end (192 MiB) and below the reserved top (p1a_gate.h P1A_TOP_RESERVED);
+ * psp.c checks it against the TMR and every DMCUB window */
+#define GPU3D_HEAP_OFFSET	(256ull << 20)
+#define GPU3D_HEAP_TOP_RESERVED	(128ull << 20)
 
 /* write gate stages (plan 8.4) */
 enum {
@@ -62,6 +67,7 @@ struct host {
 	uint8* carve;			/* carve-out alias, uncached */
 	uint64 carve_phys, carve_vram_off, carve_size;
 	uint64 fb_mc_base;		/* MMHUB FB_LOCATION_BASE << 24 */
+	uint64 vram_size;		/* FB_LOCATION_TOP - BASE (map_carve_out) */
 	uint8* vbios;
 	uint32 vbios_size;
 	struct dcn_fw_state fw;
@@ -159,12 +165,23 @@ void gfx_ih_report(void);
  * + fence jobs on each ring back to back) */
 void gfx_engines_stop(const char* s);
 status_t gfx_run_test(uint32 n);
+/* gfx.c steps 4-5: a kernel job on the live gfx ring (WRITE_DATA v to the VMID-0 MC address mc (0: a
+ * scratch dword of the write-back page), then
+ * the 64-bit fence, INT_SEL 2 with intr); *seq its fence value; arg goes to gpu3d_kjob_done once the
+ * fence reached it (the IH bottom half: irq true on the CP EOP IV, false from its 1 ms poll or the
+ * unload). B_NO_INIT: the ring is not live; B_BUSY: gpu3d-ring runs or 64 jobs are pending */
+status_t gfx_kjob(uint64 mc, uint32 v, bool intr, void* arg, uint64* seq);
+void gpu3d_kjob_done(void* arg, bool irq);
 /* gpu3d_dev.c (docs/3D-KERNEL-INTERFACE.md step 2): the 3D node gpu/radeon_dcn_<bdf>. publish: after
  * S0-S9 passed (psp.c), rescans this driver's devices; node: its devfs name (NULL before); find:
  * its hooks for that name */
 void gpu3d_publish(void);
 const char* gpu3d_node(void);
 device_hooks* gpu3d_find(const char* name);
+/* steps 4-5: the dev commands gpu3d (counters), gpu3d-fence and gpu3d-bo (kernel jobs for the box
+ * test, gpu3d_dev.c); B_DEV_INVALID_IOCTL: not one of them. free: the heap at unload */
+status_t gpu3d_command(const char* cmd);
+void gpu3d_free(void);
 void psp_ring_stop(const char* s);
 void psp_free(void);
 

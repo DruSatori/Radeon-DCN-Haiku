@@ -1,5 +1,7 @@
 Build/run on Haiku from the repo root (talks to the 3D node /dev/gpu/radeon_dcn_<bdf>, published
-only when the setting gfx_bringup is true and the 3D stages S0-S9 passed; no GPU access in step 2):
+only when the setting gfx_bringup is true and the 3D stages S0-S9 passed; fence and bo also write
+the dev commands gpu3d, gpu3d-fence, gpu3d-bo to /dev/misc/radeon_dcn and read its report):
   gcc -O2 -Wall -Iinclude -o gpu3d_test tools/gpu3d_test/gpu3d_test.c
-  ./gpu3d_test info | cycles <n> | neg | hold <s> [node]
+  ./gpu3d_test info | cycles <n> | neg | hold <s> | fence | bo | bo-neg [node]
+(bo-child <token> <domain> is the second team bo starts itself with load_image.)
 Exit status: 0 = every check passed, 1 = a check failed, 2 = usage or no node.

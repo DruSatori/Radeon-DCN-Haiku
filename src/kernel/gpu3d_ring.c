@@ -50,3 +50,11 @@ gpu3d_sdma_job(uint32* p, uint64 wptr, uint64 ib_mc, uint32 ib_dw, uint64 fence_
 	n += sdma_fence(p + n, fence_mc, (uint32)seq);
 	return n + sdma_pad(p + n, (uint32)wptr + n);
 }
+
+uint32
+gpu3d_gfx_kjob(uint32* p, uint64 wptr, uint64 mc, uint32 v, uint64 fence_mc, uint64 seq, bool intr)
+{
+	uint32 n = pm4_write_data(p, mc, v);
+	n += pm4_release_mem64(p + n, fence_mc, seq, intr);
+	return n + pm4_pad(p + n, (uint32)wptr + n);
+}

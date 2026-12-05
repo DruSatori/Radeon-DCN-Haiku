@@ -362,8 +362,18 @@ gfx_checks(struct p1a_gate* g)
 		gfx_stop("staging window unmapped, parts do not fit, or it overlaps the 2D buffers/TMR");
 		return;
 	}
-	if (!windows_clear(g, "GFX staging", GFX_CARVE_OFFSET, GFX_CARVE_MAP))
+	if (!windows_clear(g, "GFX staging", GFX_CARVE_OFFSET, GFX_CARVE_MAP)) {
 		gfx_stop("the staging window overlaps a DMCUB window");
+		return;
+	}
+	/* phase 3.4 D7: the 3D heap above every 2D/PSP/GFX user (GOP surface and scanout slots below
+	 * CARVE_OFFSET, the DC/PSP and GFX windows, the TMR up to 192 MiB) and clear of the DMCUB */
+	if (TMR_OFFSET + TMR_MAX > GPU3D_HEAP_OFFSET
+		|| GPU3D_HEAP_OFFSET + GPU3D_HEAP_TOP_RESERVED >= g->vramSize
+		|| GPU3D_HEAP_TOP_RESERVED < P1A_TOP_RESERVED
+		|| !windows_clear(g, "3D heap", GPU3D_HEAP_OFFSET,
+			g->vramSize - GPU3D_HEAP_TOP_RESERVED - GPU3D_HEAP_OFFSET))
+		gfx_stop("the 3D heap overlaps the TMR, the reserved top or a DMCUB window");
 }
 
 /* enabled DMCUB windows vs [off, off + len) (p1b windows_clear) */

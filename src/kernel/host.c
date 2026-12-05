@@ -338,7 +338,7 @@ map_carve_out(void)
 	gHost.carve_phys = phys + CARVE_OFFSET;
 	gHost.carve_vram_off = CARVE_OFFSET;
 	gHost.carve_size = CARVE_MAP;
-	sVramSize = vram;
+	gHost.vram_size = sVramSize = vram;
 	/* same mapping as P1b: carve-out system-physical alias, uncached */
 	sCarveArea = map_physical_memory(DRIVER_NAME " carve-out", gHost.carve_phys, CARVE_MAP,
 		B_ANY_KERNEL_ADDRESS | B_UNCACHED_MEMORY, B_KERNEL_READ_AREA | B_KERNEL_WRITE_AREA,
@@ -3981,6 +3981,7 @@ uninit_driver(void)
 		wait_for_thread(sAdoptThread, &r);
 	}
 	gfx_engines_stop("unload");	/* the CP and SDMA0 rings stay live after the bring-up (3D step 3) */
+	gpu3d_free();
 	gfx_ih_stop("unload");	/* the handler's code is in this add-on */
 	/* do not leave the PSP pointing at our ring (as P1b) */
 	if (gHost.mmio != NULL) {
@@ -4210,6 +4211,14 @@ rdcn_write(void* cookie, off_t pos, const void* buf, size_t* len)
 		if (st != B_OK)
 			*len = 0;
 		return st;
+	}
+	if (strncmp(cmd, "gpu3d", 5) == 0) {	/* 3D steps 4-5: counters and kernel jobs (gpu3d_dev.c) */
+		status_t st = gpu3d_command(cmd);
+		if (st != B_DEV_INVALID_IOCTL) {
+			if (st != B_OK)
+				*len = 0;
+			return st;
+		}
 	}
 	if (strcmp(cmd, "selftest") == 0) {
 		worker_selftest();

@@ -35,5 +35,8 @@ uint32 gpu3d_gfx_job(uint32* p, uint64 wptr, uint64 ib_mc, uint32 ib_dw, uint64 
 /* one SDMA job: INDIRECT (VMID 0), FENCE of the low 32 bits of seq, the commit pad to 16 dwords;
  * returns the dwords (<= 32) */
 uint32 gpu3d_sdma_job(uint32* p, uint64 wptr, uint64 ib_mc, uint32 ib_dw, uint64 fence_mc, uint64 seq);
+/* steps 4-5, a kernel job (no SUBMIT yet): WRITE_DATA v to mc in the ring itself, RELEASE_MEM64 seq
+ * to fence_mc (intr: INT_SEL 2, the CP EOP interrupt), the commit pad; returns the dwords (<= 256) */
+uint32 gpu3d_gfx_kjob(uint32* p, uint64 wptr, uint64 mc, uint32 v, uint64 fence_mc, uint64 seq, bool intr);
 
 #endif	/* RDCN_GPU3D_RING_H */

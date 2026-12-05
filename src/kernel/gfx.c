@@ -515,9 +515,11 @@ ih_count(const struct ih_entry* e)
 			e->data[1], e->data[2], e->data[3]);
 }
 
-static void
+/* true when a CP EOP IV was among the entries */
+static bool
 ih_process(void)
 {
+	bool eop = false;
 	volatile uint32* ring = win(gfx_layout[GFX_SLOT_IH_RING].off);
 	uint32 w = ih_get_wptr(), budget = IH_RING_BYTES / 32;
 	while (sIh.rptr != w && budget > 0) {
@@ -528,6 +530,7 @@ ih_process(void)
 				dw[i] = ring[sIh.rptr / 4 + i];
 			ih_decode(dw, &e);
 			ih_count(&e);
+			eop |= e.client == IH_CLIENT_GRBM_CP && e.src == IH_SRC_CP_EOP;
 			sIh.rptr = (sIh.rptr + 32) & (IH_RING_BYTES - 1);
 		}
 		ih_wr(IH_RB_RPTR, ~0u, sIh.rptr);
@@ -535,13 +538,26 @@ ih_process(void)
 	}
 	if (!sIh.msi)
 		ih_wr(IH_RB_CNTL, IH_ENABLE_INTR, IH_ENABLE_INTR);
+	return eop;
 }
 
+static int32 sKjobN;
+static void gfx_retire(bool irq, bool all);
+
+/* step 4: the bottom half also retires the kernel jobs, on their EOP IV, and polls their fence every
+ * 1 ms while one is pending (the fallback of spec 6.4 "Completion") */
 static int32
 ih_thread(void* unused)
 {
-	while (acquire_sem(sIh.sem) == B_OK && atomic_get(&sIh.stop) == 0)
-		ih_process();
+	for (;;) {
+		status_t st = atomic_get(&sKjobN) > 0 ? acquire_sem_etc(sIh.sem, 1, B_RELATIVE_TIMEOUT, 1000)
+			: acquire_sem(sIh.sem);
+		if (atomic_get(&sIh.stop) != 0 || (st != B_OK && st != B_TIMED_OUT))
+			break;
+		bool eop = st == B_OK && ih_process();
+		if (eop || st == B_TIMED_OUT)
+			gfx_retire(eop, false);
+	}
 	return 0;
 }
 
@@ -950,9 +966,9 @@ gfx_ring(void)
 		ih_diag(s);
 		goto fail;
 	}
-	/* step 3: the CP stays running (and MEC ME1, as during the tests); only the EOP interrupt goes
-	 * off again until fences complete through the IH (step 4) */
-	SET(s, CP_INT_CNTL_RING0, CP_INT_EOP, 0);
+	/* step 3: the CP stays running (and MEC ME1, as during the tests); step 4: the EOP interrupt stays
+	 * enabled, a job asks for it per RELEASE_MEM (INT_SEL 2: the kernel jobs; the gpu3d-ring jobs
+	 * use INT_SEL 0 and raise none) */
 	gHost.gate = GATE_DMUB;
 	sGfx = (struct gpu3d_ring){ .buf = win(gfx_layout[GFX_SLOT_GFX_RING].off), .dwords = GFX_RING_BYTES / 4,
 		.wptr = wptr, .seq = SEQ };
@@ -1303,6 +1319,74 @@ gfx_run_test(uint32 n)
 	return ok ? B_OK : B_ERROR;
 }
 
+/*
+ * Steps 4-5 (docs/3D-KERNEL-INTERFACE.md 6.4 "Completion", 8): kernel jobs on the live gfx ring, the
+ * only GPU work before SUBMIT (step 7): one WRITE_DATA in the ring + RELEASE_MEM64 of the next seq,
+ * with INT_SEL 2 unless the caller asks for none. The job is pending (sKjob) before the kick; the IH
+ * bottom half retires it on the CP EOP IV, or its 1 ms poll does (ih_thread), and hands arg to
+ * gpu3d_kjob_done outside the list lock. Emission shares sRunBusy with gpu3d-ring (one submitter).
+ */
+#define KJOB_MAX	64
+static struct { uint64 seq; void* arg; } sKjob[KJOB_MAX];
+static spinlock sKjobLock = B_SPINLOCK_INITIALIZER;
+static uint32 sKjobPkt[256];	/* sRunBusy */
+
+status_t
+gfx_kjob(uint64 mc, uint32 v, bool intr, void* arg, uint64* seq)
+{
+	if (!sCpLive || sRunDead)
+		return B_NO_INIT;
+	if (atomic_test_and_set(&sRunBusy, 1, 0) != 0)
+		return B_BUSY;
+	status_t st = B_OK;
+	if (mc == 0)
+		mc = wb_mc(WB_GFX_IB_DST);	/* the S7 IB test's target: a scratch dword */
+	uint32 n = gpu3d_gfx_kjob(sKjobPkt, sGfx.wptr, mc, v, wb_mc(WB_GFX_FENCE), sGfx.seq + 1, intr);
+	if (atomic_get(&sKjobN) == KJOB_MAX)
+		st = B_BUSY;	/* only gfx_retire removes entries, and sRunBusy keeps other adders out */
+	else if (!run_wait(false, 0, n))
+		st = B_TIMED_OUT;	/* the ring is stuck: no job, nothing pending */
+	if (st == B_OK) {
+		gpu3d_ring_emit(&sGfx, sKjobPkt, n);
+		*seq = ++sGfx.seq;
+		cpu_status cs = disable_interrupts();
+		acquire_spinlock(&sKjobLock);
+		sKjob[sKjobN].seq = sGfx.seq;
+		sKjob[sKjobN].arg = arg;
+		atomic_add(&sKjobN, 1);
+		release_spinlock(&sKjobLock);
+		restore_interrupts(cs);
+		gfx_kick();
+	}
+	atomic_set(&sRunBusy, 0);
+	if (st == B_OK && sIh.sem >= 0)
+		release_sem_etc(sIh.sem, 1, B_DO_NOT_RESCHEDULE);	/* the bottom half starts its 1 ms poll */
+	return st;
+}
+
+/* the kernel jobs the gfx fence has reached (all: every one); irq: found on an EOP IV, else by the
+ * poll */
+static void
+gfx_retire(bool irq, bool all)
+{
+	void* done[KJOB_MAX];
+	int n = 0, k = 0;
+	uint64 f = gfx_fence();
+	cpu_status cs = disable_interrupts();
+	acquire_spinlock(&sKjobLock);
+	for (int i = 0; i < sKjobN; i++) {
+		if (all || sKjob[i].seq <= f)
+			done[n++] = sKjob[i].arg;
+		else
+			sKjob[k++] = sKjob[i];
+	}
+	atomic_set(&sKjobN, k);
+	release_spinlock(&sKjobLock);
+	restore_interrupts(cs);
+	for (int i = 0; i < n; i++)
+		gpu3d_kjob_done(done[i], irq);
+}
+
 /* the rings idle (bounded), then halted as the stages' failure paths do, through gHost.gate: only
  * where no display code runs (the bring-up's failure path, uninit_driver) */
 void
@@ -1314,6 +1398,7 @@ gfx_engines_stop(const char* s)
 		bool idle = run_wait(false, sGfx.seq, 0) && poll(CP_STAT_REG, ~0u, 0, &v, &dt);
 		report("%s: CP gfx ring 0 %s at seq 0x%llx\n", s, idle ? "idle" : "NOT idle",
 			(unsigned long long)sGfx.seq);
+		gfx_retire(false, true);	/* every kernel job: one that did not run still completes */
 		sCpLive = false;
 		cp_halt(s);
 	}

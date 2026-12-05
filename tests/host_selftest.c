@@ -14,11 +14,12 @@
  * firmware part parser (gfx_fw.c) on the fetched firmware (argv[2] or $RDCN_FW_DIR, the
  * amdgpu/ directory of tools/fetch_firmware.sh; SKIPPED without it); (3D S5-S8) the GFX window
  * layout, ring and SDMA packets and gate lists (gfx_ring.c); (3D phase 3.4 steps 1, 3) the gpu3d
- * headers (include/, with the Haiku stand-ins of tests/haiku) and the live-ring code (gpu3d_ring.c).
+ * headers (include/, with the Haiku stand-ins of tests/haiku) and the live-ring code (gpu3d_ring.c);
+ * (steps 4, 5) the fence semantics (gpu3d_fence.c) and the 3D heap allocator fuzz (gpu3d_heap.c).
  * Built and run by tools/check_build.sh:
  *   cc -Iinclude -Isrc/kernel -Itests/haiku tests/host_selftest.c src/kernel/modeset.c
  *     src/kernel/gate_modeset.c src/kernel/gate_cursor.c src/kernel/gfx_fw.c src/kernel/gfx_ring.c
- *     src/kernel/gpu3d_ring.c
+ *     src/kernel/gpu3d_ring.c src/kernel/gpu3d_fence.c src/kernel/gpu3d_heap.c
  *   ./a.out tests/fixtures firmware/amdgpu
  */
 #include <errno.h>
@@ -36,6 +37,8 @@
 #include "gfx_fw.h"
 #include "gfx_ring.h"
 #include "gpu3d_ring.h"
+#include "gpu3d_fence.h"
+#include "gpu3d_heap.h"
 #include "gpu3d_amdgpu.h"
 #include "rdcn_ioctl.h"
 #define P1A_HOST_TYPES
@@ -2058,6 +2061,224 @@ gpu3d_ring_cases(void)
 		" IH_RB_RPTR/CNTL; 6 of the 128 Ki BAR5 dwords, the classes disjoint");
 }
 
+/*
+ * Phase 3.4 step 4 (gpu3d_fence.c): the semantics table of docs/3D-KERNEL-INTERFACE.md 3.3 and the
+ * step-4 exit test: out-of-order completion exposes the contiguous prefix, binary replace/capture,
+ * transfer, wait-before-submit, monotonic signal rejection; and no object outlives its references.
+ */
+static void
+fence_fn(struct g3_node* n)
+{
+	(*(int*)n->arg)++;
+}
+
+static void
+gpu3d_fence_cases(void)
+{
+	int32 live0 = g3_live;
+	struct g3_sp *a, *b, *c;
+	struct g3_node n1, n2, n3;
+	int w1 = 0, w2 = 0, w3 = 0;
+	struct g3_fence* t = g3_fence_new(true, false, 0);
+	bool ok = g3_sp_queue(t, 1, &a) == B_OK && g3_sp_queue(t, 2, &b) == B_OK && g3_sp_queue(t, 3, &c) == B_OK
+		&& g3_query(t, true) == 3 && g3_query(t, false) == 0
+		&& g3_node_add(&n1, t, 1, false, fence_fn, &w1) == B_OK && g3_node_add(&n2, t, 3, false, fence_fn, &w2) == B_OK
+		&& !n1.ready && !n2.ready;
+	g3_sp_complete(c);
+	ok &= g3_query(t, false) == 0 && w1 == 0 && w2 == 0;
+	g3_sp_complete(a);
+	ok &= g3_query(t, false) == 1 && w1 == 1 && w2 == 0;
+	g3_sp_complete(b);
+	ok &= g3_query(t, false) == 3 && w1 == 1 && w2 == 1 && n2.ready;
+	g3_node_del(&n1);
+	g3_node_del(&n2);
+	g3_sp_put(a);
+	g3_sp_put(b);
+	g3_sp_put(c);
+	check(ok, "gpu3d fence timeline: points 1, 2, 3 queued and completed 3, 1, 2 expose 0, 1, 3 (the contiguous"
+		" prefix); the waiters on 1 and 3 wake exactly then, once each");
+
+	ok = g3_signal(t, 3) == B_BAD_VALUE && g3_signal(t, 2) == B_BAD_VALUE && g3_signal(t, 5) == B_OK
+		&& g3_query(t, false) == 5 && g3_query(t, true) == 5 && g3_sp_queue(t, 5, &a) == B_BAD_VALUE
+		&& g3_reset(t) == B_BAD_VALUE;
+	ok &= g3_sp_queue(t, 6, &a) == B_OK && g3_signal(t, 8) == B_OK && g3_query(t, false) == 5
+		&& g3_query(t, true) == 8;
+	g3_sp_complete(a);
+	g3_sp_put(a);
+	ok &= g3_query(t, false) == 8;
+	check(ok, "gpu3d fence monotonic: a signal or queue at or below the last queued point is B_BAD_VALUE; a CPU"
+		" signal above a pending point shows only once that point completes; no reset of a timeline");
+
+	w1 = w2 = 0;
+	ok = g3_node_add(&n1, t, 9, false, fence_fn, &w1) == B_BAD_VALUE
+		&& g3_node_add(&n1, t, 9, true, fence_fn, &w1) == B_OK && !n1.ready
+		&& g3_node_add(&n3, t, 8, false, fence_fn, &w3) == B_OK && n3.ready && w3 == 0;
+	ok &= g3_sp_queue(t, 9, &a) == B_OK && w1 == 0;
+	g3_sp_complete(a);
+	ok &= w1 == 1 && n1.ready && w3 == 0;
+	g3_sp_put(a);
+	g3_node_del(&n1);
+	g3_node_del(&n3);
+	struct g3_fence* bn = g3_fence_new(false, false, 0);
+	ok &= g3_query(bn, false) == 0 && g3_query(bn, true) == 0
+		&& g3_node_add(&n2, bn, 0, false, fence_fn, &w2) == B_BAD_VALUE
+		&& g3_node_add(&n2, bn, 0, true, fence_fn, &w2) == B_OK && !n2.ready && n2.cap == NULL
+		&& g3_node_add(&n3, bn, 1, true, fence_fn, &w3) == B_BAD_VALUE;
+	ok &= g3_sp_queue(bn, 0, &a) == B_OK && n2.cap == a && !n2.ready && g3_query(bn, true) == 1
+		&& g3_query(bn, false) == 0;
+	g3_sp_complete(a);
+	ok &= n2.ready && w2 == 1 && g3_query(bn, false) == 1;
+	g3_sp_put(a);
+	g3_node_del(&n2);
+	check(ok, "gpu3d fence wait-before-submit: a point above the last queued (or a binary without payload) is"
+		" B_BAD_VALUE unless WAIT_FOR_SUBMIT, which waits for the point / captures the next payload; a binary"
+		" point other than 0 is B_BAD_VALUE; a satisfied wait is ready at once without a callback");
+
+	w1 = w2 = w3 = 0;
+	ok = g3_reset(bn) == B_OK && g3_query(bn, true) == 0 && g3_sp_queue(bn, 0, &a) == B_OK
+		&& g3_node_add(&n1, bn, 0, false, fence_fn, &w1) == B_OK && n1.cap == a
+		&& g3_sp_queue(bn, 0, &b) == B_OK && g3_node_add(&n2, bn, 0, false, fence_fn, &w2) == B_OK && n2.cap == b;
+	g3_sp_complete(b);
+	ok &= n2.ready && w2 == 1 && !n1.ready && w1 == 0 && g3_query(bn, false) == 1;
+	ok &= g3_reset(bn) == B_OK && g3_query(bn, false) == 0;
+	g3_sp_complete(a);	/* the replaced and reset payload still wakes the wait that captured it */
+	ok &= n1.ready && w1 == 1;
+	g3_node_del(&n1);
+	g3_node_del(&n2);
+	g3_sp_put(a);
+	g3_sp_put(b);
+	struct g3_fence* sg = g3_fence_new(false, true, 0);
+	ok &= g3_query(sg, false) == 1 && g3_node_add(&n3, sg, 0, false, fence_fn, &w3) == B_OK && n3.ready;
+	g3_node_del(&n3);
+	check(ok, "gpu3d fence binary: a queued signal replaces the payload, a wait captures the payload present"
+		" when it registers (A then B: B completes -> only B's waiter; reset; A completes -> A's waiter);"
+		" SIGNALED creates a signaled payload");
+
+	struct g3_fence* d1 = g3_fence_new(false, false, 0);
+	struct g3_fence* d2 = g3_fence_new(true, false, 2);
+	ok = g3_transfer(d1, 0, t, 7) == B_OK && g3_query(d1, false) == 1	/* src already past 7 */
+		&& g3_transfer(d1, 0, t, 10) == B_BAD_VALUE && g3_transfer(d2, 2, t, 1) == B_BAD_VALUE
+		&& g3_transfer(d1, 1, t, 1) == B_BAD_VALUE;
+	ok &= g3_sp_queue(t, 12, &a) == B_OK && g3_transfer(d2, 4, t, 11) == B_OK
+		&& g3_query(d2, true) == 4 && g3_query(d2, false) == 2;
+	g3_sp_complete(a);
+	ok &= g3_query(d2, false) == 4;
+	g3_sp_put(a);
+	ok &= g3_reset(bn) == B_OK && g3_sp_queue(bn, 0, &b) == B_OK && g3_transfer(bn, 0, bn, 0) == B_OK
+		&& g3_query(bn, false) == 0 && bn->payload != b;
+	g3_sp_complete(b);	/* the self-transfer waited on the old payload, not on itself */
+	ok &= g3_query(bn, false) == 1;
+	g3_sp_put(b);
+	ok &= g3_sp_queue(bn, 0, &b) == B_OK && g3_transfer(d2, 6, bn, 0) == B_OK && g3_query(d2, false) == 4;
+	g3_sp_complete(b);
+	ok &= g3_query(d2, false) == 6;
+	g3_sp_put(b);
+	check(ok, "gpu3d fence transfer: dst takes src's payload at src_point (done: at once; pending: when it"
+		" completes; binary to itself waits on the old payload); unqueued src point, binary point != 0 and a"
+		" non-monotone dst point are B_BAD_VALUE");
+
+	/* a handle dropped while a waiter is registered: the waiter's reference keeps it */
+	struct g3_fence* dw = g3_fence_new(true, false, 0);
+	ok = g3_node_add(&n1, dw, 1, true, fence_fn, &w1) == B_OK;
+	int32 live1 = g3_live;
+	g3_fence_put(dw);
+	ok &= g3_live == live1;
+	g3_node_del(&n1);
+	ok &= g3_live == live1 - 1;
+	g3_fence_put(t);
+	g3_fence_put(bn);
+	g3_fence_put(sg);
+	g3_fence_put(d1);
+	g3_fence_put(d2);
+	ok &= g3_live == live0;
+	check(ok, "gpu3d fence lifetime: destroying the handle under a waiter frees the fence only when the waiter"
+		" leaves; every fence, point and transfer node freed at the end");
+}
+
+/* the brute-force first fit: the lowest page index, a multiple of align, starting n free pages */
+static int64
+heap_ref(const uint8* own, uint32 pages, uint32 n, uint32 align)
+{
+	for (uint32 i = 0; i + n <= pages; i += align) {
+		uint32 k = 0;
+		while (k < n && own[i + k] == 0)
+			k++;
+		if (k == n)
+			return i;
+	}
+	return -1;
+}
+
+/* Phase 3.4 step 5 (gpu3d_heap.c): the allocator fuzz of the step-5 exit test */
+static void
+gpu3d_heap_cases(void)
+{
+	enum { P = 2048, MAXA = 400 };
+	static uint8 own[P];
+	static struct { uint32 first, n; } al[MAXA];
+	struct gpu3d_heap h;
+	uint32 na = 0, used = 0, fails = 0, allocs = 0, rng = 0x1234567;
+	bool ok = gpu3d_heap_init(&h, P);
+	memset(own, 0, sizeof(own));
+	for (int it = 0; it < 40000 && ok; it++) {
+		rng = rng * 1103515245u + 12345u;
+		uint32 r = rng >> 4;
+		if (na < MAXA && (na == 0 || r % 5 < 3)) {
+			uint32 n = r % 13 == 0 ? 1 + (r >> 8) % 600 : 1 + (r >> 8) % 20, align = 1u << (r >> 16) % 6;
+			int64 f = gpu3d_heap_alloc(&h, n, align);
+			ok &= f == heap_ref(own, P, n, align);	/* first fit, and -1 only when no run exists */
+			if (f < 0) {
+				fails++;
+				continue;
+			}
+			for (uint32 k = 0; k < n; k++)
+				own[f + k] = 1;
+			al[na].first = (uint32)f;
+			al[na++].n = n;
+			used += n;
+			allocs++;
+		} else {
+			uint32 i = r % na;
+			ok &= gpu3d_heap_free(&h, al[i].first, al[i].n) && !gpu3d_heap_free(&h, al[i].first, al[i].n);
+			for (uint32 k = 0; k < al[i].n; k++)
+				own[al[i].first + k] = 0;
+			used -= al[i].n;
+			al[i] = al[--na];
+		}
+		ok &= h.used == used;
+	}
+	while (ok && na > 0) {
+		na--;
+		ok &= gpu3d_heap_free(&h, al[na].first, al[na].n);
+	}
+	ok &= h.used == 0 && gpu3d_heap_alloc(&h, P, 1) == 0 && gpu3d_heap_alloc(&h, 1, 1) == -1
+		&& gpu3d_heap_free(&h, 0, P) && !gpu3d_heap_free(&h, 0, 1) && !gpu3d_heap_free(&h, P - 1, 2);
+	gpu3d_heap_fini(&h);
+	check(ok && allocs > 10000 && fails > 50, "gpu3d heap fuzz: 40000 random alloc/free (1-600 pages,"
+		" alignment 1-32) against a brute-force first fit: same run every time, -1 only without a free run, no"
+		" overlap, used count exact, double free refused; all freed: the whole heap is one run again");
+	ok = gpu3d_heap_init(&h, 100);
+	int64 x = gpu3d_heap_alloc(&h, 10, 1), y = gpu3d_heap_alloc(&h, 10, 1), z = gpu3d_heap_alloc(&h, 10, 1);
+	ok &= x == 0 && y == 10 && z == 20 && gpu3d_heap_free(&h, 10, 10) && gpu3d_heap_alloc(&h, 11, 1) == 30
+		&& gpu3d_heap_alloc(&h, 10, 1) == 10 && gpu3d_heap_alloc(&h, 8, 16) == 48
+		&& gpu3d_heap_alloc(&h, 60, 1) == -1 && gpu3d_heap_alloc(&h, 0, 1) == -1
+		&& gpu3d_heap_alloc(&h, 1, 3) == -1;
+	gpu3d_heap_fini(&h);
+	check(ok, "gpu3d heap: contiguous first fit (a freed hole is reused by a run that fits, a bigger run goes"
+		" past it), alignment honoured, no run -> -1, size 0 and a non-power-of-two alignment refused");
+	uint32 p[256];
+	ok = true;
+	for (uint64 w = 0x900; w < 0x900 + 512; w += 37) {
+		uint32 n = gpu3d_gfx_kjob(p, w, 0x8010000000ull, 0xdeadbeef, 0x8004a03018ull, 0x100000002ull, true);
+		ok &= (w + n) % 256 == 0 && n <= 256 && p[0] == 0xc0033700 && p[2] == 0x10000000 && p[3] == 0x80
+			&& p[4] == 0xdeadbeef && p[5] == 0xc0064900 && p[7] == 0x42000000 && p[10] == 2 && p[11] == 1;
+		gpu3d_gfx_kjob(p, w, 0x8010000000ull, 1, 0x8004a03018ull, 3, false);
+		ok &= p[7] == 0x40000000;
+	}
+	check(ok, "gpu3d kernel job: WRITE_DATA in the ring + RELEASE_MEM64 (INT_SEL 2 on request, else 0)"
+		" padded to 256 dwords");
+}
+
 int
 main(int argc, char** argv)
 {
@@ -2106,6 +2327,8 @@ main(int argc, char** argv)
 	ih_cases();
 	gpu3d_header_cases();
 	gpu3d_ring_cases();
+	gpu3d_fence_cases();
+	gpu3d_heap_cases();
 	printf("host selftest: %s (%d failed, %d skipped)\n", sBad == 0 ? "PASS" : "FAIL", sBad,
 		sSkipped);
 	return sBad != 0;

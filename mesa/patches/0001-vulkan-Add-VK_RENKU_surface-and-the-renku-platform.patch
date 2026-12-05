@@ -1,0 +1,277 @@
+From 2ffacf5a8122b6569aba7703d89a7f9932e6f02c Mon Sep 17 00:00:00 2001
+From: rations <ehqcar@proton.me>
+Date: Tue, 24 Nov 2026 19:13:02 +1000
+Subject: [PATCH 6/8] vulkan: Add VK_RENKU_surface and the renku platform.
+
+The RenkuOS surface extension, as the patched Vulkan-Headers and
+Vulkan-Loader for RenkuOS have it: vkCreateSurfaceRENKU makes a surface
+for a BView. Nothing implements it yet.
+
+- src/vulkan/registry/vk.xml: the extension (number 735), its types and
+  the renku platform (VK_USE_PLATFORM_RENKU), the same additions as
+  Vulkan-Headers' registry gets, on Mesa's 1.4.363 copy.
+- include/vulkan: vulkan_renku.h as Vulkan-Docs' scripts generate it,
+  its include in vulkan.h, and VK_STRUCTURE_TYPE_SURFACE_CREATE_INFO_RENKU
+  (1000734000) in vulkan_core.h, where the generator puts it. The rest
+  of vulkan_core.h is left as it is: the 1.4.369 scripts order a few
+  typedefs differently from the ones that made these headers.
+- vk_icd.h: VK_ICD_WSI_PLATFORM_RENKU and VkIcdSurfaceRenku. Mesa's copy
+  lacked VK_ICD_WSI_PLATFORM_UBM, which Vulkan-Headers 1.4.369 has
+  before it, so that is added too: the loader hands surfaces over with
+  its value of the enum, and both must agree (17).
+- wsi_common.h: VK_ICD_WSI_PLATFORM_MAX covers the new value. It ended
+  at Metal, so a surface of a later platform would have indexed past
+  the per-platform tables.
+- With -Dplatforms=haiku (RenkuOS's compiler still names the system
+  that), VK_USE_PLATFORM_RENKU is defined for the Vulkan code.
+
+Khronos registered the RENKU tag and extension number 735 for
+VK_RENKU_surface (Vulkan-Docs #2859, merged 2026-11-25, with
+supported="disabled": the interface is not published there yet).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ include/vulkan/vk_icd.h       |  9 ++++++
+ include/vulkan/vulkan.h       |  5 +++
+ include/vulkan/vulkan_core.h  |  1 +
+ include/vulkan/vulkan_renku.h | 61 +++++++++++++++++++++++++++++++++++
+ src/vulkan/meson.build        |  3 ++
+ src/vulkan/registry/vk.xml    | 33 +++++++++++++++++++
+ src/vulkan/wsi/wsi_common.h   |  2 +-
+ 7 files changed, 113 insertions(+), 1 deletion(-)
+ create mode 100644 include/vulkan/vulkan_renku.h
+
+diff --git a/include/vulkan/vk_icd.h b/include/vulkan/vk_icd.h
+index 38b137c..47fbd60 100644
+--- a/include/vulkan/vk_icd.h
++++ b/include/vulkan/vk_icd.h
+@@ -118,6 +118,8 @@ typedef enum {
+     VK_ICD_WSI_PLATFORM_GGP,
+     VK_ICD_WSI_PLATFORM_SCREEN,
+     VK_ICD_WSI_PLATFORM_FUCHSIA,
++    VK_ICD_WSI_PLATFORM_UBM,
++    VK_ICD_WSI_PLATFORM_RENKU,
+ } VkIcdWsiPlatform;
+ 
+ typedef struct {
+@@ -242,3 +244,10 @@ typedef struct {
+   VkIcdSurfaceBase base;
+ } VkIcdSurfaceImagePipe;
+ #endif // VK_USE_PLATFORM_FUCHSIA
++
++#ifdef VK_USE_PLATFORM_RENKU
++typedef struct {
++    VkIcdSurfaceBase base;
++    BView *pView;
++} VkIcdSurfaceRenku;
++#endif // VK_USE_PLATFORM_RENKU
+diff --git a/include/vulkan/vulkan.h b/include/vulkan/vulkan.h
+index 934d9b1..411c08e 100644
+--- a/include/vulkan/vulkan.h
++++ b/include/vulkan/vulkan.h
+@@ -99,4 +99,9 @@
+ #include "vulkan_ohos.h"
+ #endif
+ 
++
++#ifdef VK_USE_PLATFORM_RENKU
++#include "vulkan_renku.h"
++#endif
++
+ #endif // VULKAN_H_
+diff --git a/include/vulkan/vulkan_core.h b/include/vulkan/vulkan_core.h
+index f13e7c8..a561b94 100644
+--- a/include/vulkan/vulkan_core.h
++++ b/include/vulkan/vulkan_core.h
+@@ -1498,6 +1498,7 @@ typedef enum VkStructureType {
+     VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_BUFFER_DEVICE_ADDRESS_ALLOCATION_ALIGNMENT_FEATURES_VALVE = 1000709000,
+     VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_BUFFER_DEVICE_ADDRESS_ALLOCATION_ALIGNMENT_PROPERTIES_VALVE = 1000709001,
+     VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_ALIGNMENT_ALLOCATE_INFO_VALVE = 1000709002,
++    VK_STRUCTURE_TYPE_SURFACE_CREATE_INFO_RENKU = 1000734000,
+     VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VARIABLE_POINTER_FEATURES = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VARIABLE_POINTERS_FEATURES,
+     VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_DRAW_PARAMETER_FEATURES = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_DRAW_PARAMETERS_FEATURES,
+   // VK_STRUCTURE_TYPE_DEBUG_REPORT_CREATE_INFO_EXT is a legacy alias
+diff --git a/include/vulkan/vulkan_renku.h b/include/vulkan/vulkan_renku.h
+new file mode 100644
+index 0000000..2b2f213
+--- /dev/null
++++ b/include/vulkan/vulkan_renku.h
+@@ -0,0 +1,61 @@
++#ifndef VULKAN_RENKU_H_
++#define VULKAN_RENKU_H_ 1
++
++/*
++** Copyright 2015-2026 The Khronos Group Inc.
++**
++** SPDX-License-Identifier: Apache-2.0 OR MIT
++*/
++
++/*
++** This header is generated from the Khronos Vulkan XML API Registry.
++**
++*/
++
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++
++
++// VK_RENKU_surface is a preprocessor guard. Do not pass it to API calls.
++#define VK_RENKU_surface 1
++
++#ifdef __cplusplus
++class BView;
++#else
++typedef struct BView BView;
++#endif
++
++#define VK_RENKU_SURFACE_SPEC_VERSION     1
++#define VK_RENKU_SURFACE_EXTENSION_NAME   "VK_RENKU_surface"
++
++typedef VkFlags VkSurfaceCreateFlagsRENKU;
++
++typedef struct VkSurfaceCreateInfoRENKU {
++    VkStructureType              sType;
++    const void*                  pNext;
++    VkSurfaceCreateFlagsRENKU    flags;
++    BView*                       pView;
++} VkSurfaceCreateInfoRENKU;
++
++
++typedef VkResult (VKAPI_PTR *PFN_vkCreateSurfaceRENKU)(VkInstance instance, const VkSurfaceCreateInfoRENKU* pCreateInfo, const VkAllocationCallbacks* pAllocator, VkSurfaceKHR* pSurface);
++
++#ifndef VK_NO_PROTOTYPES
++
++#ifndef VK_ONLY_EXPORTED_PROTOTYPES
++VKAPI_ATTR VkResult VKAPI_CALL vkCreateSurfaceRENKU(
++    VkInstance                                  instance,
++    const VkSurfaceCreateInfoRENKU*             pCreateInfo,
++    const VkAllocationCallbacks*                pAllocator,
++    VkSurfaceKHR*                               pSurface);
++#endif
++#endif
++
++#ifdef __cplusplus
++}
++#endif
++
++#endif
+diff --git a/src/vulkan/meson.build b/src/vulkan/meson.build
+index a24d9d3..08e3164 100644
+--- a/src/vulkan/meson.build
++++ b/src/vulkan/meson.build
+@@ -68,6 +68,9 @@ endif
+ if with_platform_windows
+   vulkan_wsi_list += '-DVK_USE_PLATFORM_WIN32_KHR'
+ endif
++if with_platform_haiku
++  vulkan_wsi_list += '-DVK_USE_PLATFORM_RENKU'
++endif
+ if with_platform_macos
+   vulkan_wsi_list += '-DVK_USE_PLATFORM_MACOS_MVK'
+   vulkan_wsi_list += '-DVK_USE_PLATFORM_METAL_EXT'
+diff --git a/src/vulkan/registry/vk.xml b/src/vulkan/registry/vk.xml
+index ab31965..5f901dd 100644
+--- a/src/vulkan/registry/vk.xml
++++ b/src/vulkan/registry/vk.xml
+@@ -36,6 +36,7 @@ branch of the member gitlab server.
+         <platform name="provisional" protect="VK_ENABLE_BETA_EXTENSIONS" comment="Enable declarations for beta/provisional extensions" />
+         <platform name="screen" protect="VK_USE_PLATFORM_SCREEN_QNX" comment="QNX Screen Graphics Subsystem" />
+         <platform name="ohos" protect="VK_USE_PLATFORM_OHOS" comment="Open Harmony OS" />
++        <platform name="renku" protect="VK_USE_PLATFORM_RENKU" comment="RenkuOS" />
+     </platforms>
+ 
+     <tags comment="Vulkan vendor/author tags for extensions and layers">
+@@ -83,6 +84,7 @@ branch of the member gitlab server.
+         <tag name="MTK" author="Mediatek, Inc." contact="Samuel Huang @shengwenhuang" />
+         <tag name="OPENXR" author="OpenXR Working Group" contact="Ron Bessems @rbessems" />
+         <tag name="MWS" author="Mercurius Window System" contact="Christopher Ross, chris@tebibyte.org, mercurius@tebibyte.org" />
++        <tag name="RENKU" author="RenkuOS" contact="Kevin Adams @KevinAdams05, kevinadams05@gmail.com" />
+     </tags>
+ 
+     <types comment="Vulkan type definitions">
+@@ -291,6 +293,12 @@ typedef void* <name>MTLSharedEvent_id</name>;
+         <type category="basetype">struct <name>OHBufferHandle</name>;</type>
+         <type category="basetype">struct <name>OH_NativeBuffer</name>;</type>
+ 
++        <type category="basetype">#ifdef __cplusplus
++class BView;
++#else
++typedef struct BView <name>BView</name>;
++#endif</type>
++
+             <comment>Basic C types, pulled in via vk_platform.h</comment>
+         <type requires="vk_platform" name="void" />
+         <type requires="vk_platform" name="char" />
+@@ -538,6 +546,7 @@ typedef void* <name>MTLSharedEvent_id</name>;
+         <type requires="VkTileShadingRenderPassFlagBitsQCOM" category="bitmask">typedef <type>VkFlags</type> <name>VkTileShadingRenderPassFlagsQCOM</name>;</type>
+         <type bitvalues="VkPhysicalDeviceSchedulingControlsFlagBitsARM" category="bitmask">typedef <type>VkFlags64</type> <name>VkPhysicalDeviceSchedulingControlsFlagsARM</name>;</type>
+         <type category="bitmask">typedef <type>VkFlags</type> <name>VkSurfaceCreateFlagsOHOS</name>;</type>
++        <type category="bitmask">typedef <type>VkFlags</type> <name>VkSurfaceCreateFlagsRENKU</name>;</type>
+         <type requires="VkPresentStageFlagBitsEXT" category="bitmask">typedef <type>VkFlags</type> <name>VkPresentStageFlagsEXT</name>;</type>
+         <type requires="VkPastPresentationTimingFlagBitsEXT" category="bitmask">typedef <type>VkFlags</type> <name>VkPastPresentationTimingFlagsEXT</name>;</type>
+         <type requires="VkPresentTimingInfoFlagBitsEXT" category="bitmask">typedef <type>VkFlags</type> <name>VkPresentTimingInfoFlagsEXT</name>;</type>
+@@ -11347,6 +11356,12 @@ typedef void* <name>MTLSharedEvent_id</name>;
+             <member optional="true"><type>VkSurfaceCreateFlagsOHOS</type> <name>flags</name></member>
+             <member noautovalidity="true"><type>OHNativeWindow</type>*    <name>window</name></member>
+         </type>
++        <type category="struct" name="VkSurfaceCreateInfoRENKU">
++            <member values="VK_STRUCTURE_TYPE_SURFACE_CREATE_INFO_RENKU"><type>VkStructureType</type> <name>sType</name></member>
++            <member optional="true">const <type>void</type>*                                    <name>pNext</name></member>
++            <member optional="true"><type>VkSurfaceCreateFlagsRENKU</type> <name>flags</name></member>
++            <member noautovalidity="true"><type>BView</type>*             <name>pView</name></member>
++        </type>
+         <type category="struct" name="VkPhysicalDeviceDataGraphFeaturesARM" structextends="VkPhysicalDeviceFeatures2,VkDeviceCreateInfo">
+             <member values="VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DATA_GRAPH_FEATURES_ARM"><type>VkStructureType</type> <name>sType</name></member>
+             <member optional="true"><type>void</type>* <name>pNext</name></member>
+@@ -15895,6 +15910,13 @@ endif::VK_KHR_internally_synchronized_queues[]
+             <param optional="true">const <type>VkAllocationCallbacks</type>* <name>pAllocator</name></param>
+             <param><type>VkSurfaceKHR</type>* <name>pSurface</name></param>
+         </command>
++        <command successcodes="VK_SUCCESS" errorcodes="VK_ERROR_OUT_OF_HOST_MEMORY,VK_ERROR_SURFACE_LOST_KHR,VK_ERROR_UNKNOWN,VK_ERROR_VALIDATION_FAILED">
++            <proto><type>VkResult</type> <name>vkCreateSurfaceRENKU</name></proto>
++            <param><type>VkInstance</type> <name>instance</name></param>
++            <param>const <type>VkSurfaceCreateInfoRENKU</type>* <name>pCreateInfo</name></param>
++            <param optional="true">const <type>VkAllocationCallbacks</type>* <name>pAllocator</name></param>
++            <param><type>VkSurfaceKHR</type>* <name>pSurface</name></param>
++        </command>
+         <command successcodes="VK_SUCCESS,VK_INCOMPLETE" errorcodes="VK_ERROR_OUT_OF_HOST_MEMORY,VK_ERROR_OUT_OF_DEVICE_MEMORY,VK_ERROR_UNKNOWN,VK_ERROR_VALIDATION_FAILED">
+             <proto><type>VkResult</type> <name>vkGetPhysicalDeviceDisplayPropertiesKHR</name></proto>
+             <param><type>VkPhysicalDevice</type> <name>physicalDevice</name></param>
+@@ -32597,6 +32619,17 @@ endif::VK_KHR_internally_synchronized_queues[]
+                 <enum value="&quot;VK_KHR_extension_716&quot;" name="VK_KHR_EXTENSION_716_EXTENSION_NAME" />
+             </require>
+         </extension>
++        <extension name="VK_RENKU_surface" number="735" type="instance" depends="VK_KHR_surface" platform="renku" author="RENKU" contact="Kevin Adams @KevinAdams05" supported="vulkan" nofeatures="true">
++            <require>
++                <enum value="1" name="VK_RENKU_SURFACE_SPEC_VERSION" />
++                <enum value="&quot;VK_RENKU_surface&quot;" name="VK_RENKU_SURFACE_EXTENSION_NAME" />
++                <enum offset="0" extends="VkStructureType" name="VK_STRUCTURE_TYPE_SURFACE_CREATE_INFO_RENKU" />
++                <type name="VkSurfaceCreateFlagsRENKU" />
++                <type name="VkSurfaceCreateInfoRENKU" />
++                <type name="BView" />
++                <command name="vkCreateSurfaceRENKU" />
++            </require>
++        </extension>
+     </extensions>
+     <formats>
+         <format name="VK_FORMAT_R4G4_UNORM_PACK8" class="8-bit" blockSize="1" texelsPerBlock="1" packed="8">
+diff --git a/src/vulkan/wsi/wsi_common.h b/src/vulkan/wsi/wsi_common.h
+index cfb921d..8d7a399 100644
+--- a/src/vulkan/wsi/wsi_common.h
++++ b/src/vulkan/wsi/wsi_common.h
+@@ -52,7 +52,7 @@ struct vk_queue;
+ 
+ struct driOptionCache;
+ 
+-#define VK_ICD_WSI_PLATFORM_MAX (VK_ICD_WSI_PLATFORM_METAL + 1)
++#define VK_ICD_WSI_PLATFORM_MAX (VK_ICD_WSI_PLATFORM_RENKU + 1)
+ 
+ struct wsi_device {
+    /* Allocator for the instance */
+-- 
+2.47.3
+
+

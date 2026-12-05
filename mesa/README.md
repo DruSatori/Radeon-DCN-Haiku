@@ -35,6 +35,7 @@ build/src/amd/common/haiku/tests/ac_info_probe            # [node] [cycles]
 ninja -C build -j4                                         # all of it, libvulkan_radeon.so included (not more than -j4)
 build/src/amd/common/haiku/tests/radv_icd_smoke build/src/amd/vulkan/libvulkan_radeon.so
 build/src/amd/common/haiku/tests/radv_submit_test [device]   # needs vulkan_loader_devel and the ICD json below
+RADV_DEBUG=nodma build/src/amd/common/haiku/tests/radv_present_test 60 fifo build/src/amd/vulkan/libvulkan_radeon.so
 ```
 
 `ac_info_probe` needs the radeon_dcn driver with `gfx_bringup true`; it exits 0 when every check passed.
@@ -45,6 +46,10 @@ reads ICD manifests from `add-ons/vulkan/icd.d` (e.g. `~/config/non-packaged/add
 `libvulkan_radeon.so`. `device` stops after vkCreateDevice/vkGetDeviceQueue; without it, fill/copy, semaphores,
 an empty submit and the idle waits are checked on the CPU. `radv_buffer_meta_path=-1` forces CP DMA for fill/copy
 (the GFX11 default is a compute shader).
+`radv_present_test` (stage B4) opens a BWindow, presents a rotating triangle through `VK_RENKU_surface` (patches 0001,
+0002) for the given seconds and prints fps and CPU cost; run it from the desktop session or over ssh. It dlopen()s the
+ICD, since Haiku's own loader does not know `VK_RENKU_surface`. `RADV_DEBUG=nodma` keeps the WSI blit off SDMA, where
+it hangs for now.
 
 ## Changing the series
 

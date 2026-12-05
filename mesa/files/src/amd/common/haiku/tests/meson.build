@@ -43,3 +43,14 @@ if dep_vulkan_loader.found()
     install : false,
   )
 endif
+
+# radv_present_test: stage B4, a rotating triangle in a BWindow through VK_RENKU_surface (RenkuOS patches 6
+# and 7); dlopen()s libvulkan_radeon.so, since Haiku's own loader does not know VK_RENKU_surface
+executable(
+  'radv_present_test',
+  'radv_present_test.cpp',
+  include_directories : [inc_include],
+  cpp_args : ['-DVK_USE_PLATFORM_RENKU'],
+  dependencies : [dep_dl, cpp.find_library('be')],
+  install : false,
+)

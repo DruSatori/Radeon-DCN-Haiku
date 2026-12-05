@@ -7,10 +7,10 @@ This directory is the source of truth; a Mesa tree is always rebuilt from it wit
 
 | Path | What |
 |---|---|
-| `PINS` | Mesa version, tarball URL and sha256; the RenkuOSPorts commit whose patches 6 and 7 stage B will carry |
+| `PINS` | Mesa version, tarball URL and sha256; the RenkuOSPorts commit whose patches 6 and 7 stage B carries (patches 0001/0002) |
 | `files/` | new files, at their paths in the Mesa tree |
 | `files/src/amd/common/haiku/` | the `ac_drm_*` backend over `/dev/gpu/radeon_dcn_*` (`ac_haiku_*.c`, `gpu3d_client.[ch]`), the `amdgpu.h`, `xf86drm.h` and `sys/ioccom.h` stand-ins, `meson.build` |
-| `files/src/amd/common/haiku/tests/` | `ac_info_probe`, the stage A exit test (plan section 5) |
+| `files/src/amd/common/haiku/tests/` | `ac_info_probe` (stage A exit test, plan section 5), `radv_icd_smoke`, `radv_submit_test`, `radv_draw_test`, `radv_present_test` (stage B) |
 | `patches/` | `git format-patch` series of changes to existing Mesa files, applied in order |
 | `apply.sh` | tarball + `patches/` + `files/` + `../include/gpu3d*.h` -> a git tree |
 | `make_patchset.sh` | the same tree as one `mesa-<version>.patchset` (HaikuPorts / RenkuOSPorts form) |
@@ -20,7 +20,7 @@ This directory is the source of truth; a Mesa tree is always rebuilt from it wit
 
 ## Build (natively on Haiku)
 
-Needs gcc/g++ 13, meson, ninja, python3 with mako, pyyaml and packaging, glslang (for RADV's BVH shaders) and
+Needs gcc/g++ 13, meson, ninja, `expat_devel` (without it meson downloads expat 2.5.0 as a subproject), python3 with mako, pyyaml and packaging, glslang (for RADV's BVH shaders) and
 zlib/zstd headers. On hrev59866 (R1/beta6): `pkgman install mako_python3.14 pyyaml_python3.14
 packaging_python3.14 glslang`.
 
@@ -35,6 +35,7 @@ build/src/amd/common/haiku/tests/ac_info_probe            # [node] [cycles]
 ninja -C build -j4                                         # all of it, libvulkan_radeon.so included (not more than -j4)
 build/src/amd/common/haiku/tests/radv_icd_smoke build/src/amd/vulkan/libvulkan_radeon.so
 build/src/amd/common/haiku/tests/radv_submit_test [device]   # needs vulkan_loader_devel and the ICD json below
+build/src/amd/common/haiku/tests/radv_draw_test [iterations] [ppm]  # stage B3: pixel-exact triangle, offscreen
 build/src/amd/common/haiku/tests/radv_present_test 60 fifo build/src/amd/vulkan/libvulkan_radeon.so
 ```
 
@@ -49,7 +50,12 @@ an empty submit and the idle waits are checked on the CPU. `radv_buffer_meta_pat
 `radv_present_test` (stage B4) opens a BWindow, presents a rotating triangle through `VK_RENKU_surface` (patches 0001,
 0002) for the given seconds and prints fps and CPU cost; run it from the desktop session or over ssh. It dlopen()s the
 ICD, since Haiku's own loader does not know `VK_RENKU_surface`. The WSI blit runs on SDMA (radeon_dcn 0.3.0-17 or
-later; `RADV_DEBUG=nodma` keeps it on GFX).
+later; earlier drivers hung SDMA on the high-VA IB, `RADV_DEBUG=nodma` kept it on GFX). Every 10 s it prints the team's
+CPU per frame and area count (stage B5: a 10-minute run with no growth in either).
+`radv_draw_test` (stage B3) draws a triangle offscreen and checks every pixel off the edges on the CPU; it is also the
+concurrent load of the B5 IMMEDIATE soak.
+
+Last verified on RenkuOS hrev60072+1986 (haiku780, 2026-12-05).
 
 ## Changing the series
 

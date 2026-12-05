@@ -104,6 +104,14 @@ bool host_run_wr32(int cls, uint32 dword, uint32 mask, uint32 v);
  * VMID vmid's bank (GRBM_GFX_CNTL = vmid << 4), read the n registers (dwords), select 0 again; false:
  * refused */
 bool host_run_banked_rd32(uint32 vmid, const uint32* dwords, int n, uint32* out);
+/* step 13 C0/C1 (class RUN_HQD = gfx_hqd_runtime_allows): under the run-time lock, GRBM_GFX_CNTL = sel, then
+ * each op in order (wr: write v; else read into v), then GRBM_GFX_CNTL = 0; false: an op or sel refused,
+ * nothing done. The caller holds gpu3d_emit_lock (no reset's pipe select in between) */
+struct host_bank_op {
+	uint32 dword, v;
+	bool wr;
+};
+bool host_run_hqd(uint32 sel, struct host_bank_op* op, int n);
 
 uint32 trace_seq(void);
 /* reports the writes since seq: totals, refused per register (with caller), SMU messages */
@@ -222,6 +230,13 @@ device_hooks* gpu3d_find(const char* name);
  * tests, gpu3d_dev.c); B_DEV_INVALID_IOCTL: not one of them. free: the scheduler and the heap at unload */
 status_t gpu3d_command(const char* cmd);
 void gpu3d_free(void);
+/* step 13 C0/C1: gfx.c's HQD bank batches take the scheduler's emit lock (false: no scheduler); cmp_reset: the
+ * L1 reset (gfx_reset) under it, refused (B_BUSY) while a 3D client is open */
+bool gpu3d_emit_lock(bool on);
+status_t gpu3d_cmp_reset(void);
+/* gfx.c step 13 C0/C1 dev commands: "cmp-survey", "cmp-ring <n> <wptr|poll1|poll>", "cmp-reset";
+ * B_DEV_INVALID_IOCTL: not one of them */
+status_t gfx_cmp_command(const char* cmd);
 void psp_ring_stop(const char* s);
 void psp_free(void);
 

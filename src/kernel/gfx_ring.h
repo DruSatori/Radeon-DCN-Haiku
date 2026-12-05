@@ -153,6 +153,42 @@
 #define CP_GFX_HQD_ACTIVE			0x0c380	/* 0x1e80 */
 #define CP_HQD_ACTIVE				0x0c82c	/* 0x1fab */
 #define CP_SOFT_RESET_CNTL			0x0c6e4	/* 0x1f59; CMP_HQD_REG_RESET bit 2 */
+/* step 13 C0/C1 (docs/3D-STEP13-PLAN.md 1.1): the MEC HQD registers, banked by GRBM_GFX_CNTL me/pipe/queue
+ * (gc_11_0_0_offset.h, BASE_IDX 0). CP_MQD_BASE_ADDR .. CP_HQD_PQ_WPTR_HI is the block hqd_load_v11
+ * (amdgpu_amdkfd_gfx_v11.c:197-202) writes from the MQD, v11_compute_mqd dwords 128.. */
+#define CP_MQD_BASE_ADDR			0x0c824	/* 0x1fa9 */
+#define CP_HQD_VMID				0x0c830	/* 0x1fac */
+#define CP_HQD_PERSISTENT_STATE			0x0c834	/* 0x1fad */
+#define CP_HQD_QUANTUM				0x0c840	/* 0x1fb0 */
+#define CP_HQD_PQ_BASE				0x0c844	/* 0x1fb1, _HI + 4 */
+#define CP_HQD_PQ_RPTR				0x0c84c	/* 0x1fb3 */
+#define CP_HQD_PQ_RPTR_REPORT_ADDR		0x0c850	/* 0x1fb4, _HI + 4 */
+#define CP_HQD_PQ_WPTR_POLL_ADDR		0x0c858	/* 0x1fb6, _HI + 4 */
+#define CP_HQD_PQ_DOORBELL_CONTROL		0x0c860	/* 0x1fb8 */
+#define CP_HQD_PQ_CONTROL			0x0c868	/* 0x1fba */
+#define CP_HQD_IB_CONTROL			0x0c878	/* 0x1fbe */
+#define CP_HQD_DEQUEUE_REQUEST			0x0c884	/* 0x1fc1: never written but 0 (plan 5) */
+#define CP_MQD_CONTROL				0x0c8ac	/* 0x1fcb */
+#define CP_HQD_EOP_BASE_ADDR			0x0c8b8	/* 0x1fce, _HI + 4 */
+#define CP_HQD_EOP_CONTROL			0x0c8c0	/* 0x1fd0 */
+#define CP_HQD_EOP_RPTR				0x0c8c4	/* 0x1fd1; INIT_FETCHER bit 31 */
+#define CP_HQD_CTX_SAVE_BASE_ADDR_LO		0x0c8d0	/* 0x1fd4 */
+#define CP_HQD_ERROR				0x0c8f0	/* 0x1fdc */
+#define CP_HQD_PQ_WPTR_LO			0x0c8fc	/* 0x1fdf */
+#define CP_HQD_PQ_WPTR_HI			0x0c900	/* 0x1fe0 */
+#define CP_HQD_DEQUEUE_STATUS			0x0c920	/* 0x1fe8 */
+#define CP_PQ_WPTR_POLL_CNTL			0x0c20c	/* 0x1e23: PERIOD 7:0, EN bit 31 (not banked) */
+#define CP_PQ_WPTR_POLL_CNTL1			0x0c210	/* 0x1e24: QUEUE_MASK (pipe * 4 + queue) */
+#define CP_ME1_PIPE0_INT_CNTL			0x0c214	/* 0x1e25 */
+#define CP_PQ_STATUS				0x0c2e0	/* 0x1e58 */
+#define CP_CPC_STATUS				0x08210	/* 0x0e24, BUSY_STAT + 4, STALLED_STAT1 + 8 */
+#define CP_MEC1_INSTR_PNTR			0x086a0	/* 0x0f48 */
+#define CP_MES_CNTL				0x3201c	/* 0x2807 BASE_IDX 1 */
+#define CP_MES_INSTR_PNTR			0x3204c	/* 0x2813 BASE_IDX 1, banked by pipe (me 3) */
+#define CP_MES_GP3_LO				0x32124	/* 0x2849 BASE_IDX 1: the MES firmware's version, me 3 */
+#define CP_MEC_RS64_CNTL			0x32410	/* 0x2904 BASE_IDX 1 */
+#define RLC_CP_SCHEDULERS			0x2a628	/* 0x098a BASE_IDX 1 */
+#define RCC_DOORBELL_APER_EN			0x03780	/* nbio_7_7_0 0x00c0 + segment 2 0xd20 (nbio_v7_7.c:107-117) */
 #define RLC_SAFE_MODE				0x2a600	/* 0x0980 BASE_IDX 1; CMD bit 0, MESSAGE 4:1 */
 #define RLC_CNTL				0x3b000	/* 0x4c00 BASE_IDX 1; RLC_ENABLE_F32 bit 0 */
 /* S8 SDMA0 queue 0 (sdma_v6_0.c:471-618) */
@@ -250,6 +286,11 @@ bool gfx_reset_runtime_allows(uint32 byteoff, uint32 v);
  * SDMA0_QUEUE0_PREEMPT, and GRBM_SOFT_RESET only with the value 0 or GRBM_SOFT_RESET_SDMA0 (never the CP, RLC,
  * display or any other block) */
 bool gfx_sdma_reset_runtime_allows(uint32 byteoff, uint32 v);
+/* step 13 C0/C1 (RUN_HQD, trace.c host_run_hqd): a bank select sel of GRBM_GFX_CNTL is ME1 pipe 0-3 queue 0-3 or
+ * ME3 (MES) pipe 0-1 queue 0, VMID 0; any register may be read in it; a write (wr) only with sel ME1 pipe 0 queue 0
+ * (GFX_HQD_SEL) to CP_MQD_BASE_ADDR .. CP_HQD_PQ_WPTR_HI (CP_HQD_DEQUEUE_REQUEST only 0) or CP_PQ_WPTR_POLL_CNTL(1) */
+#define GFX_HQD_SEL	(1u << 2)	/* soc21_grbm_select(1, 0, 0, 0) */
+bool gfx_hqd_runtime_allows(uint32 sel, uint32 byteoff, uint32 v, bool wr);
 
 /*
  * The GFX window (host.h GFX_CARVE_OFFSET): the firmware staging area of S2 first (it must stay
@@ -258,13 +299,13 @@ bool gfx_sdma_reset_runtime_allows(uint32 byteoff, uint32 v);
  */
 enum { GFX_SLOT_FW, GFX_SLOT_PT, GFX_SLOT_SCRATCH, GFX_SLOT_DUMMY, GFX_SLOT_WB, GFX_SLOT_GFX_RING,
 	GFX_SLOT_SDMA_RING, GFX_SLOT_GFX_IB, GFX_SLOT_SDMA_IB, GFX_SLOT_CSB, GFX_SLOT_GFX_RING1, GFX_SLOT_GFX_MQD,
-	GFX_SLOT_IH_RING, GFX_SLOTS };
+	GFX_SLOT_IH_RING, GFX_SLOT_CMP_RING, GFX_SLOT_CMP_MQD, GFX_SLOT_CMP_EOP, GFX_SLOTS };
 struct gfx_slot {
 	const char* name;
 	uint32 off, size, align;
 };
 extern const struct gfx_slot gfx_layout[GFX_SLOTS];
-#define GFX_WIN_USED	0x24e000u	/* end of the last slot */
+#define GFX_WIN_USED	0x252000u	/* end of the last slot */
 #define GFX_RING_BYTES	0x2000u		/* 8 KiB each, Linux's default (spec 5.5) */
 #define IH_RING_BYTES	0x40000u	/* 256 KiB, IH_RING_SIZE (amdgpu_ih.h:30) */
 /* write-back page slots (byte offsets in GFX_SLOT_WB; 8-byte aligned where 64-bit) */
@@ -280,7 +321,11 @@ extern const struct gfx_slot gfx_layout[GFX_SLOTS];
 #define WB_GFX1_RPTR	0x48	/* gfx ring 1 (pipe 1) */
 #define WB_GFX1_WPTR	0x50
 #define WB_IH_WPTR	0x58	/* IH ring 0 wptr write-back (IH_RB_WPTR format) */
-#define WB_USED		0x60
+#define WB_CMP_RPTR	0x60	/* step 13 C1: the MEC queue's rptr report (dwords) */
+#define WB_CMP_WPTR	0x68	/* its 64-bit wptr poll (dwords) */
+#define WB_CMP_FENCE	0x70	/* its RELEASE_MEM64 target */
+#define WB_CMP_DST	0x78	/* its WRITE_DATA target */
+#define WB_USED		0x80
 /* the layout fits a window of win bytes, every slot aligned and after the previous one, the
  * firmware (fw_total bytes) inside its slot, the write-back slots inside their page */
 bool gfx_layout_ok(uint32 fw_total, uint64 win, const char** why);

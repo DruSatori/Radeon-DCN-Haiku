@@ -2443,6 +2443,32 @@ vm_job(const char* p)
 	return st;
 }
 
+/* step 13 C0/C1 (gfx.c cmp-*): an HQD bank batch never lands between a reset's pipe selects */
+bool
+gpu3d_emit_lock(bool on)
+{
+	if (sEmitLock < 0)
+		return false;
+	if (on)
+		acquire_sem(sEmitLock);
+	else
+		release_sem(sEmitLock);
+	return true;
+}
+
+status_t
+gpu3d_cmp_reset(void)
+{
+	if (sEmitLock < 0)
+		return B_NO_INIT;
+	if (atomic_get(&sClients) != 0)
+		return B_BUSY;	/* gfx_reset completes every job on the ring; no client's job may be there unmarked */
+	acquire_sem(sEmitLock);
+	bool ok = gfx_reset();
+	release_sem(sEmitLock);
+	return ok ? B_OK : B_ERROR;
+}
+
 /*
  * gpu3d                                   the counters (objects alive, heap, retire paths)
  * gpu3d-fence <client> <fence> <point> [nointr]

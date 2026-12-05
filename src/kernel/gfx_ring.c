@@ -136,6 +136,21 @@ gfx_sdma_reset_runtime_allows(uint32 byteoff, uint32 v)
 }
 
 bool
+gfx_hqd_runtime_allows(uint32 sel, uint32 byteoff, uint32 v, bool wr)
+{
+	uint32 me = (sel >> 2) & 3, pipe = sel & 3, queue = (sel >> 8) & 7;
+	if ((sel & ~0x70fu) != 0 || queue > 3 || !(me == 1 || (me == 3 && pipe <= 1 && queue == 0)))
+		return false;	/* VMID, context or another ME selected */
+	if (!wr)
+		return true;
+	if (sel != GFX_HQD_SEL || byteoff % 4 != 0)
+		return false;
+	if (byteoff == CP_PQ_WPTR_POLL_CNTL || byteoff == CP_PQ_WPTR_POLL_CNTL1)
+		return true;
+	return byteoff >= CP_MQD_BASE_ADDR && byteoff <= CP_HQD_PQ_WPTR_HI && (byteoff != CP_HQD_DEQUEUE_REQUEST || v == 0);
+}
+
+bool
 gfx_gate_allows(int stage, uint32 byteoff)
 {
 	uint32 n;
@@ -160,6 +175,9 @@ const struct gfx_slot gfx_layout[GFX_SLOTS] = {
 	{ "gfx ring 1", 0x20b000, GFX_RING_BYTES, 0x1000 },	/* pipe 1 (F32: 2 gfx pipes) */
 	{ "gfx MQD", 0x20d000, 0x1000, 0x1000 },	/* v11_gfx_mqd, 512 dwords */
 	{ "IH ring 0", 0x20e000, IH_RING_BYTES, 0x1000 },	/* base >> 8 */
+	{ "compute ring", 0x24e000, GFX_RING_BYTES, 0x1000 },	/* step 13 C1: MEC ME1 pipe 0 queue 0, base >> 8 */
+	{ "compute MQD", 0x250000, 0x1000, 0x1000 },		/* v11_compute_mqd */
+	{ "compute EOP", 0x251000, 0x1000, 0x1000 },		/* GFX11_MEC_HPD_SIZE 2048 used, base >> 8 */
 };
 
 bool
@@ -184,7 +202,8 @@ gfx_layout_ok(uint32 fw_total, uint64 win, const char** why)
 		end = (uint64)s->off + s->size;
 	}
 	if (end != GFX_WIN_USED || WB_USED > gfx_layout[GFX_SLOT_WB].size
-		|| WB_GFX_WPTR % 8 || WB_SDMA_RPTR % 8 || WB_SDMA_WPTR % 8 || WB_GFX1_WPTR % 8) {
+		|| WB_GFX_WPTR % 8 || WB_SDMA_RPTR % 8 || WB_SDMA_WPTR % 8 || WB_GFX1_WPTR % 8 || WB_CMP_WPTR % 8
+		|| WB_CMP_FENCE % 8) {
 		*why = "write-back slots / GFX_WIN_USED";
 		return false;
 	}

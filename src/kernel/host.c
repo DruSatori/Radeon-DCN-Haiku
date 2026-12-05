@@ -4227,6 +4227,12 @@ rdcn_write(void* cookie, off_t pos, const void* buf, size_t* len)
 			*len = 0;
 		return st;
 	}
+	if (strncmp(cmd, "cmp-", 4) == 0) {	/* 3D step 13 C0/C1: the MEC compute HQD experiment (gfx.c) */
+		status_t st = gfx_cmp_command(cmd);
+		if (st != B_OK)
+			*len = 0;
+		return st;
+	}
 	if (strncmp(cmd, "gpu3d", 5) == 0) {	/* 3D steps 4-5: counters and kernel jobs (gpu3d_dev.c) */
 		status_t st = gpu3d_command(cmd);
 		if (st == B_OK && strcmp(cmd, "gpu3d") == 0)	/* step 9: the hang matrix's display check */

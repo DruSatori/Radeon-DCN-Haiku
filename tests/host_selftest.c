@@ -1959,6 +1959,26 @@ gfx_ring_cases(void)
 		" gc_11_0_0_offset.h agree with context 0 / engine 17), no PT base, SH_MEM_BASES in GATE_GC, RUN_VM"
 		" = GCVM_L2_PROTECTION_FAULT_CNTL only; RUN_BANK (step 7) = GRBM_GFX_CNTL with a VMID select only; the"
 		" per-VMID register offsets of the U1 read-back");
+	/* step 13 C0/C1: RUN_HQD = ME1 pipe/queue (or ME3 pipe 0/1) bank reads; writes only in ME1.0.0 to the
+	 * hqd_load_v11 block and the poll registers, never a dequeue request */
+	uint32 hqdHits = 0;
+	for (uint32 b = 0; b < 0x80000; b += 4)
+		hqdHits += gfx_hqd_runtime_allows(GFX_HQD_SEL, b, 0, true);
+	check(hqdHits == (CP_HQD_PQ_WPTR_HI - CP_MQD_BASE_ADDR) / 4 + 1 + 2 && gfx_hqd_runtime_allows(0x304, SH_MEM_CONFIG, 0, false)
+		&& gfx_hqd_runtime_allows(0xd, CP_MES_GP3_LO, 0, false) && !gfx_hqd_runtime_allows(0xe, 0, 0, false)
+		&& !gfx_hqd_runtime_allows(0x14, 0, 0, false) && !gfx_hqd_runtime_allows(0x0, 0, 0, false)
+		&& !gfx_hqd_runtime_allows(0x404, 0, 0, false) && !gfx_hqd_runtime_allows(0x5, CP_HQD_ACTIVE, 0, true)
+		&& !gfx_hqd_runtime_allows(GFX_HQD_SEL, CP_HQD_DEQUEUE_REQUEST, 1, true)
+		&& gfx_hqd_runtime_allows(GFX_HQD_SEL, CP_HQD_DEQUEUE_REQUEST, 0, true)
+		&& !gfx_hqd_runtime_allows(GFX_HQD_SEL, RLC_CP_SCHEDULERS, 0, true)
+		&& CP_MQD_BASE_ADDR == (0x1260 + 0x1fa9) * 4 && CP_HQD_PQ_WPTR_LO == (0x1260 + 0x1fdf) * 4
+		&& CP_HQD_ACTIVE == (0x1260 + 0x1fab) * 4 && CP_MQD_CONTROL == (0x1260 + 0x1fcb) * 4
+		&& CP_HQD_EOP_RPTR == (0x1260 + 0x1fd1) * 4 && CP_PQ_WPTR_POLL_CNTL1 == (0x1260 + 0x1e24) * 4
+		&& CP_MES_GP3_LO == (0xa000 + 0x2849) * 4 && RLC_CP_SCHEDULERS == (0xa000 + 0x98a) * 4
+		&& gfx_layout[GFX_SLOT_CMP_RING].off % 256 == 0 && gfx_layout[GFX_SLOT_CMP_EOP].off % 256 == 0
+		&& WB_CMP_FENCE % 8 == 0 && WB_CMP_DST + 4 <= WB_USED,
+		"step 13 RUN_HQD: ME1/ME3 bank reads, ME1 pipe 0 queue 0 writes only to CP_MQD_BASE_ADDR..CP_HQD_PQ_WPTR_HI"
+		" (dequeue request only 0) and CP_PQ_WPTR_POLL_CNTL(1); HQD offsets from gc_11_0_0_offset.h; compute slots");
 	/* step 9: RUN_RESET = GATE_GC_RING's list + GRBM_SOFT_RESET (only the CP/GFX/CPF/CPC/CPG bits),
 	 * CP_SOFT_RESET_CNTL, RLC_SAFE_MODE, CP_DEBUG (offsets: gc_11_0_0_offset.h, BASE_IDX 0 / 1); not
 	 * CP_VMID_RESET (0x1e53) or CP_GFX_INDEX_MUTEX (0x1e78), Linux's handshake the reset leaves out */

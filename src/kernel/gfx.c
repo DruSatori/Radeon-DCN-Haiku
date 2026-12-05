@@ -50,6 +50,7 @@ static int sResetCls = RUN_RESET;	/* step 10: RUN_SDMA_RESET while sdma_reset ru
 static struct gpu3d_ring sGfx, sSdma;
 static bool sCpLive, sSdmaLive;
 static uint32 sPkt[GFX_CSB_DWORDS + 256];	/* packet staging: the clear state + its pad */
+static volatile bool sCmpUp;	/* step 13 C1: the compute HQD is active (gfx_reset clears it) */
 
 static uint32
 rd(uint32 off)
@@ -1816,6 +1817,7 @@ gfx_reset(void)
 	report("%s: S6 state after the reset (not rewritten): SH_MEM_CONFIG 0x%08x -> 0x%08x, GRBM_CNTL 0x%08x ->"
 		" 0x%08x, TCP_CNTL 0x%08x -> 0x%08x, CPF_GCR_CNTL 0x%08x -> 0x%08x; %d writes\n", s, cfg0, rd(SH_MEM_CONFIG),
 		grbm0, rd(GRBM_CNTL), tcp0, rd(TCP_CNTL), gcr0, rd(CPF_GCR_CNTL), sW);
+	sCmpUp = false;	/* step 13 C1: CMP_HQD_REG_RESET cleared the compute HQD */
 	if (ok) {
 		sGfx.seq = seq;	/* the timeline goes on: every job emitted before the reset counts as reached */
 		*(volatile uint64*)wb(WB_GFX_FENCE) = seq;
@@ -1901,4 +1903,306 @@ sdma_reset(void)
 	if (ok)
 		kq_retire(1, false, true);
 	return ok;
+}
+
+/*
+ * Step 13 C0/C1 (docs/3D-STEP13-PLAN.md 6, D16/D17): does the F32 MEC firmware run a compute HQD that no MES or
+ * KIQ mapped? Dev commands only, no SUBMIT; gfx ring 0 keeps running.
+ * cmp-survey (C0): read only: the BARs, the MEC/MES firmware headers, the CPC/MES/RLC-scheduler/doorbell
+ *   registers, the MES pipes' version and the 16 HQDs of ME1 through GRBM_GFX_CNTL bank selects (the only writes).
+ * cmp-ring <n> <kick> (C1): MEC ME1 pipe 0 queue 0 as a kernel queue at VMID 0 in the GFX window. The MQD as
+ *   gfx_v11_0_compute_mqd_init fills it (gfx_v11_0.c:4382-4525: PRIV_STATE | KMD_QUEUE, no doorbell, 2 KiB EOP,
+ *   8 KiB ring), loaded as hqd_load_v11 (amdgpu_amdkfd_gfx_v11.c:165-257: the register block from the MQD, the
+ *   EOP fetcher, ACTIVE), except that DOORBELL_EN stays 0 and RLC_CP_SCHEDULERS (KFD's HIQ marker) is left alone.
+ *   Then n jobs, each WRITE_DATA of a pattern + RELEASE_MEM64 of its seq (INT_SEL 0), kicked by kick: wptr (CPU
+ *   write of CP_HQD_PQ_WPTR_LO/HI in the queue's bank), poll1 (hqd_load_v11's one-shot CP_PQ_WPTR_POLL_CNTL1
+ *   trigger on the wptr write-back) or poll (CP_PQ_WPTR_POLL_CNTL.EN, periodic), each waited for (JOB_US), its
+ *   pattern and fence checked. Then the poll registers as found and, when idle, CP_HQD_ACTIVE 0 (as
+ *   gfx_v11_0_kiq_init_register's SR-IOV path); never a dequeue request (no context-save area, plan 5). A timeout
+ *   leaves the HQD active: cmp-reset (gfx_reset, L1, CMP_HQD_REG_RESET) clears it.
+ * Every bank batch is host_run_hqd (RUN_HQD) under gpu3d_emit_lock.
+ */
+#define MQD_HQD		128	/* v11_compute_mqd.cp_mqd_base_addr_lo: CP_MQD_BASE_ADDR's dword */
+#define HQD_REGS	((CP_HQD_PQ_WPTR_HI - CP_MQD_BASE_ADDR) / 4 + 1)
+#define HQD(reg)	(MQD_HQD + ((reg) - CP_MQD_BASE_ADDR) / 4)
+static int32 sCmpBusy;
+static struct gpu3d_ring sCmp;
+static uint32 sCmpPkt[256];
+
+static bool
+hqd_batch(uint32 sel, struct host_bank_op* op, int n)
+{
+	if (!gpu3d_emit_lock(true))
+		return false;
+	bool ok = host_run_hqd(sel, op, n);
+	gpu3d_emit_lock(false);
+	return ok;
+}
+
+/* one ME1 HQD's registers, read in its bank; *active its CP_HQD_ACTIVE (NULL: not wanted) */
+static bool
+hqd_report(const char* s, uint32 pipe, uint32 queue, uint32* active)
+{
+	static const struct { const char* name; uint32 off; } kHqd[] = {
+		{ "ACTIVE", CP_HQD_ACTIVE }, { "VMID", CP_HQD_VMID }, { "MQD", CP_MQD_BASE_ADDR },
+		{ "MQD_HI", CP_MQD_BASE_ADDR + 4 }, { "PQ_BASE", CP_HQD_PQ_BASE }, { "PQ_CNTL", CP_HQD_PQ_CONTROL },
+		{ "RPTR", CP_HQD_PQ_RPTR }, { "WPTR", CP_HQD_PQ_WPTR_LO }, { "DOORBELL", CP_HQD_PQ_DOORBELL_CONTROL },
+		{ "DEQ_REQ", CP_HQD_DEQUEUE_REQUEST }, { "DEQ_ST", CP_HQD_DEQUEUE_STATUS }, { "EOP", CP_HQD_EOP_BASE_ADDR },
+		{ "EOP_CNTL", CP_HQD_EOP_CONTROL }, { "EOP_RPTR", CP_HQD_EOP_RPTR }, { "CTX_SAVE", CP_HQD_CTX_SAVE_BASE_ADDR_LO },
+		{ "ERROR", CP_HQD_ERROR },
+	};
+	enum { N = sizeof(kHqd) / sizeof(kHqd[0]) };
+	struct host_bank_op op[N];
+	char line[400];
+	int len = 0;
+	for (int i = 0; i < N; i++)
+		op[i] = (struct host_bank_op){ kHqd[i].off / 4, 0, false };
+	if (!hqd_batch(1u << 2 | pipe | queue << 8, op, N)) {
+		report("%s: ME1 pipe %u queue %u: bank read refused\n", s, pipe, queue);
+		return false;
+	}
+	for (int i = 0; i < N && len < (int)sizeof(line); i++)
+		len += snprintf(line + len, sizeof(line) - len, " %s %08x", kHqd[i].name, op[i].v);
+	report("%s: ME1.%u.%u:%s\n", s, pipe, queue, line);
+	if (active != NULL)
+		*active = op[0].v;
+	return true;
+}
+
+static status_t
+cmp_survey(void)
+{
+	const char* s = "cmp-survey";
+	const pci_info* p = &gHost.pci;
+	static const struct { const char* name; uint32 off; } kCp[] = {
+		{ "CP_MEC_CNTL", CP_MEC_CNTL }, { "CP_MEC_RS64_CNTL", CP_MEC_RS64_CNTL }, { "CP_MES_CNTL", CP_MES_CNTL },
+		{ "CP_MEC1_INSTR_PNTR", CP_MEC1_INSTR_PNTR }, { "CP_CPC_STATUS", CP_CPC_STATUS },
+		{ "CP_CPC_BUSY_STAT", CP_CPC_STATUS + 4 }, { "CP_CPC_STALLED_STAT1", CP_CPC_STATUS + 8 },
+		{ "CP_STAT", CP_STAT_REG }, { "GRBM_STATUS", GRBM_STATUS_REG }, { "RLC_CP_SCHEDULERS", RLC_CP_SCHEDULERS },
+		{ "CP_PQ_STATUS", CP_PQ_STATUS }, { "CP_PQ_WPTR_POLL_CNTL", CP_PQ_WPTR_POLL_CNTL },
+		{ "CP_PQ_WPTR_POLL_CNTL1", CP_PQ_WPTR_POLL_CNTL1 }, { "CP_ME1_PIPE0_INT_CNTL", CP_ME1_PIPE0_INT_CNTL },
+		{ "CP_MEC_DOORBELL_RANGE_LOWER", CP_MEC_DOORBELL_RANGE_LOWER },
+		{ "CP_MEC_DOORBELL_RANGE_UPPER", CP_MEC_DOORBELL_RANGE_UPPER },
+		{ "CP_RB_DOORBELL_RANGE_LOWER", CP_RB_DOORBELL_RANGE_LOWER },
+		{ "CP_RB_DOORBELL_RANGE_UPPER", CP_RB_DOORBELL_RANGE_UPPER },
+		{ "RCC_DOORBELL_APER_EN", RCC_DOORBELL_APER_EN }, { "GCVM_FAULT_STATUS", GCVM_L2_PROTECTION_FAULT_STATUS },
+	};
+	for (int i = 0; i < 6; i++)
+		report("%s: BAR%d 0x%08x size 0x%08x flags 0x%02x\n", s, i, p->u.h0.base_registers[i],
+			p->u.h0.base_register_sizes[i], p->u.h0.base_register_flags[i]);
+	report("%s: firmware headers: MEC ucode 0x%08x feature %u, MES (sched pipe) ucode 0x%08x, MES1 (KIQ pipe) ucode"
+		" 0x%08x\n", s, gHost.g3.fw[GFX_FW_MEC][0], gHost.g3.fw[GFX_FW_MEC][1], gHost.g3.fw[GFX_FW_MES][0],
+		gHost.g3.fw[GFX_FW_MES1][0]);
+	for (size_t i = 0; i < sizeof(kCp) / sizeof(kCp[0]); i++)
+		report("%s: %-28s [0x%05x] 0x%08x\n", s, kCp[i].name, kCp[i].off, rd(kCp[i].off));
+	for (uint32 pipe = 0; pipe < 2; pipe++) {	/* mes_v11_0_get_fw_version: soc21_grbm_select(3, pipe, 0, 0) */
+		struct host_bank_op op[2] = { { CP_MES_GP3_LO / 4, 0, false }, { CP_MES_INSTR_PNTR / 4, 0, false } };
+		if (!hqd_batch(3u << 2 | pipe, op, 2)) {
+			report("%s: MES pipe %u: bank read refused\n", s, pipe);
+			return B_NOT_ALLOWED;
+		}
+		report("%s: MES pipe %u: CP_MES_GP3_LO (firmware version) 0x%08x CP_MES_INSTR_PNTR 0x%08x\n", s, pipe,
+			op[0].v, op[1].v);
+	}
+	for (uint32 pipe = 0; pipe < 4; pipe++)
+		for (uint32 q = 0; q < 4; q++)
+			if (!hqd_report(s, pipe, q, NULL))
+				return B_NOT_ALLOWED;
+	report("%s: done; written: GRBM_GFX_CNTL bank selects only, each set back to 0\n", s);
+	return B_OK;
+}
+
+static uint64
+cmp_fence(void)
+{
+	return *(volatile uint64*)wb(WB_CMP_FENCE);
+}
+
+/* the wptr write-back always (the polls read it), then kick 0: the HQD's wptr registers, 1: the one-shot poll */
+static bool
+cmp_kick(int kick)
+{
+	volatile uint32* pw = wb(WB_CMP_WPTR);
+	pw[0] = (uint32)sCmp.wptr;
+	pw[1] = (uint32)(sCmp.wptr >> 32);
+	if (kick == 2)
+		return true;
+	struct host_bank_op op[2] = { { CP_HQD_PQ_WPTR_LO / 4, (uint32)sCmp.wptr, true },
+		{ CP_HQD_PQ_WPTR_HI / 4, (uint32)(sCmp.wptr >> 32), true } };
+	if (kick == 1)
+		op[0] = (struct host_bank_op){ CP_PQ_WPTR_POLL_CNTL1 / 4, 1, true };	/* QUEUE_MASK: pipe 0 queue 0 */
+	return hqd_batch(GFX_HQD_SEL, op, kick == 1 ? 1 : 2);
+}
+
+static status_t
+cmp_ring(uint32 n, int kick)
+{
+	const char* s = "cmp-ring";
+	static const char* const kKick[] = { "CPU CP_HQD_PQ_WPTR write", "one-shot wptr poll (CP_PQ_WPTR_POLL_CNTL1)",
+		"periodic wptr poll (CP_PQ_WPTR_POLL_CNTL.EN)" };
+	uint32 active = 0, good = 0, badPat = 0, badFence = 0, k, v;
+	bigtime_t dt, worst = 0;
+	if (!sCpLive || sRunDead || sHungSeq != 0 || (rd(CP_MEC_CNTL) & 1u << 30) != 0) {
+		report("%s: gfx ring 0 or MEC ME1 not running (CP_MEC_CNTL 0x%08x)\n", s, rd(CP_MEC_CNTL));
+		return B_NO_INIT;
+	}
+	if (sCmpUp) {
+		report("%s: the HQD is still active from a run that did not finish: cmp-reset first\n", s);
+		return B_BUSY;
+	}
+	if (!hqd_report(s, 0, 0, &active))
+		return B_NOT_ALLOWED;
+	if ((active & 1) != 0) {
+		report("%s: ME1 pipe 0 queue 0 is active and not ours: not touched\n", s);
+		return B_BUSY;
+	}
+	uint32 ringOff = gfx_layout[GFX_SLOT_CMP_RING].off, mqdOff = gfx_layout[GFX_SLOT_CMP_MQD].off;
+	uint32 eopOff = gfx_layout[GFX_SLOT_CMP_EOP].off;
+	uint64 ring = win_mc(ringOff), mqd = win_mc(mqdOff), eop = win_mc(eopOff);
+	if (!zero(s, ringOff, GFX_RING_BYTES) || !zero(s, mqdOff, 0x1000) || !zero(s, eopOff, 0x1000))
+		return B_ERROR;
+	wb(WB_CMP_RPTR)[0] = wb(WB_CMP_WPTR)[0] = wb(WB_CMP_WPTR)[1] = 0;
+	wb(WB_CMP_FENCE)[0] = wb(WB_CMP_FENCE)[1] = 0;
+	/* gfx_v11_0_compute_mqd_init */
+	volatile uint32* m = win(mqdOff);
+	m[0] = 0xc0310800;	/* header */
+	m[11] = 1;		/* compute_pipelinestat_enable */
+	for (int i = 23; i <= 26; i++)
+		m[i] = 0xffffffff;	/* compute_static_thread_mgmt_se0-3 */
+	m[32] = 7;		/* compute_misc_reserved */
+	m[HQD(CP_HQD_EOP_BASE_ADDR)] = (uint32)(eop >> 8);
+	m[HQD(CP_HQD_EOP_BASE_ADDR) + 1] = (uint32)(eop >> 40);
+	m[HQD(CP_HQD_EOP_CONTROL)] = 8;	/* default 6, EOP_SIZE (5:0) order_base_2(2048 / 4) - 1 */
+	m[HQD(CP_MQD_BASE_ADDR)] = (uint32)mqd & ~3u;
+	m[HQD(CP_MQD_BASE_ADDR) + 1] = (uint32)(mqd >> 32);
+	m[HQD(CP_MQD_CONTROL)] = 0x100;	/* default, VMID 0 */
+	m[HQD(CP_HQD_PQ_BASE)] = (uint32)(ring >> 8);
+	m[HQD(CP_HQD_PQ_BASE) + 1] = (uint32)(ring >> 40);
+	/* default 0x00308509 with QUEUE_SIZE order(8 KiB / 4) - 1, RPTR_BLOCK_SIZE order(4 KiB / 4) - 1,
+	 * UNORD_DISPATCH, PRIV_STATE and KMD_QUEUE (a kernel queue) */
+	m[HQD(CP_HQD_PQ_CONTROL)] = (0x00308509u & ~0x3f3fu) | 10u | 9u << 8 | 1u << 28 | 1u << 30 | 1u << 31;
+	m[HQD(CP_HQD_PQ_RPTR_REPORT_ADDR)] = (uint32)wb_mc(WB_CMP_RPTR) & ~3u;
+	m[HQD(CP_HQD_PQ_RPTR_REPORT_ADDR) + 1] = (uint32)(wb_mc(WB_CMP_RPTR) >> 32) & 0xffff;
+	m[HQD(CP_HQD_PQ_WPTR_POLL_ADDR)] = (uint32)wb_mc(WB_CMP_WPTR) & ~3u;
+	m[HQD(CP_HQD_PQ_WPTR_POLL_ADDR) + 1] = (uint32)(wb_mc(WB_CMP_WPTR) >> 32) & 0xffff;
+	m[HQD(CP_HQD_PERSISTENT_STATE)] = 0x0be05501;	/* default, PRELOAD_SIZE 0x55 */
+	m[HQD(CP_HQD_IB_CONTROL)] = 0x00300000;	/* default, MIN_IB_AVAIL_SIZE 3 */
+	m[HQD(CP_HQD_QUANTUM)] = 1u | 1u << 4 | 1u << 8;	/* QUANTUM_EN, SCALE 1, DURATION 1 */
+	/* hqd_load_v11 */
+	uint32 poll0 = rd(CP_PQ_WPTR_POLL_CNTL), poll1 = rd(CP_PQ_WPTR_POLL_CNTL1);
+	uint32 vmf0 = ih_seen(IH_CLIENT_GFX, IH_SRC_VM_FAULT), eop0 = ih_seen(IH_CLIENT_GRBM_CP, IH_SRC_CP_EOP);
+	static struct host_bank_op op[HQD_REGS + 6];
+	int no = 0;
+	for (uint32 i = 0; i < HQD_REGS; i++)
+		op[no++] = (struct host_bank_op){ CP_MQD_BASE_ADDR / 4 + i, m[MQD_HQD + i], true };
+	op[no++] = (struct host_bank_op){ CP_HQD_PQ_DOORBELL_CONTROL / 4, m[HQD(CP_HQD_PQ_DOORBELL_CONTROL)], true };
+	if (kick != 0)	/* the one-shot poll with wptr == rptr == 0 */
+		op[no++] = (struct host_bank_op){ CP_PQ_WPTR_POLL_CNTL1 / 4, 1, true };
+	if (kick == 2)
+		op[no++] = (struct host_bank_op){ CP_PQ_WPTR_POLL_CNTL / 4, poll0 | 1u << 31, true };
+	op[no++] = (struct host_bank_op){ CP_HQD_EOP_RPTR / 4, m[HQD(CP_HQD_EOP_RPTR)] | 1u << 31, true };	/* INIT_FETCHER */
+	op[no++] = (struct host_bank_op){ CP_HQD_ACTIVE / 4, 1, true };
+	report("%s: MQD at MC 0x%llx, ring 0x%llx (8 KiB), EOP 0x%llx; PQ_CONTROL 0x%08x; kick: %s; poll CNTL 0x%08x"
+		" CNTL1 0x%08x as found\n", s, (unsigned long long)mqd, (unsigned long long)ring, (unsigned long long)eop,
+		m[HQD(CP_HQD_PQ_CONTROL)], kKick[kick], poll0, poll1);
+	if (!hqd_batch(GFX_HQD_SEL, op, no)) {
+		report("%s: the HQD load was refused (nothing written)\n", s);
+		return B_NOT_ALLOWED;
+	}
+	sCmpUp = true;
+	snooze(100);
+	hqd_report(s, 0, 0, &active);
+	report("%s: after the load: CP_STAT 0x%08x CPC_STATUS 0x%08x CPC_BUSY 0x%08x CP_PQ_STATUS 0x%08x\n", s,
+		rd(CP_STAT_REG), rd(CP_CPC_STATUS), rd(CP_CPC_STATUS + 4), rd(CP_PQ_STATUS));
+	bool hung = !fault_ok(s, "the HQD load");
+	sCmp = (struct gpu3d_ring){ .buf = win(ringOff), .dwords = GFX_RING_BYTES / 4 };
+	uint64 dstMc = wb_mc(WB_CMP_DST), fenceMc = wb_mc(WB_CMP_FENCE);
+	bigtime_t t0 = system_time();
+	for (k = 1; k <= n && !hung; k++) {
+		uint32 pat = k * 0x9e3779b9u ^ 0xc0de0000u;
+		*wb(WB_CMP_DST) = ~pat;
+		/* the ring is empty here (the job before retired), so the 256-dword frame always fits */
+		uint32 len = gpu3d_gfx_kjob(sCmpPkt, sCmp.wptr, dstMc, pat, fenceMc, k, false);
+		gpu3d_ring_emit(&sCmp, sCmpPkt, len);
+		sCmp.seq = k;
+		if (!cmp_kick(kick)) {
+			report("%s: job %u: the kick was refused\n", s, k);
+			hung = true;
+			break;
+		}
+		bigtime_t j0 = system_time();
+		for (int spin = 0; cmp_fence() < k && sCmpUp && system_time() - j0 < JOB_US; spin++)
+			if (spin > 64)
+				snooze(5);
+		dt = system_time() - j0;
+		if (dt > worst)
+			worst = dt;
+		if (cmp_fence() < k) {
+			report("%s: job %u TIMEOUT after %lld us%s: fence 0x%llx, rptr wb 0x%x, wptr 0x%llx\n", s, k,
+				(long long)dt, sCmpUp ? "" : " (an L1 reset took the HQD)", (unsigned long long)cmp_fence(),
+				*wb(WB_CMP_RPTR), (unsigned long long)sCmp.wptr);
+			hung = true;
+			break;
+		}
+		badFence += cmp_fence() != k;
+		if (*wb(WB_CMP_DST) == pat)
+			good++;
+		else
+			badPat++;
+	}
+	bigtime_t total = system_time() - t0;
+	report("%s: %u of %u jobs retired with the pattern (pattern wrong %u, fence not the seq %u), worst %lld us, %lld"
+		" us in all; fence 0x%llx, rptr wb 0x%x, wptr 0x%llx\n", s, good, n, badPat, badFence, (long long)worst,
+		(long long)total, (unsigned long long)cmp_fence(), *wb(WB_CMP_RPTR), (unsigned long long)sCmp.wptr);
+	if (hung) {
+		cp_diag(s);
+		report("%s: CPC_STATUS 0x%08x CPC_BUSY 0x%08x CPC_STALLED1 0x%08x CP_MEC1_INSTR_PNTR 0x%08x\n", s,
+			rd(CP_CPC_STATUS), rd(CP_CPC_STATUS + 4), rd(CP_CPC_STATUS + 8), rd(CP_MEC1_INSTR_PNTR));
+	}
+	/* the poll registers as found */
+	struct host_bank_op rest[2] = { { CP_PQ_WPTR_POLL_CNTL / 4, poll0, true }, { CP_PQ_WPTR_POLL_CNTL1 / 4, poll1, true } };
+	if (kick != 0 && sCmpUp && !hqd_batch(GFX_HQD_SEL, rest, 2))
+		report("%s: restoring the poll registers was refused\n", s);
+	if (sCmpUp)
+		hqd_report(s, 0, 0, &active);
+	if (!hung && sCmpUp) {	/* idle: deactivate (never a dequeue request) */
+		struct host_bank_op off[2] = { { CP_HQD_ACTIVE / 4, 0, true }, { CP_HQD_ACTIVE / 4, 0, false } };
+		if (hqd_batch(GFX_HQD_SEL, off, 2) && (off[1].v & 1) == 0)
+			sCmpUp = false;
+		report("%s: CP_HQD_ACTIVE 0 written, reads 0x%08x%s\n", s, off[1].v,
+			sCmpUp ? ": STILL ACTIVE" : "");
+	} else if (sCmpUp)
+		report("%s: the HQD is left active (it did not go idle): cmp-reset\n", s);
+	bool fault = !fault_ok(s, "the compute jobs");
+	bool idle = poll(CP_STAT_REG, ~0u, 0, &v, &dt);
+	report("%s: GCVM fault IVs %u, CP EOP IVs %u during the run; CP_STAT %s 0x%08x; MEC_CNTL 0x%08x; %s\n", s,
+		ih_seen(IH_CLIENT_GFX, IH_SRC_VM_FAULT) - vmf0, ih_seen(IH_CLIENT_GRBM_CP, IH_SRC_CP_EOP) - eop0,
+		idle ? "idle" : "BUSY", v, rd(CP_MEC_CNTL), !hung && !fault && good == n ? "PASS" : "FAIL");
+	return !hung && !fault && good == n ? B_OK : B_ERROR;
+}
+
+status_t
+gfx_cmp_command(const char* cmd)
+{
+	if (strncmp(cmd, "cmp-", 4) != 0)
+		return B_DEV_INVALID_IOCTL;
+	if (!sCpLive)
+		return B_NO_INIT;
+	if (atomic_test_and_set(&sCmpBusy, 1, 0) != 0)
+		return B_BUSY;
+	status_t st = B_BAD_VALUE;
+	if (strcmp(cmd, "cmp-survey") == 0)
+		st = cmp_survey();
+	else if (strcmp(cmd, "cmp-reset") == 0) {
+		st = gpu3d_cmp_reset();
+		report("cmp-reset: %s; HQD %s\n", strerror(st), sCmpUp ? "still marked active" : "not active");
+	} else if (strncmp(cmd, "cmp-ring ", 9) == 0) {
+		char* e;
+		unsigned long n = strtoul(cmd + 9, &e, 10);
+		int kick = strcmp(e, " wptr") == 0 ? 0 : strcmp(e, " poll1") == 0 ? 1 : strcmp(e, " poll") == 0 ? 2 : -1;
+		if (n >= 1 && n <= 100000 && kick >= 0)
+			st = cmp_ring((uint32)n, kick);
+	}
+	atomic_set(&sCmpBusy, 0);
+	return st;
 }

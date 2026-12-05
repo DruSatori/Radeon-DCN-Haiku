@@ -756,6 +756,30 @@ host_run_banked_rd32(uint32 vmid, const uint32* dwords, int n, uint32* out)
 	return true;
 }
 
+bool
+host_run_hqd(uint32 sel, struct host_bank_op* op, int n)
+{
+	uint32 bank = GRBM_GFX_CNTL / 4;
+	if (gHost.mmio == NULL || !gfx_hqd_runtime_allows(sel, 0, 0, false))
+		return false;
+	for (int i = 0; i < n; i++)
+		if (!gfx_hqd_runtime_allows(sel, op[i].dword * 4, op[i].v, op[i].wr))
+			return false;
+	cpu_status cs = disable_interrupts();
+	acquire_spinlock(&sRunLock);
+	gHost.mmio[bank] = sel;
+	for (int i = 0; i < n; i++) {
+		if (op[i].wr)
+			gHost.mmio[op[i].dword] = op[i].v;
+		else
+			op[i].v = gHost.mmio[op[i].dword];
+	}
+	gHost.mmio[bank] = 0;
+	release_spinlock(&sRunLock);
+	restore_interrupts(cs);
+	return true;
+}
+
 void
 host_wr32(void* hp, uint32 dword, uint32 v, const char* who)
 {

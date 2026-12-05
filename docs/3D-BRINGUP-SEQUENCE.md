@@ -181,7 +181,7 @@ IH is not needed for the polled self-test. It is needed for any later interrupt 
 4. `IH_CHICKEN.MC_SPACE_GPA_ENABLE` (bit 4, `IH_CHICKEN` 0x18d, BAR5 0x48b4; fixture 0x36): Linux sets it **only** for DIRECT/backdoor loading, where the ring uses a bus address. **With PSP loading Linux uses `use_bus_addr = false`**: the ring is a GPU-virtual (GTT) allocation addressed with `MC_SPACE=4` (`ih_v6_0.c:633`, comment "until ih_chicken is programmed ... by psp bl", V). Natively the ring goes in the carve-out and keeps `MC_SPACE=4`; whether a host write to `IH_CHICKEN` sticks under PSP loading is (?).
 5. Ring 0 registers (OSSSYS, BASE_IDX 0; offsets reproduce the survey): `IH_RB_BASE` 0x81 (BAR5 0x4484) = `ring_mc >> 8`; `IH_RB_BASE_HI` 0x82 (0x4488) = `(ring_mc >> 40) & 0xff`; `IH_RB_CNTL` 0x80 (0x4480); `IH_RB_WPTR_ADDR_LO/HI` 0x86/0x85 (0x4498/0x4494) = write-back address (hi masked to 16 bits); `IH_RB_WPTR` 0x84 (0x4490) = 0; `IH_RB_RPTR` 0x83 (0x448c) = 0; `IH_DOORBELL_RPTR` 0x87 (0x449c): ENABLE=0 for the register path, or offset `0x178<<1` + enable. `IH_RB_CNTL` fields: `RB_ENABLE` bit 0; `RB_SIZE` bits 5:1 = `log2(ring_bytes/4)` (256 KiB -> 16); `WPTR_WRITEBACK_ENABLE` bit 8; `WPTR_OVERFLOW_ENABLE` bit 16; `ENABLE_INTR` bit 17 (ring 0 only); `MC_SNOOP` bit 20 = 1; `RPTR_REARM` bit 21 (= 1 with MSI/MSI-X); `MC_RO` bit 22 = 0; `MC_VMID` bits 27:24 = 0; `MC_SPACE` bits 30:28 = 4 (2 for a bus address); `WPTR_OVERFLOW_CLEAR` bit 31. Example for ring 0 with MSI: setup value `0xc0310120` (D), then the enable sequence writes `RB_ENABLE=1` with clear=0 (`0x40310121`), again with clear=1 (`0xc0310121`), then clear=0 plus `ENABLE_INTR` (`0x40330121`) (`ih_v6_0.c:127-188`, D). The fixture shows `0x40610000`: `MC_SPACE`=4, overflow-enable, rearm and MC_RO set, ring off.
 6. Ring 1 (dGPU only) is not created on APUs (`ih_v6_0.c:641-651`). `IH_STORM_CLIENT_LIST_CNTL.CLIENT18_IS_STORM_CLIENT`=1, `IH_INT_FLOOD_CNTL.FLOOD_CNTL_ENABLE`=1, `IH_MSI_STORM_CTRL.DELAY`=3, then enable. Finally `force_update_wptr_for_self_int(threshold 0, timeout 8)` (`ih_v6_0.c:93-118`).
-7. Entry format: 32 bytes (8 dwords); dw0 = client_id [7:0], src_id [15:8], ring_id [23:16], vmid [27:24], vmid_src [31]; dw1/dw2 timestamp; dw3 = pasid [15:0]; dw4..dw7 = src_data (`amdgpu_ih.c`, decode helper, V). Read wptr from the write-back memory; on overflow bit 31 of that wptr, re-read the register, set rptr to `(wptr + 32) & mask` and pulse `WPTR_OVERFLOW_CLEAR` (`ih_v6_0.c:471-516`). After consuming, write rptr (`IH_RB_RPTR` or the doorbell) (`ih_v6_0.c:552-576`).
+7. Entry format: 32 bytes (8 dwords); dw0 = client_id [7:0], src_id [15:8], ring_id [23:16], vmid [27:24], vmid_src [31]; dw1/dw2 timestamp; dw3 = pasid [15:0]; dw4..dw7 = src_data (`amdgpu_ih.c`, decode helper, V). Read wptr from the write-back memory; on overflow (bit 0 of that wptr, `IH_RB_WPTR__RB_OVERFLOW`; corrected, the earlier text said bit 31, which is `IH_RB_CNTL.WPTR_OVERFLOW_CLEAR`, `46f8f53`), re-read the register, set rptr to `(wptr + 32) & mask` and pulse `WPTR_OVERFLOW_CLEAR` (`ih_v6_0.c:471-516`). After consuming, write rptr (`IH_RB_RPTR` or the doorbell) (`ih_v6_0.c:552-576`).
 8. Client ids for the self-test sources: GFX CP end-of-pipe client `SOC21_IH_CLIENTID_GRBM_CP` 0x14, src 181 (0xb5); SDMA trap/fence client `SOC21_IH_CLIENTID_GFX` 0x0a, src 49 (0x31) and 67 (0x43) (`soc15_ih_clientid.h:84-110`, `ivsrcid/gfx/irqsrcs_gfx_11_0_0.h`, V). Enabling CP/SDMA to raise these is separate (`CP_INT_CNTL_RING0`, `SDMA0_CNTL.TRAP_ENABLE`).
 
 What can go wrong: the ring address must be reachable by the IH with `MC_SPACE=4` (VMID 0, so inside the system aperture/FB or the GART); the dummy-page bus address must be real DRAM; MSI storms if rptr is not rearmed.
@@ -417,16 +417,16 @@ Inferred (I), each needs a hardware test: that `EnableGfxImu` is the only driver
 
 ## 14. Open questions and things not determined
 
-1. Does a second `SETUP_TMR` (or `LOAD_TOC`) fail after the 2D driver's first PSP session? (7.5 item 4.)
-2. What `resp.status` does the sOS return for each GFX part, and does it return non-zero statuses for parts it ignores (e.g. `RLC_P`)? Capture a baseline on the first run.
+1. Does a second `SETUP_TMR` (or `LOAD_TOC`) fail after the 2D driver's first PSP session? (7.5 item 4.) **Answered (`468e6d6`): the question does not arise; the GFX parts are loaded in the same PSP session as the DMUB, so `LOAD_TOC`/`SETUP_TMR` run once.**
+2. What `resp.status` does the sOS return for each GFX part, and does it return non-zero statuses for parts it ignores (e.g. `RLC_P`)? Capture a baseline on the first run. **Answered (`468e6d6`): on haiku780 all 17 parts return `resp.status` 0.**
 3. Time for IMU/RLC bootload to complete; Linux budgets 100 ms and the real value was never measured here.
 4. Does `EnableGfxImu` need anything before it (a PSP `AUTOLOAD_RLC` completion, MP1 firmware flags, a DPM table)? Response `0xfd` would say prerequisites are missing.
 5. Does GC come up with GFXOFF allowed by default in PMFW 13.0.4 after `EnableGfxImu(1)`? The argument's literal name suggests it enables GFXOFF support.
-6. Can the F32 ME/PFP run `CP_RB0` while the MES pipes are halted? If not, MES (9.7) is on the critical path and needs doorbells.
+6. Can the F32 ME/PFP run `CP_RB0` while the MES pipes are halted? If not, MES (9.7) is on the critical path and needs doorbells. **Answered (`c767c9f`): yes for MES, which can stay halted; but the F32 PFP needs MEC ME1 unhalted before PFP/ME are released, so MEC is unhalted first.**
 7. Is the doorbell BAR (usually BAR2) present and mappable on Haiku? The survey lists only BAR5 (and ipdisc BAR0). Needed for MES, optional otherwise.
 8. SDMA wptr without a doorbell under `F32_WPTR_POLL_ENABLE` (section 10).
 9. The origin of `SYSTEM_APERTURE_HIGH = 0x0800003f` (section 5.3); the DMUB/PSP/DCN clients' dependence on the wide aperture, i.e. whether rewriting MMHUB to Linux's narrow values breaks the 2D driver.
-10. Whether the IMU programs `GCMC_VM_FB_LOCATION_BASE/TOP/FB_OFFSET`.
+10. Whether the IMU programs `GCMC_VM_FB_LOCATION_BASE/TOP/FB_OFFSET`. **Answered (`468e6d6`, S4 survey, `tests/fixtures/gfx-survey-haiku780-s4.txt`): yes; the IMU programs the GFXHUB (FB location, system aperture, L1 TLB, L2). S5 in `c767c9f` then read-compares those against Linux's values before its 24 writes.**
 11. Whether `IH_CHICKEN` accepts a host write under PSP loading, and whether the carve-out is a valid IH target.
 12. `RLC_SAFE_MODE` field values and whether register writes to GC need the RLC safe-mode handshake while the RLC runs with gating off (Linux uses it around gating changes only).
 13. The TOC format (2304 bytes at offset 256): its entries tell the sOS what to expect; not parsed here.
@@ -434,6 +434,11 @@ Inferred (I), each needs a hardware test: that `EnableGfxImu` is the only driver
 15. A newer linux-firmware tag may ship RS64 CP firmware for GC 11.0.1; the RS64 path (stack parts, `config_gfx_rs64`) is described in 7.3 and `gfx_v11_0.c:3064-3147` but was not exercised.
 16. MES API packet layouts are in `include/mes_v11_api_def.h`; this document names the commands but does not transcribe the structures.
 17. Haiku-side items (interrupt API for MSI-X, mapping of BAR2) are out of scope for this document.
+
+Found on hardware, not asked above (haiku780):
+
+18. `CP_GFX_MQD_BASE_ADDR` must be set on the register-ring path: left 0 it made the PFP fault at MC 0 (`c767c9f`).
+19. The SDMA trap interrupt arrives as IH client id `0x0a` (`46f8f53`); the CP EOP and SDMA trap IVs were decoded, MSI vector 62, 0 interrupts/s idle.
 
 ## Appendix A. Register summary (name, dword, BASE_IDX, BAR5 byte offset)
 

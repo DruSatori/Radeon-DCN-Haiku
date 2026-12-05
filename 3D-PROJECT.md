@@ -1,6 +1,16 @@
-# 3D project (planned, not started)
+# 3D project
 
-Status: planned and unstarted. No line of 3D code exists in this repository. This document collects what the retired scoping and phase plans (tag `v0.3.0-1`, `docs/AMDGPU-PORT-SCOPE.md` section 4 phase P4 and sections 5 and 6) say about 3D, and turns it into a phased outline that another developer can pick up. Statements marked (scope) come from those documents; statements marked (guess) are this document's own proposals and have not been checked against code or hardware. Treat sizes as order-of-magnitude estimates. The existing 2D driver is described in [DEVELOPER.md](DEVELOPER.md).
+## Status
+
+Phase 3.0 is done, and phases 3.2 and part of 3.3 and 3.4 are implemented behind the driver setting `gfx_bringup` (off by default; off changes nothing). The sections below are the original plan and are kept as written; where hardware or the later documents changed a statement, it is marked with the commit that established the fact.
+
+* **Phase 3.0 (decisions and scaffolding): done.** Hosting option 3 of section 4 was chosen by the user: a Haiku-native core (memory manager, rings, scheduler) with the 14 MIT Linux IP files vendored where useful (`180f3cb`, [docs/3D-SHIM-MEASUREMENT.md](docs/3D-SHIM-MEASUREMENT.md)). The target OS base is RenkuOS (github.com/RenkuOS/Source), and virtio-gpu 3D extends the RenkuOS native virtio-gpu driver (`fcaeaaf`, `180f3cb`, [docs/3D-PRIOR-ART.md](docs/3D-PRIOR-ART.md)). The read-only `gfx_survey` tool and the haiku780 fixtures exist (`8a9c98e`). The bring-up order is in [docs/3D-BRINGUP-SEQUENCE.md](docs/3D-BRINGUP-SEQUENCE.md) (`957883b`); the shared userland ABI and kernel model are in [docs/3D-KERNEL-INTERFACE.md](docs/3D-KERNEL-INTERFACE.md) (`49208a4`).
+* **Bring-up stages S0-S9 pass** on haiku780 under `gfx_bringup`: GFX firmware autoload through the PSP, `EnableGfxImu`, RLC bootload, GFXHUB, golden registers, a register-path CP gfx ring and an SDMA0 ring, ring and IB tests, with GCVM fault status 0 (`468e6d6`, `c767c9f`, `46f8f53`).
+* **Phase 3.2 (interrupts): working for the 3D engines.** IH 6.0.1 ring 0 with one MSI vector (haiku780: vector 62), CP EOP and SDMA trap interrupts decoded, 0 interrupts/s idle (`46f8f53`). The 2D side still polls.
+* **Phase 3.4 (kernel interface): steps 1-3 of the build order done.** Headers `include/gpu3d.h` and `gpu3d_amdgpu.h`, the `/dev/gpu/radeon_dcn_<bdf>` node with per-open clients, `GET_INFO` and `CLIENT_INIT`, and live gfx and SDMA rings with job frames and 64-bit sequence fences (`d54d7ee`; 10000 open/init/close cycles and 8 x 100000 jobs during modesets clean).
+* **Not started:** GMC/GART memory manager beyond the carve-out heap plan (3.1), fences as objects, per-client VM, `SUBMIT`, hang recovery, MES, and all of Mesa (3.5).
+
+This document collects what the retired scoping and phase plans (tag `v0.3.0-1`, `docs/AMDGPU-PORT-SCOPE.md` section 4 phase P4 and sections 5 and 6) say about 3D, and turns it into a phased outline that another developer can pick up. Statements marked (scope) come from those documents; statements marked (guess) are this document's own proposals and have not been checked against code or hardware. Treat sizes as order-of-magnitude estimates. The existing 2D driver is described in [DEVELOPER.md](DEVELOPER.md).
 
 ## 1. What exists today, and what 3D needs on top
 
@@ -31,7 +41,7 @@ Each phase should end with something demonstrable on hardware. Early phases are 
 * Bring up the memory controller blocks the 2D driver reads but does not program: GMC v11 with MMHUB 3.0.1 (and GFXHUB 3.0 which is enabled by the GFX block on GC 11, not by GMC) (scope). Scope's estimate for GART on this APU: "a bounded 600-line port" (guess in the scope, marked I) for `gmc_v11_0_gart_init` plus `mmhub_v3_0_1_gart_enable` plus TLB flush.
 * A buffer-object layer: allocation in VRAM (the 4 GiB carve-out on this APU; the 2D driver sub-allocates it with `carve.c`) and in system memory mapped through the GART, with CPU mapping, cache attributes (write-combining) and eviction or at least a fixed policy. The scope proposes an `amdgpu_bo` substitute of about 1.5 to 2.5k lines backed by contiguous Haiku areas plus GART mapping, without TTM (7.6k lines), and a "simpler VM allocator" as an alternative to TTM for the 3D phase. Pick one.
 * Per-process GPU virtual address spaces (page tables, VMIDs). Needed before untrusted processes may submit work. Skipping it (kernel-managed physical addressing) is only acceptable for bring-up.
-* Open: the DMA path on Haiku assumes bus address equals physical address and has no IOMMU support. (scope) The ACPI IVRS table exists on the test box, so the firmware describes an AMD-Vi; if it is enabled with a device table entry for the GPU, DMA could be remapped or blocked. This must be checked on the target machines first (the scope planned a read of the IOMMU control register via the IVRS base).
+* Open: the DMA path on Haiku assumes bus address equals physical address and has no IOMMU support. (scope) The ACPI IVRS table exists on the test box, so the firmware describes an AMD-Vi; if it is enabled with a device table entry for the GPU, DMA could be remapped or blocked. This must be checked on the target machines first (the scope planned a read of the IOMMU control register via the IVRS base). **Checked on haiku780 (`8a9c98e`): the AMD-Vi is present but disabled (`IommuEn=0`).** Still to check on other machines.
 * Exit (guess): a kernel test that allocates a buffer in GTT and in VRAM, writes through the CPU, reads back through the GPU (via SDMA, after phase 3.3) and survives teardown without leaking.
 
 ### Phase 3.2: interrupts
@@ -81,7 +91,7 @@ Pick on measurements: count what the GFX, SDMA, MES, GMC and VM files reference,
 
 ## 5. Entry points in the existing code
 
-* `src/kernel/psp.c`: the existing PSP ring and `LOAD_IP_FW` command sequence. Extend it for the GFX/SDMA/MES firmware, TOC and TMR (scope: the 13.0.4 path skips the TMR command because `boot_time_tmr` and `autoload_supported` are true; the TOC command is still used to size it).
+* `src/kernel/psp.c`: the existing PSP ring and `LOAD_IP_FW` command sequence. Extend it for the GFX/SDMA/MES firmware, TOC and TMR (scope said the 13.0.4 path skips the TMR command; that is wrong: `boot_time_tmr` is false for 13.0.4, `amdgpu_psp.c:272-274`, so Linux sends `LOAD_TOC` and `SETUP_TMR`, and `psp.c` does the same, `957883b`, `468e6d6`).
 * `src/kernel/carve.c`, `src/kernel/scanout.c`, `src/kernel/modeset.c`: VRAM policy today (the carve-out, fixed slots). The 3D memory manager has to coexist with these (guess: reserve a region for 2D scanout and the cursor and give the rest to the memory manager).
 * `src/kernel/host.c`: PCI/BAR mapping, the driver hooks, the ioctl layer and shared-area pattern, the `find_area`-based reload guard (the driver is not designed to be unloaded after bring-up).
 * `src/kernel/trace.c` and the gates: all register writes of the display code pass a gate. A 3D driver needs a different regime (the GPU writes registers on its own, and rings are written by the CPU into memory); decide which parts of the gate stay on the display register ranges, and keep display writes refused from the 3D code paths.
@@ -92,7 +102,7 @@ Pick on measurements: count what the GFX, SDMA, MES, GMC and VM files reference,
 
 * Which kernel hosting model (section 4)? Does Haiku want other DRM drivers, which would argue for a reusable linuxkpi-style layer?
 * What does the Haiku side need for GPU buffers: a shared allocator, fences visible to app_server, cross-process buffer sharing (the DRM prime/dma-buf equivalent)?
-* IOMMU: is AMD-Vi enabled by the firmware on target machines? What does Haiku do with it (scope: Haiku has no AMD-Vi driver)?
+* IOMMU: is AMD-Vi enabled by the firmware on target machines? (haiku780: present, disabled, `8a9c98e`; other machines unchecked.) What does Haiku do with it (scope: Haiku has no AMD-Vi driver)?
 * Can the GFX block be brought up with only the PSP autoload path on a 780M? (scope: untested; `ip_block_mask` skipping of GFX was never tested the other way round.)
 * Power and clocks: how much SMU control is needed for stable GFX clocks, and what is the thermal behaviour on small-form-factor machines?
 * Does Haiku's graphics stack (app_server, OpenGL kit, `HGL`) accept an accelerated Gallium winsys, and what is the cheapest presentation path?

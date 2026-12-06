@@ -10,6 +10,7 @@
 #include <string.h>
 
 #include "gpu3d_client.h"
+#include "util/macros.h"
 
 int
 ac_haiku_info(ac_drm_device *dev, uint32_t query, uint32_t p0, uint32_t p1, uint32_t p2, uint32_t p3,
@@ -24,10 +25,34 @@ ac_haiku_info(ac_drm_device *dev, uint32_t query, uint32_t p0, uint32_t p1, uint
    return gpu3d_ioctl(dev->fd, GPU3D_AMDGPU_INFO, &a, sizeof(a));
 }
 
+void
+ac_haiku_heap_caps(uint64_t *vram, uint64_t *gtt)
+{
+   *vram = MIN2(*vram, AC_HAIKU_HEAPS_MAX * 2 / 3);
+   *gtt = MIN2(*gtt, AC_HAIKU_HEAPS_MAX - *vram);
+}
+
 int
 ac_drm_query_info(ac_drm_device *dev, unsigned info_id, unsigned size, void *value)
 {
-   return ac_haiku_info(dev, info_id, 0, 0, 0, 0, value, size);
+   int r = ac_haiku_info(dev, info_id, 0, 0, 0, 0, value, size);
+   if (r)
+      return r;
+   /* the kernel's sizes are the whole heaps; one process maps less (AC_HAIKU_HEAPS_MAX) */
+   if (info_id == AMDGPU_INFO_MEMORY && size >= sizeof(struct drm_amdgpu_memory_info)) {
+      struct drm_amdgpu_memory_info *m = value;
+      ac_haiku_heap_caps(&m->vram.total_heap_size, &m->gtt.total_heap_size);
+      ac_haiku_heap_caps(&m->vram.usable_heap_size, &m->gtt.usable_heap_size);
+      ac_haiku_heap_caps(&m->vram.max_allocation, &m->gtt.max_allocation);
+      m->cpu_accessible_vram.total_heap_size = MIN2(m->cpu_accessible_vram.total_heap_size, m->vram.total_heap_size);
+      m->cpu_accessible_vram.usable_heap_size = MIN2(m->cpu_accessible_vram.usable_heap_size, m->vram.usable_heap_size);
+      m->cpu_accessible_vram.max_allocation = MIN2(m->cpu_accessible_vram.max_allocation, m->vram.max_allocation);
+   } else if (info_id == AMDGPU_INFO_VRAM_GTT && size >= sizeof(struct drm_amdgpu_info_vram_gtt)) {
+      struct drm_amdgpu_info_vram_gtt *v = value;
+      ac_haiku_heap_caps(&v->vram_size, &v->gtt_size);
+      v->vram_cpu_accessible_size = MIN2(v->vram_cpu_accessible_size, v->vram_size);
+   }
+   return 0;
 }
 
 int

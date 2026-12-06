@@ -106,4 +106,12 @@ void ac_haiku_device_unref(ac_drm_device *dev);
 int ac_haiku_info(ac_drm_device *dev, uint32_t query, uint32_t p0, uint32_t p1, uint32_t p2, uint32_t p3,
                   void *out, uint32_t size);
 
+/* ac_haiku_query.c: the heaps Mesa is told add up to what one process can map. A kernel client gets at most
+ * PT_CLIENT_MAX (512) GPU page tables (src/kernel/gpu3d_dev.c); gpu3d_vm.c writes 4 KiB PTEs only (no 2 MiB
+ * PDE-as-PTE), so one last-level table maps 512 x 4 KiB = 2 MiB and a client maps less than 512 x 2 MiB = 1 GiB
+ * (its root and directory tables count too). The heaps get 3/4 of it, VRAM 2/3 of that (512 MiB VRAM, 256 MiB
+ * GTT); the other 256 MiB (128 tables) is for RADV's own BOs, the directories and partly filled tables. */
+#define AC_HAIKU_HEAPS_MAX (512ull * 512 * 4096 * 3 / 4)
+void ac_haiku_heap_caps(uint64_t *vram, uint64_t *gtt);
+
 #endif

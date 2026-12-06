@@ -256,13 +256,16 @@ main(int argc, char **argv)
          "gb_addr_config 0x%x == 0x242 == read_mm_registers(GB_ADDR_CONFIG) 0x%x", info.gb_addr_config, gb);
    struct drm_amdgpu_memory_info mem = {0};
    r = ac_drm_query_info(dev, AMDGPU_INFO_MEMORY, sizeof(mem), &mem);
-   uint64_t vram_kb = DIV_ROUND_UP(align64(gi.domain_size[1], 256ull << 20), 1024);	/* fix_vram_size */
-   uint64_t gtt_kb = DIV_ROUND_UP(gi.domain_size[0], 1024);
-   check(!r && mem.vram.total_heap_size == gi.domain_size[1] && mem.gtt.total_heap_size == gi.domain_size[0] &&
+   uint64_t vram = gi.domain_size[1], gtt = gi.domain_size[0];
+   ac_haiku_heap_caps(&vram, &gtt);	/* what one process can map */
+   uint64_t vram_kb = DIV_ROUND_UP(align64(vram, 256ull << 20), 1024);	/* fix_vram_size */
+   uint64_t gtt_kb = DIV_ROUND_UP(gtt, 1024);
+   check(!r && mem.vram.total_heap_size == vram && mem.gtt.total_heap_size == gtt &&
          info.vram_size_kb == vram_kb && info.gart_size_kb == gtt_kb,
-         "vram_size_kb %u (GET_INFO domain_size[1] %llu, 256 MiB aligned as fix_vram_size) gart_size_kb %u "
-         "(domain_size[0] %llu); AMDGPU_INFO_MEMORY totals equal GET_INFO", info.vram_size_kb,
-         (unsigned long long)gi.domain_size[1], info.gart_size_kb, (unsigned long long)gi.domain_size[0]);
+         "vram_size_kb %u (GET_INFO domain_size[1] %llu, capped, 256 MiB aligned as fix_vram_size) gart_size_kb %u "
+         "(domain_size[0] %llu, capped); AMDGPU_INFO_MEMORY totals equal GET_INFO capped by ac_haiku_heap_caps",
+         info.vram_size_kb, (unsigned long long)gi.domain_size[1], info.gart_size_kb,
+         (unsigned long long)gi.domain_size[0]);
 
    static const struct { const char *what, *file; uint32_t type, *ver; } kFw[] = {
       { "ME", "gc_11_0_1_me.bin", AMDGPU_INFO_FW_GFX_ME, &info.me_fw_version },

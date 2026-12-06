@@ -295,6 +295,22 @@ ac_drm_cs_submit_raw2(ac_drm_device *dev, uint32_t ctx_id, uint32_t bo_list_hand
    s.bos = (uintptr_t)bos;
    s.waits = (uintptr_t)waits;
    s.signals = (uintptr_t)signals;
+
+   /* a binary semaphore waited and signalled in one submit (Vulkan allows it, the kernel refuses a binary
+    * fence as both, 3D-KERNEL-INTERFACE 7.4 row 8): the waits go first in a dependency job on the same
+    * in-order (context, engine, ring) queue, and the job keeps only its signals */
+   bool split = false;
+   for (uint32_t i = 0; i < s.signal_count && !split; i++)
+      for (uint32_t k = 0; k < s.wait_count && !split; k++)
+         split = signals[i].point == 0 && signals[i].fence == waits[k].fence;
+   if (split) {
+      struct gpu3d_submit d = { .context = s.context, .engine = s.engine, .ring = s.ring,
+                                .waits = s.waits, .wait_count = s.wait_count };
+      r = gpu3d_ioctl(dev->fd, GPU3D_SUBMIT, &d, sizeof(d));
+      if (r)
+         goto out;
+      s.wait_count = 0;
+   }
    r = gpu3d_ioctl(dev->fd, GPU3D_SUBMIT, &s, sizeof(s));
    if (!r) {
       queue_fence_remember(dev, ctx_id, s.engine, s.ring, s.queue_fence);

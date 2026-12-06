@@ -1,0 +1,60 @@
+diff --git a/external/vulkancts/modules/vulkan/memory/vktMemoryMapPlacedTests.cpp b/external/vulkancts/modules/vulkan/memory/vktMemoryMapPlacedTests.cpp
+index 2b3b9e3..2b138eb 100644
+--- a/external/vulkancts/modules/vulkan/memory/vktMemoryMapPlacedTests.cpp
++++ b/external/vulkancts/modules/vulkan/memory/vktMemoryMapPlacedTests.cpp
+@@ -136,7 +136,7 @@ public:
+ 
+     tcu::TestStatus iterate(void) override
+     {
+-#if (DE_OS == DE_OS_UNIX) || (DE_OS == DE_OS_ANDROID)
++#if ((DE_OS == DE_OS_UNIX) || (DE_OS == DE_OS_ANDROID)) && !defined(__HAIKU__) // no memfd_create
+         const DeviceInterface &vk      = m_context.getDeviceInterface();
+         const VkDevice device          = m_context.getDevice();
+         const InstanceInterface &vki   = m_context.getInstanceInterface();
+diff --git a/framework/delibs/dethread/unix/deThreadUnix.c b/framework/delibs/dethread/unix/deThreadUnix.c
+index d045bb3..9094410 100644
+--- a/framework/delibs/dethread/unix/deThreadUnix.c
++++ b/framework/delibs/dethread/unix/deThreadUnix.c
+@@ -36,7 +36,7 @@
+ #include <unistd.h>
+ #include <pthread.h>
+ #include <sched.h>
+-#if (DE_OS == DE_OS_UNIX) || (DE_OS == DE_OS_ANDROID)
++#if ((DE_OS == DE_OS_UNIX) || (DE_OS == DE_OS_ANDROID)) && !defined(__HAIKU__)
+ #include <sys/syscall.h>
+ #endif
+ 
+@@ -165,7 +165,7 @@ void deYield(void)
+ 
+ uint32_t deGetNumAvailableLogicalCores(void)
+ {
+-#if !defined(__FreeBSD__)
++#if !defined(__FreeBSD__) && !defined(__HAIKU__)
+     unsigned long mask          = 0;
+     const unsigned int maskSize = sizeof(mask);
+     long ret;
+@@ -192,7 +192,7 @@ uint32_t deGetNumAvailableLogicalCores(void)
+     return 1;
+ #endif
+ 
+-#if !defined(__FreeBSD__)
++#if !defined(__FreeBSD__) && !defined(__HAIKU__)
+     }
+ #endif
+ }
+diff --git a/framework/delibs/deutil/CMakeLists.txt b/framework/delibs/deutil/CMakeLists.txt
+index d47b8ed..48c98c7 100644
+--- a/framework/delibs/deutil/CMakeLists.txt
++++ b/framework/delibs/deutil/CMakeLists.txt
+@@ -32,7 +32,10 @@ include_directories(
+ 	../depool
+ 	)
+ 
+-if (DE_OS_IS_UNIX)
++if (HAIKU)
++	# rt and dl are in libroot; sockets are in libnetwork
++	set(DEUTIL_LIBS ${DEUTIL_LIBS} network)
++elseif (DE_OS_IS_UNIX)
+ 	set(DEUTIL_LIBS ${DEUTIL_LIBS} rt dl)
+ endif ()
+ 

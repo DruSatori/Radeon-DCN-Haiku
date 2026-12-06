@@ -169,12 +169,21 @@ add_syncobjs(ac_drm_device *dev, const struct drm_amdgpu_cs_chunk *c, bool sem, 
          if (wait && (s->flags & DRM_SYNCOBJ_WAIT_FLAGS_WAIT_FOR_SUBMIT))
             flags = GPU3D_SYNC_WAIT_FOR_SUBMIT;
       }
-      if (*count == max)
-         return -EINVAL;
       int32_t fence;
       int r = ac_haiku_sync_fence(dev, handle, point, &fence);
       if (r)
          return r;
+      /* one timeline signalled at several points in one submit (Linux takes it, the kernel refuses a fence
+       * twice): the highest point stands for all, as a timeline wait is for "at least" */
+      uint32_t k = 0;
+      while (!wait && k < *count && out[k].fence != fence)
+         k++;
+      if (!wait && k < *count) {
+         out[k].point = MAX2(out[k].point, point);
+         continue;
+      }
+      if (*count == max)
+         return -EINVAL;
       out[(*count)++] = (struct gpu3d_sync_point){ fence, flags, point };
    }
    return 0;

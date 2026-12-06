@@ -11,7 +11,7 @@ This directory is the source of truth; a Mesa tree is always rebuilt from it wit
 | `files/` | new files, at their paths in the Mesa tree |
 | `files/src/amd/common/haiku/` | the `ac_drm_*` backend over `/dev/gpu/radeon_dcn_*` (`ac_haiku_*.c`, `gpu3d_client.[ch]`), the `amdgpu.h`, `xf86drm.h` and `sys/ioccom.h` stand-ins, `meson.build` |
 | `files/src/amd/common/haiku/tests/` | `ac_info_probe` (stage A exit test, plan section 5), `radv_icd_smoke`, `radv_submit_test`, `radv_draw_test`, `radv_present_test` (stage B), `radv_compute_test` (step 13 C6) |
-| `patches/` | `git format-patch` series of changes to existing Mesa files, applied in order: 0001-0010 (0001/0002 RenkuOS surface, 0003-0007 build, physical devices, winsys, RGP/SQTT, 0008 offer the renku surface, 0009 initialise the command-buffer lists before anything can fail, 0010 no task shaders and no DGC with a compute queue) |
+| `patches/` | `git format-patch` series of changes to existing Mesa files, applied in order: 0001-0011 (0001/0002 RenkuOS surface, 0003-0007 build, physical devices, winsys, RGP/SQTT, 0008 offer the renku surface, 0009 initialise the command-buffer lists before anything can fail, 0010 no task shaders and no DGC with a compute queue, 0011 headless swapchains use CPU images without libdrm, found by the Vulkan CTS) |
 | `apply.sh` | tarball + `patches/` + `files/` + `../include/gpu3d*.h` -> a git tree |
 | `make_patchset.sh` | the same tree as one `mesa-<version>.patchset` (HaikuPorts / RenkuOSPorts form) |
 
@@ -64,6 +64,8 @@ compute IB check refuses a job over 64 Ki dwords, about 2,840 dispatch + barrier
 concurrent load of the B5 IMMEDIATE soak.
 
 Last verified on RenkuOS hrev60072+1986 (haiku780, 2026-12-05).
+
+The Khronos Vulkan CTS (deqp-vk) against this RADV: [cts/README.md](../cts/README.md).
 
 ## Changing the series
 

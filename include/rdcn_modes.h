@@ -161,8 +161,8 @@ rdcn_list_match(const dcn_mode* l, uint32 n, const dcn_mode* m)
 }
 
 /*
- * P2b.9b fix A (amends decision 25's matching, not its boundary): the entry of m's size and
- * interlace whose refresh is nearest m's, if within 1 Hz; NULL otherwise. Screen preferences
+ * P2b.9b fix A (amends decision 25's matching, not its boundary): the entry of m's size, interlace
+ * and wide flag whose refresh is nearest m's, if within 1 Hz; NULL otherwise. Screen preferences
  * keeps the last refresh (60.3 after 800x600@60.316) and sends a GTF timing when no entry is
  * within its 0.6 %; the caller runs the entry's timing, never m's
  */
@@ -177,7 +177,7 @@ rdcn_list_nearest(const dcn_mode* l, uint32 n, const dcn_mode* m)
 		const dcn_mode* e = &l[i];
 		uint32 x = rdcn_mhz(e), d = x > r ? x - r : r - x;
 		if (e->hdisplay == m->hdisplay && e->vdisplay == m->vdisplay
-			&& (e->flags & DCN_MODE_INTERLACE) == (m->flags & DCN_MODE_INTERLACE)
+			&& ((e->flags ^ m->flags) & (DCN_MODE_INTERLACE | DCN_MODE_WIDE)) == 0
 			&& (best == NULL || d < bd)) {
 			best = e;
 			bd = d;

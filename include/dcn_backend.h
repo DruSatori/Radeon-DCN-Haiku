@@ -47,7 +47,10 @@ extern "C" {
 #define DCN_BACKEND_ABI	3	/* P2c decision 10: cursor_attr and cursor_pos replace set_cursor */
 
 /* ---- backend-neutral types: Haiku ints only ---- */
-enum { DCN_MODE_PHSYNC = 1 << 0, DCN_MODE_PVSYNC = 1 << 1, DCN_MODE_INTERLACE = 1 << 2 };
+/* WIDE: a list entry (kernel and accelerant) whose surface is twice as wide, one half per head; the
+ * backend never sees it */
+enum { DCN_MODE_PHSYNC = 1 << 0, DCN_MODE_PVSYNC = 1 << 1, DCN_MODE_INTERLACE = 1 << 2,
+	DCN_MODE_WIDE = 1 << 3 };
 typedef struct {
 	uint32 clock_khz, hdisplay, hsync_start, hsync_end, htotal,
 		vdisplay, vsync_start, vsync_end, vtotal, flags;

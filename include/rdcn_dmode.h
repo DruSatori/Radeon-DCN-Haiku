@@ -23,7 +23,9 @@ rdcn_timing(const dcn_mode* m)
 			| (m->flags & DCN_MODE_INTERLACE ? B_TIMING_INTERLACED : 0) };
 }
 
-/* the list entry: 32 bit, no virtual desktop, start 0, no mode flags */
+/* the list entry: 32 bit, start 0, no mode flags; a wide mode is twice as wide as its timing. Without
+ * B_SCROLL, so Screen preferences and screenmode list it by its whole size (3840x1080), not as a
+ * second 1920x1080 behind a "combine displays" menu that only the old Radeon driver's tunnel shows */
 static inline display_mode
 rdcn_display_mode(const dcn_mode* m)
 {
@@ -31,7 +33,7 @@ rdcn_display_mode(const dcn_mode* m)
 	memset(&d, 0, sizeof(d));
 	d.timing = rdcn_timing(m);
 	d.space = B_RGB32;
-	d.virtual_width = m->hdisplay;
+	d.virtual_width = m->flags & DCN_MODE_WIDE ? 2 * m->hdisplay : m->hdisplay;
 	d.virtual_height = m->vdisplay;
 	return d;
 }
@@ -46,12 +48,14 @@ rdcn_from_timing(const display_timing* t)
 			| (t->flags & B_TIMING_INTERLACED ? DCN_MODE_INTERLACE : 0) };
 }
 
-/* false: not a mode head 0 scans (other than 32 bit, a virtual desktop or panning) */
+/* false: not a mode the driver scans (other than 32 bit, panning, a virtual desktop other than wide) */
 static inline bool
 rdcn_from_display(const display_mode* d, dcn_mode* m)
 {
 	*m = rdcn_from_timing(&d->timing);
-	return d->space == B_RGB32 && d->virtual_width == d->timing.h_display
+	bool wide = d->virtual_width == 2 * d->timing.h_display;
+	m->flags |= wide ? DCN_MODE_WIDE : 0;
+	return d->space == B_RGB32 && (wide || d->virtual_width == d->timing.h_display)
 		&& d->virtual_height == d->timing.v_display && d->h_display_start == 0
 		&& d->v_display_start == 0;
 }

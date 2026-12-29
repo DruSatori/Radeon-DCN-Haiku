@@ -771,6 +771,7 @@ gate_cases(const char* dir)
 
 /* P2b.9 steps: every call succeeds and is counted */
 static uint32 sCalls;
+static dcn_mode sCommitted[RDCN_HEADS];	/* each head's last commit with a mode */
 
 static status_t
 ok_step(void* c, int head, const dcn_mode* m, const dcn_surface* s)
@@ -792,7 +793,15 @@ ok_publish(void* c, int head, const dcn_mode* m, const dcn_surface* s)
 	sCalls++;
 }
 
-static const struct rdcn_ms_ops kOk = { ok_step, ok_step, ok_step_f, ok_step_f, ok_publish, quiet };
+static status_t
+ok_commit(void* c, int head, const dcn_mode* m, const dcn_surface* s, uint32 f)
+{
+	if (m != NULL)
+		sCommitted[head] = *m;
+	return ok_step_f(c, head, m, s, f);
+}
+
+static const struct rdcn_ms_ops kOk = { ok_step, ok_step, ok_commit, ok_step_f, ok_publish, quiet };
 
 /* the machine on the Samsung's adopted mode (its EDID DTD), head 0 live */
 static void
@@ -833,7 +842,7 @@ hotplug_cases(const char* dir)
 	/* gone: nothing run; Kiwi 1920a (1080p60 at 142.38 MHz only): the Samsung's 148.5 MHz lost */
 	check(rdcn_ms_hotplug(&ms, 0, false, false, false) == B_OK && sCalls == 0 && ms.head[0].gone,
 		"hotplug: head 0 gone, hardware untouched");
-	bool listed = rdcn_hp_listed(k1, n1, RDCN_LIST_EDID, &ms.head[0].mode);
+	bool listed = rdcn_hp_listed(&ms, 0, k1, n1, RDCN_LIST_EDID);
 	check(!listed && rdcn_ms_hotplug(&ms, 0, true, true, listed) == B_OK && sCalls == 0
 		&& ms.head[0].lost && ms.head[0].live, "hotplug: Kiwi 1920a lacks the mode: lost, no relight");
 	uint32 n = rdcn_edid_list(k1, n1, RDCN_LIST_EDID, &k, l, RDCN_LIST_MAX);
@@ -841,14 +850,14 @@ hotplug_cases(const char* dir)
 		&& l[1].clock_khz == 142380, "hotplug: list rebuilt for Kiwi 1920a: native first, its 1080p60");
 	/* Kiwi default0 lists 1080p60 at 148.5 MHz: relit (FORCE, the front end) */
 	sCalls = 0;
-	listed = rdcn_hp_listed(k0, n0, RDCN_LIST_EDID, &ms.head[0].mode);
+	listed = rdcn_hp_listed(&ms, 0, k0, n0, RDCN_LIST_EDID);
 	check(listed && rdcn_ms_hotplug(&ms, 0, true, true, listed) == B_OK && sCalls == 5
 		&& !ms.head[0].lost, "hotplug: Kiwi default0 lists it: relit (V F C Y P)");
 	n = rdcn_edid_list(k0, n0, RDCN_LIST_EDID, &k, l, RDCN_LIST_MAX);
 	check(rdcn_ms_list(&ms, 0, l, &n, RDCN_LIST_MAX) == B_OK && n == 8 && l[0].clock_khz == 148500,
 		"hotplug: list rebuilt for Kiwi default0: 8 modes, native first");
 	sCalls = 0;
-	listed = rdcn_hp_listed(sam, ns, RDCN_LIST_EDID, &ms.head[0].mode);
+	listed = rdcn_hp_listed(&ms, 0, sam, ns, RDCN_LIST_EDID);
 	check(listed && rdcn_ms_hotplug(&ms, 0, true, true, listed) == B_OK && sCalls == 5,
 		"hotplug: the Samsung back: relit");
 	/* two identical monitors: the hash is equal, so only "gone" tells a replug; the heads stay
@@ -883,52 +892,129 @@ hotplug_cases(const char* dir)
 		&& !ms.head[0].stuck, "firmware lit both links: head 1 and head-0 DPMS off refused, no step");
 }
 
+/* the Samsung's base block alone (no CTA modes), its 1080p60 DTD's vsync off lines after the picture */
+static void
+edid_vsync(uint8* e, const uint8* sam, uint32 off)
+{
+	uint8 sum = 0;
+	memcpy(e, sam, 128);
+	e[54 + 10] = off << 4 | 5;
+	e[126] = 0;
+	for (int i = 0; i < 127; i++)
+		sum += e[i];
+	e[127] = -sum;
+}
+
+/* the last commit on head: 1080p60 at 148.5 MHz with vsync at start */
+static bool
+ran_1080(int head, uint32 start)
+{
+	const dcn_mode* m = &sCommitted[head];
+	return m->clock_khz == 148500 && m->hdisplay == 1920 && m->vtotal == 1125
+		&& m->vsync_start == start && m->vsync_end == start + 5;
+}
+
+/* wide on two different monitors: head 0's DTD has vsync 1082-1087 (F156P1), head 1's 1084-1089 */
+static void
+wide_pair_cases(const char* dir)
+{
+	static uint8 sam[256], kiwi[256], f[128], g[128];
+	static dcn_mode w[RDCN_LIST_MAX], l1[RDCN_LIST_MAX];
+	struct rdcn_sink k, k1;
+	struct rdcn_ms ms;
+	dcn_mode nat;
+	size_t ns = load(dir, "samsung-c27f591", sam, sizeof(sam)), nk = load(dir, "kiwi-1920a", kiwi,
+		sizeof(kiwi));
+	edid_vsync(f, sam, 2);
+	edid_vsync(g, sam, 3);
+	check(ns == 256 && nk == 256 && rdcn_dtd(f + 54, &nat) && nat.vsync_start == 1082
+		&& nat.vsync_end == 1087, "wide pair: fixtures");
+	uint32 n = rdcn_edid_list(f, sizeof(f), RDCN_LIST_EDID, &k, w, RDCN_LIST_MAX), wn = n, hd = 0;
+	uint32 n1 = rdcn_edid_list(sam, ns, RDCN_LIST_EDID, &k1, l1, RDCN_LIST_MAX);
+	rdcn_wide_list(w, &wn, RDCN_LIST_MAX, l1, n1);
+	const dcn_mode* wide = NULL;
+	for (uint32 i = n; i < wn; i++)
+		if (w[i].clock_khz == 148500 && w[i].hdisplay == 1920 && w[i].vtotal == 1125
+			&& w[i].htotal == 2200) {
+			wide = &w[i];
+			hd++;
+		}
+	check(hd == 1 && wide->vsync_start == 1082, "wide pair: vsync 1082 and 1084: one wide 1080p60,"
+		" head 0's timing");
+	if (wide == NULL)
+		return;
+	{	/* the rule itself */
+		dcn_mode a[4] = { nat, nat }, b[2] = { nat, nat };
+		uint32 c = 2;
+		a[1].vsync_start++;
+		b[0].vsync_start += 2;
+		b[0].flags ^= 3;	/* both polarities */
+		check(rdcn_wide_pair(b, 1, &nat) == &b[0] && rdcn_wide_pair(b, 2, &nat) == &b[1],
+			"wide pair: another sync pairs, the exact entry is preferred");
+		rdcn_wide_list(a, &c, 4, b, 2);
+		check(c == 3, "wide pair: two head-0 entries apart only by sync: one wide mode");
+		bool none = true;
+		for (int i = 0; i < 6; i++) {
+			b[0] = nat;
+			b[0].clock_khz += i == 0;
+			b[0].htotal += i == 1;
+			b[0].vtotal += i == 2;
+			b[0].hdisplay -= i == 3 ? 64 : 0;
+			b[0].vdisplay -= i == 4;
+			b[0].flags ^= i == 5 ? DCN_MODE_INTERLACE : 0;
+			none = none && rdcn_wide_pair(b, 1, &nat) == NULL;
+		}
+		check(none, "wide pair: another clock, total, size or interlace: none");
+	}
+	ms_samsung(&ms, &nat, 3 | RDCN_REAL_HEAD0_ANY | RDCN_REAL_HEAD0_OFF);
+	ms.l1 = l1 + n1;	/* a list without the pair */
+	ms.n1 = 1;
+	l1[n1] = nat;
+	l1[n1].clock_khz++;
+	check(rdcn_ms_set(&ms, &k, w, wn, wide) == B_BAD_VALUE && sCalls == 0 && !ms.wide,
+		"wide pair: SET without head 1's entry: B_BAD_VALUE, no step");
+	ms.l1 = l1;
+	ms.n1 = n1;
+	check(rdcn_ms_set(&ms, &k, w, wn, wide) == B_OK && ms.wide && ran_1080(0, 1082)
+		&& ran_1080(1, 1084), "wide pair: SET runs head 0 at vsync 1082, head 1 at 1084");
+	sCalls = 0;
+	check(rdcn_ms_set(&ms, &k, w, wn, wide) == B_OK && sCalls == 0, "wide pair: SET again: a no-op");
+	/* head 1 out, then: the same monitor; another one with vsync 1083; one without the mode */
+	memset(sCommitted, 0, sizeof(sCommitted));
+	bool out = rdcn_ms_hotplug(&ms, 1, false, false, false) == B_OK && !ms.head[1].live;
+	bool in = rdcn_hp_listed(&ms, 1, sam, ns, RDCN_LIST_EDID);
+	check(out && in && rdcn_ms_hotplug(&ms, 1, true, false, in) == B_OK && ms.head[1].live
+		&& !ms.head[1].lost && ran_1080(1, 1084), "wide pair: head 1 replugged: relit at 1084");
+	out = rdcn_ms_hotplug(&ms, 1, false, false, false) == B_OK;
+	in = rdcn_hp_listed(&ms, 1, g, sizeof(g), RDCN_LIST_EDID);
+	check(out && in && rdcn_ms_hotplug(&ms, 1, true, true, in) == B_OK && ms.head[1].live
+		&& !ms.head[1].lost && ran_1080(1, 1083), "wide pair: another monitor: relit at its 1083");
+	/* swapped while asleep: the wake runs the new monitor's timing */
+	out = rdcn_ms_dpms(&ms, 0, DCN_DPMS_OFF, 0) == B_OK && ms.head[1].asleep;
+	in = rdcn_hp_listed(&ms, 1, sam, ns, RDCN_LIST_EDID);
+	check(out && in && rdcn_ms_hotplug(&ms, 1, true, true, in) == B_OK && !ms.head[1].live
+		&& rdcn_ms_dpms(&ms, 0, DCN_DPMS_ON, 0) == B_OK && ms.head[1].live && ran_1080(0, 1082)
+		&& ran_1080(1, 1084), "wide pair: swapped asleep: the wake runs 1082 and 1084");
+	out = rdcn_ms_hotplug(&ms, 1, false, false, false) == B_OK;
+	in = rdcn_hp_listed(&ms, 1, kiwi, nk, RDCN_LIST_EDID);
+	check(out && !in && rdcn_ms_hotplug(&ms, 1, true, true, in) == B_OK && !ms.head[1].live
+		&& ms.head[1].lost && ms.head[0].live, "wide pair: a monitor without the mode: dark, lost");
+}
+
 /*
- * P3.3a: the second node. The cookie's head and the publication rule; head 1's list and SET on its
- * own sink (Kiwi default0) through the same machine as head 0 (list-match, its slot, no publish);
- * the guards with head 1 live: a head-0 SET other than the live mode (decision 12, the node on
- * only) refused with no step; P3.3c: a head-0 off, on and relight run, head 1 left lit
+ * Head 1's list on its own sink (Kiwi default0) and the wide desktop over it and the Samsung: the
+ * wide entries, their display_modes and matching, a SET through the list; P3.3c: a head-0 off, on and
+ * relight run with a dev head 1 left lit
  */
 static void
 head1_cases(const char* dir)
 {
 	static uint8 sam[256], k0[256];
-	static dcn_mode all[RDCN_LIST_MAX], l[RDCN_LIST_MAX];
+	static dcn_mode all[RDCN_LIST_MAX], l[RDCN_LIST_MAX], w[RDCN_LIST_MAX];
 	struct rdcn_sink k, ks;
 	struct rdcn_ms ms;
 	dcn_mode nat;
 	char what[256];
-	check(rdcn_cookie_head(NULL) == -1 && rdcn_cookie_head((void*)1) == -1
-		&& rdcn_cookie_head((void*)4) == -1 && RDCN_GFX_COOKIE(0) == (void*)2
-		&& rdcn_cookie_head(RDCN_GFX_COOKIE(0)) == 0 && rdcn_cookie_head(RDCN_GFX_COOKIE(1)) == 1,
-		"head 1 node: cookie 2 head 0 (as before), 3 head 1, misc and trace no head");
-	check(!rdcn_head1_node(false, true, true, 0) && !rdcn_head1_node(true, true, false, 0)
-		&& !rdcn_head1_node(true, false, true, 0) && rdcn_head1_node(true, true, true, 0),
-		"head 1 node: published only with head1_node, the head-0 node and a sink on head 1's link");
-	/* decision 22 (R8): a client holds the node: the sink goes, the node stays; the last close
-	 * without a sink unpublishes; a replug republishes; never without the setting or head 0 */
-	check(rdcn_head1_node(true, true, false, 1) && rdcn_head1_node(true, true, false, 2)
-		&& !rdcn_head1_node(true, true, false, 0) && rdcn_head1_node(true, true, true, 0)
-		&& rdcn_head1_node(true, true, true, 1) && !rdcn_head1_node(false, true, false, 1)
-		&& !rdcn_head1_node(true, false, false, 1),
-		"head 1 node: kept while open with no sink, unpublished at the last close, back on replug");
-	/* the device list: every combination of the graphics, head-1 and 3D nodes, from stale slots */
-	bool gapless = true;
-	for (int c = 0; c < 8; c++) {
-		static const char g[] = "g", h[] = "h", d[] = "d";
-		const char* s[5] = { c & 1 ? g : NULL, d, d, d, "guard" }, *want[4] = { NULL };
-		int w = 0;
-		if (c & 1) {
-			want[w++] = g;
-			if (c & 2)
-				want[w++] = h;
-			if (c & 4)
-				want[w++] = d;
-		}
-		rdcn_node_slots(s, c & 2 ? h : NULL, c & 4 ? d : NULL);
-		gapless = gapless && memcmp(s, want, sizeof(want)) == 0 && strcmp(s[4], "guard") == 0;
-	}
-	check(gapless, "device list: graphics, head 1, 3D in order, no gap, NULL end, all 8 combinations");
 	size_t ns = load(dir, "samsung-c27f591", sam, sizeof(sam));
 	size_t n0 = load(dir, "kiwi-default0", k0, sizeof(k0));
 	check(ns == 256 && n0 == 256 && rdcn_dtd(sam + 54, &nat), "head 1: fixtures");
@@ -948,47 +1034,94 @@ head1_cases(const char* dir)
 	ms.head[1].stuck = true;
 	check(rdcn_ms_list(&ms, 1, l, &m, RDCN_LIST_MAX) == B_OK && m == 0,
 		"head 1 list: head 1 stuck, no modes");
-	check(rdcn_ms_list(&ms, 2, l, &m, RDCN_LIST_MAX) == B_BAD_INDEX
-		&& rdcn_ms_set(&ms, 2, &k, all, n, &all[0]) == B_BAD_INDEX, "head 2: B_BAD_INDEX");
-	/* SET head 1: 1680x1050 is not a Kiwi mode; 720p60 runs V F C Y on the slot */
+	check(rdcn_ms_list(&ms, 2, l, &m, RDCN_LIST_MAX) == B_BAD_INDEX, "head 2: B_BAD_INDEX");
+	/* the wide entries: the Samsung's list as it is, then each mode the Kiwi has too */
 	ms_samsung(&ms, &nat, 3 | RDCN_REAL_HEAD0_ANY | RDCN_REAL_HEAD0_OFF);
-	const dcn_mode* p720 = NULL, *p1080 = NULL;
-	for (uint32 i = 0; i < n; i++) {
-		p720 = all[i].hdisplay == 1280 && rdcn_hz(&all[i]) == 60 ? &all[i] : p720;
-		p1080 = all[i].hdisplay == 1920 && rdcn_hz(&all[i]) == 60 ? &all[i] : p1080;
-	}
-	dcn_mode wsx = { 146250, 1680, 1784, 1960, 2240, 1050, 1053, 1059, 1089, DCN_MODE_PVSYNC };
-	check(p720 != NULL && p1080 != NULL && rdcn_ms_set(&ms, 1, &k, all, n, &wsx) == B_BAD_VALUE
-		&& sCalls == 0 && !ms.head[1].live && !ms.head[1].stuck,
-		"SET head 1 1680x1050: not in its sink's list, B_BAD_VALUE, no step");
-	st = rdcn_ms_set(&ms, 1, &k, all, n, p720);
-	snprintf(what, sizeof(what), "SET head 1 720p60: %d after %u steps (V F C Y, no publish), slot"
-		" 0x%llx pitch %u", st, sCalls, (unsigned long long)ms.head[1].surf.carve_offset,
-		ms.head[1].surf.pitch_bytes);
-	check(st == B_OK && sCalls == 4 && ms.head[1].live && memcmp(&ms.head[1].mode, p720,
-		sizeof(*p720)) == 0 && ms.head[1].surf.carve_offset == RDCN_SLOT_HEAD1
-		&& ms.head[1].surf.pitch_bytes == 5120 && memcmp(&ms.head[0].mode, &nat, sizeof(nat)) == 0,
-		what);
-	sCalls = 0;
-	check(rdcn_ms_set(&ms, 1, &k, all, n, p720) == B_OK && sCalls == 1,
-		"SET head 1 720p60 again: validate only");
-	/* P3.1b's timing sync is a head-0 commit's hazard: head 1 at head 0's timing runs (P3.1c) */
-	sCalls = 0;
-	check(memcmp(p1080, &nat, sizeof(nat)) == 0 && rdcn_ms_set(&ms, 1, &k, all, n, p1080) == B_OK
-		&& sCalls == 7, "SET head 1 1080p60 = head 0's timing, from 720p60 lit: validate, stream-off"
-		" (C Y), the modeset from dark (V F C Y)");
-	/* with head 1 live: the guards on head 0 */
-	ms.node1 = true;
-	sCalls = 0;
-	const dcn_mode* s50 = NULL;
 	uint32 sn = rdcn_edid_list(sam, ns, RDCN_LIST_EDID, &ks, l, RDCN_LIST_MAX);
+	check(rdcn_ms_list(&ms, 0, l, &sn, RDCN_LIST_MAX) == B_OK && sn == 17, "wide list: head 0's 17");
+	uint32 wn = sn, both = 0, good = 0;
+	memcpy(w, l, sizeof(w));
+	rdcn_wide_list(w, &wn, RDCN_LIST_MAX, all, n);
 	for (uint32 i = 0; i < sn; i++)
-		s50 = l[i].hdisplay == 1920 && rdcn_hz(&l[i]) == 50 ? &l[i] : s50;
-	check(s50 != NULL && rdcn_ms_set(&ms, 0, &ks, l, sn, s50) == B_NOT_ALLOWED && sCalls == 0
-		&& !ms.head[0].stuck && memcmp(&ms.head[0].mode, &nat, sizeof(nat)) == 0,
-		"SET head 0 1080p50, head 1 live, node on: B_NOT_ALLOWED, no step, not stuck (decision 12)");
-	check(rdcn_ms_set(&ms, 0, &ks, l, sn, &nat) == B_OK && sCalls == 1,
-		"SET head 0 its live mode, head 1 live, node on: the no-op (validate only)");
+		for (uint32 j = 0; j < n; j++)
+			both += memcmp(&l[i], &all[j], sizeof(l[i])) == 0 && l[i].hdisplay % 64 == 0;
+	const dcn_mode* w1080 = NULL;
+	for (uint32 i = sn; i < wn; i++) {
+		display_mode d = rdcn_display_mode(&w[i]);
+		dcn_mode b, one = w[i];
+		one.flags &= ~DCN_MODE_WIDE;
+		good += d.virtual_width == 2 * w[i].hdisplay && d.virtual_height == w[i].vdisplay
+			&& d.timing.h_display == w[i].hdisplay && d.flags == 0 && rdcn_from_display(&d, &b)
+			&& memcmp(&b, &w[i], sizeof(b)) == 0 && rdcn_list_pick(w, wn, &b) == &w[i]
+			&& rdcn_list_pick(w, wn, &one) < &w[sn] && rdcn_list_pick(l, sn, &b) == NULL;
+		w1080 = i == sn ? &w[i] : w1080;
+	}
+	snprintf(what, sizeof(what), "wide list: %u wide modes after head 0's %u (%u in both lists), the"
+		" first %ux%u; each round-trips as 2w x h and matches only itself", wn - sn, sn, both,
+		w[sn].hdisplay, w[sn].vdisplay);
+	check(wn > sn && wn - sn == both && good == both && memcmp(w, l, sn * sizeof(*w)) == 0
+		&& w1080 != NULL && w1080->hdisplay == 1920 && rdcn_hz(w1080) == 60, what);
+	{	/* one clock step apart, the width, the size limit, a full list, no head-1 sink */
+		dcn_mode a[3] = { nat, nat, nat }, b = nat;
+		uint32 c = 1;
+		b.clock_khz++;
+		rdcn_wide_list(a, &c, 3, &b, 1);
+		bool no = c == 1;
+		a[0].hdisplay = b.hdisplay = 1680;
+		b.clock_khz--;
+		rdcn_wide_list(a, &c, 3, &b, 1);
+		no = no && c == 1;
+		a[0].hdisplay = b.hdisplay = 2560;
+		a[0].vdisplay = b.vdisplay = 1639;	/* 20480 x 1639 is over 32 MiB, x 1638 is not */
+		rdcn_wide_list(a, &c, 3, &b, 1);
+		no = no && c == 1;
+		a[0].vdisplay = b.vdisplay = 1638;
+		rdcn_wide_list(a, &c, 1, &b, 1);
+		no = no && c == 1;
+		rdcn_wide_list(a, &c, 3, &b, 0);
+		check(no && c == 1, "wide list: another clock, 1680 wide, over 32 MiB, full, no sink: none");
+		rdcn_wide_list(a, &c, 3, &b, 1);
+		check(c == 2 && a[1].flags == (a[0].flags | DCN_MODE_WIDE), "wide list: 32 MiB fits");
+	}
+	{	/* what app_server may send besides: a page to flip to, a taller or odd virtual size */
+		display_mode d = rdcn_display_mode(w1080), p = d, h = d, o = d;
+		dcn_mode b;
+		p.virtual_height = 2 * 1080 + 1;
+		h.virtual_height = 2 * 1080;
+		o.virtual_width = 3839;
+		check(!rdcn_from_display(&p, &b) && !rdcn_from_display(&h, &b) && !rdcn_from_display(&o, &b),
+			"wide mode with a second page, a double height or an odd width: refused");
+	}
+	/* the halves of every wide mode: side by side in one row, inside [24, 56) MiB */
+	bool halves = true;
+	ms.wide = true;
+	for (uint32 i = sn; i < wn; i++) {
+		dcn_surface a, b;
+		halves = halves && rdcn_slot_pick(&ms, 0, &w[i], &a) && rdcn_slot_pick(&ms, 1, &w[i], &b)
+			&& a.carve_offset == 24u << 20 && b.carve_offset == a.carve_offset + 4u * w[i].hdisplay
+			&& b.carve_offset % 256 == 0 && a.pitch_bytes == b.pitch_bytes && a.pitch_bytes % 256 == 0
+			&& a.pitch_bytes >= 8u * w[i].hdisplay && a.width == w[i].hdisplay && b.width == a.width
+			&& a.carve_offset + (uint64)a.pitch_bytes * a.height <= 56u << 20;
+	}
+	ms.wide = false;
+	check(halves, "wide surface: head 0 the left half, head 1 the right one, one pitch, in bounds");
+	/* a SET through the list; unlisted wide modes and Screen's 'the same size, 60.3 Hz' as usual */
+	dcn_mode off = *w1080;
+	off.htotal += 8;
+	sCalls = 0;
+	check(rdcn_ms_set(&ms, &ks, w, wn, &off) == B_BAD_VALUE && rdcn_ms_set(&ms, &ks, l, sn, w1080)
+		== B_BAD_VALUE && sCalls == 0 && !ms.wide, "SET wide, unlisted: B_BAD_VALUE, no step");
+	st = rdcn_ms_set(&ms, &ks, w, wn, w1080);
+	snprintf(what, sizeof(what), "SET wide 1080p60: %d after %u steps, heads at 0x%llx and 0x%llx", st,
+		sCalls, (unsigned long long)ms.head[0].surf.carve_offset,
+		(unsigned long long)ms.head[1].surf.carve_offset);
+	check(st == B_OK && sCalls == 10 && ms.wide && ms.head[1].live && ms.head[0].surf.carve_offset
+		== RDCN_SLOT && ms.head[1].surf.carve_offset == RDCN_SLOT + 7680
+		&& ms.head[0].mode.flags == nat.flags && ms.head[1].mode.flags == nat.flags, what);
+	check(rdcn_ms_set(&ms, &ks, w, wn, &nat) == B_OK && !ms.wide && !ms.head[1].live
+		&& ms.head[0].surf.carve_offset == 0, "SET 1080p60 from wide: the GOP surface, head 1 off");
+	check(rdcn_modeset(&ms, 1, &nat, 0) == B_OK && ms.head[1].surf.carve_offset == RDCN_SLOT,
+		"dev modeset 1 after wide: head 1 on the slot");
 	/* P3.3c (19b and decision 20 lifted): head 0 off, on and relit with head 1 left lit */
 	sCalls = 0;
 	st = rdcn_ms_dpms(&ms, 0, DCN_DPMS_OFF, 0);
@@ -1008,15 +1141,16 @@ head1_cases(const char* dir)
 	snprintf(what, sizeof(what), "head 0 sink gone and back, head 1 live: %d after %u steps, relit,"
 		" head 1 left lit", st, sCalls);
 	check(st == B_OK && sCalls == 5 && ms.head[0].live && !ms.head[0].gone && ms.head[1].live, what);
-	/* the node off: the p32a-2 behaviour, the head-0 SET runs (V F C Y P) */
-	ms.node1 = false;
+	const dcn_mode* s50 = NULL;
+	for (uint32 i = 0; i < sn; i++)
+		s50 = l[i].hdisplay == 1920 && rdcn_hz(&l[i]) == 50 ? &l[i] : s50;
 	sCalls = 0;
-	check(rdcn_ms_set(&ms, 0, &ks, l, sn, s50) == B_OK && sCalls == 5,
-		"SET head 0 1080p50, head 1 live, node off: runs as before P3.3a");
-	/* head 1 through DPMS (its node's VESA_SET_DPMS_MODE): off, then on at its mode */
+	check(s50 != NULL && rdcn_ms_set(&ms, &ks, l, sn, s50) == B_OK && sCalls == 5 && ms.head[1].live,
+		"SET head 0 1080p50, head 1 live: runs, head 1 left lit");
+	/* head 1 through DPMS (dev): off, then on at its mode */
 	check(rdcn_ms_dpms(&ms, 1, DCN_DPMS_OFF, 0) == B_OK && ms.head[1].asleep
 		&& rdcn_ms_dpms(&ms, 1, DCN_DPMS_ON, 0) == B_OK && !ms.head[1].asleep && ms.head[1].live
-		&& memcmp(&ms.head[1].mode, p1080, sizeof(*p1080)) == 0,
+		&& memcmp(&ms.head[1].mode, &nat, sizeof(nat)) == 0,
 		"head 1 DPMS off and on: asleep, then lit at its mode");
 }
 
@@ -1079,7 +1213,7 @@ accel_cases(const char* dir)
 	for (uint32 i = 0; i < n; i++) {
 		bool nm = memcmp(&all[i], &nat, sizeof(nat)) == 0;
 		ms_samsung(&ms, &nat, 3 | RDCN_REAL_HEAD0_ANY);
-		ran += rdcn_ms_set(&ms, 0, &k, all, n, &all[i]) == B_OK && sCalls == (nm ? 1u : 5u)
+		ran += rdcn_ms_set(&ms, &k, all, n, &all[i]) == B_OK && sCalls == (nm ? 1u : 5u)
 			&& memcmp(&ms.head[0].mode, &all[i], sizeof(nat)) == 0
 			&& ms.head[0].surf.carve_offset == 0 && ms.head[0].surf.width == all[i].hdisplay
 			&& !ms.head[0].stuck;
@@ -1160,36 +1294,36 @@ accel_cases(const char* dir)
 	const dcn_mode* p30 = rdcn_vic(34);
 	ms_samsung(&ms, &nat, 3);
 	check(n9 == 2 && p30 != NULL && rdcn_hz(p30) == 30
-		&& rdcn_ms_set(&ms, 0, &k, l9, n9, p30) == B_BAD_VALUE && sCalls == 0 && !ms.head[0].stuck,
+		&& rdcn_ms_set(&ms, &k, l9, n9, p30) == B_BAD_VALUE && sCalls == 0 && !ms.head[0].stuck,
 		"SET 1080p30: unlisted, B_BAD_VALUE, no step");
 	ms.real |= RDCN_REAL_HEAD0_ANY;
-	check(rdcn_ms_set(&ms, 0, &k, all, n, p30) == B_BAD_VALUE
-		&& rdcn_ms_set(&ms, 0, &k, NULL, 0, p30) == B_BAD_VALUE && sCalls == 0,
+	check(rdcn_ms_set(&ms, &k, all, n, p30) == B_BAD_VALUE
+		&& rdcn_ms_set(&ms, &k, NULL, 0, p30) == B_BAD_VALUE && sCalls == 0,
 		"SET 1080p30, lock lifted: unlisted in all 17, and outside the range without a list");
 	ms.real = 3;
 	const dcn_mode* p50 = &l9[1];
-	st = rdcn_ms_set(&ms, 0, &k, l9, n9, p50);
+	st = rdcn_ms_set(&ms, &k, l9, n9, p50);
 	uint32 c1 = sCalls;
-	status_t st2 = rdcn_ms_set(&ms, 0, &k, l9, n9, p50);
+	status_t st2 = rdcn_ms_set(&ms, &k, l9, n9, p50);
 	snprintf(what, sizeof(what), "SET 1080p50: %d after %u steps; again: %d after %u (validate only)",
 		st, c1, st2, sCalls - c1);
 	check(rdcn_hz(p50) == 50 && st == B_OK && c1 == 5 && st2 == B_OK && sCalls - c1 == 1
 		&& memcmp(&ms.head[0].mode, p50, sizeof(*p50)) == 0, what);
 	/* listed 60 back from 50: runs, the head on the listed entry */
 	c1 = sCalls;
-	check(rdcn_ms_set(&ms, 0, &k, l9, n9, &nat) == B_OK && sCalls - c1 == 5
+	check(rdcn_ms_set(&ms, &k, l9, n9, &nat) == B_OK && sCalls - c1 == 5
 		&& memcmp(&ms.head[0].mode, &nat, sizeof(nat)) == 0, "SET listed 1080p60 after 50: runs");
 	/* a clock 0.5 % off the listed 1080p50 matches; the listed entry runs, not the request;
 	 * 0.7 % off is unlisted */
 	dcn_mode off = *p50;
 	off.clock_khz = 148500 + 742;
 	ms_samsung(&ms, &nat, 3);
-	st = rdcn_ms_set(&ms, 0, &k, l9, n9, &off);
+	st = rdcn_ms_set(&ms, &k, l9, n9, &off);
 	check(st == B_OK && sCalls == 5 && memcmp(&ms.head[0].mode, p50, sizeof(*p50)) == 0,
 		"SET 1080p50 at 149242 kHz (+0.5 %): runs the listed 148500 kHz entry");
 	off.clock_khz = 148500 + 1040;
 	ms_samsung(&ms, &nat, 3);
-	check(rdcn_ms_set(&ms, 0, &k, l9, n9, &off) == B_BAD_VALUE && sCalls == 0,
+	check(rdcn_ms_set(&ms, &k, l9, n9, &off) == B_BAD_VALUE && sCalls == 0,
 		"SET 1080p50 at +0.7 %: unlisted, B_BAD_VALUE, no step");
 	/* A1's Screen GTF modes (55 and 57 Hz): in the range (they ran on 0.1.0-13), unlisted now ->
 	 * B_BAD_VALUE, no step, head 0 not stuck and still on its mode */
@@ -1199,7 +1333,7 @@ accel_cases(const char* dir)
 	};
 	for (int i = 0; i < 2; i++) {
 		ms_samsung(&ms, &nat, 3);
-		st = rdcn_ms_set(&ms, 0, &k, l9, n9, &kGtf[i]);
+		st = rdcn_ms_set(&ms, &k, l9, n9, &kGtf[i]);
 		snprintf(what, sizeof(what), "SET GTF %ux%u@%u.%03u %u kHz total %ux%u: in range %d, %d"
 			" after %u steps, stuck %d", kGtf[i].hdisplay, kGtf[i].vdisplay, rdcn_mhz(&kGtf[i]) / 1000,
 			rdcn_mhz(&kGtf[i]) % 1000, kGtf[i].clock_khz, kGtf[i].htotal, kGtf[i].vtotal,
@@ -1246,7 +1380,7 @@ accel_cases(const char* dir)
 		g.htotal += 16;
 		g.clock_khz = (uint32)((uint64)g.htotal * g.vtotal * 60300 / 1000000);
 		ms_samsung(&ms, &nat, 3 | RDCN_REAL_HEAD0_ANY);
-		check(g.hdisplay == 640 && rdcn_ms_set(&ms, 0, &k, all, n, &g) == B_BAD_VALUE && sCalls == 0,
+		check(g.hdisplay == 640 && rdcn_ms_set(&ms, &k, all, n, &g) == B_BAD_VALUE && sCalls == 0,
 			"kernel SET of a 640x480 GTF timing: B_BAD_VALUE (list-match strict)");
 	}
 	/*
@@ -1318,7 +1452,7 @@ accel_cases(const char* dir)
 	}
 	ms_samsung(&ms, &nat, 3);
 	check(rdcn_hz(&all[9]) == 60 && all[9].hdisplay == 1280
-		&& rdcn_ms_set(&ms, 0, &k, all, n, &all[9]) == B_NOT_ALLOWED && !ms.head[0].stuck,
+		&& rdcn_ms_set(&ms, &k, all, n, &all[9]) == B_NOT_ALLOWED && !ms.head[0].stuck,
 		"SET 1280x720@60 (listed in all 17) under the 9a lock: B_NOT_ALLOWED, not stuck");
 	/* 9a pixel-clock limits from the list: 50..60 Hz at every totals Screen sends (2200x1125 60,
 	 * 2640x1125 50, 2560x1115 GTF 55), lo < hi; one listed rate widened; unlisted size refused */
@@ -1349,7 +1483,7 @@ accel_cases(const char* dir)
 	}
 	display_mode d = rdcn_display_mode(&nat), v = d, sp = d, pn = d;
 	dcn_mode b;
-	v.virtual_width = 3840;
+	v.virtual_width = 3000;
 	sp.space = 0x0005;	/* B_RGB16 */
 	pn.h_display_start = 8;
 	check(rt && d.timing.flags == (B_POSITIVE_HSYNC | B_POSITIVE_VSYNC) && !rdcn_from_display(&v, &b)
@@ -4385,6 +4519,14 @@ both_heads_cases(const char* dir)
 			kDto[i].v, kDto[i].what, gm_class_name[kDto[i].want]);
 		check(mutate(&r, &s, kDto[i].b, kDto[i].v) == kDto[i].want, what);
 	}
+	/* the wide desktop's set: head 0's surface moves in the front-end scope with head 1 lit at the same
+	 * timing: its own HUBP's address, pitch and viewport are open as before, head 1's stay refused */
+	const struct gm_scope fe = { 0, { 0, 1 }, 148500, 148500, true, false };
+	check(mutate(&r, &fe, HUBP0_ADDRESS, 0x800000) == GM_OPEN
+		&& mutate(&r, &fe, HUBP0_SURFACE_PITCH, 3839) == GM_OPEN
+		&& mutate(&r, &fe, HUBP0_ADDRESS + 0x370, 0x800000) == GM_REFUSED
+		&& mutate(&r, &fe, HUBP0_SURFACE_PITCH + 0x370, 3839) == GM_REFUSED,
+		"both heads, front end: HUBP0's surface open, HUBP1's refused");
 	const struct gm_scope dark = { 0, { 0, 1 }, 65000, 0, false, true };
 	check(mutate(&r, &dark, 0x00568, 0x00ff00c0) == GM_REFUSED,
 		"both heads, DTO: head 1 dark (no pixel clock) keeps DPPCLK1 same-value only");
@@ -4442,6 +4584,7 @@ main(int argc, char** argv)
 	accel_cases(dir);
 	hotplug_cases(dir);
 	head1_cases(dir);
+	wide_pair_cases(dir);
 	gop_cases();
 	cursor_cases(dir);
 	cursor_plan_cases(dir);

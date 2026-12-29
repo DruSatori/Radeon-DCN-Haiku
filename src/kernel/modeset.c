@@ -25,15 +25,17 @@
  * P3.1a (docs/AMDGPU-P3-PLAN.md 2.1): rdcn_ms_dpms drives run() with MS_DPMS:
  * head 0 may go off (stream-off, no publish, its revert a verify of the lit
  * mode), and a failed head-0 ON skips the revert for the native retry.
+ * The wide desktop (rdcn_ms_set, DCN_MODE_WIDE) is two run() calls, each head
+ * at its own timing; head 0's may change only the surface (FRONTEND), so the no-op and the
+ * revert compare the surface too.
  */
 #include "modeset.h"
 #include "rdcn_edid.h"
 
 #include <string.h>
 
-/* run()'s internal flags: a DPMS step (rdcn_ms_dpms); fail_at dpms-* injected into its commit;
- * KEEP: no fill when the slot holds m's fill already (decision 21: the hotplug relight) */
-enum { MS_DPMS = 1 << 8, MS_FAIL = 1 << 9, MS_KEEP = 1 << 10 };
+/* run()'s internal flags: a DPMS step (rdcn_ms_dpms); fail_at dpms-* injected into its commit */
+enum { MS_DPMS = 1 << 8, MS_FAIL = 1 << 9 };
 
 static bool
 same_timing(const dcn_mode* a, const dcn_mode* b)
@@ -57,17 +59,34 @@ sane(const dcn_mode* m)
 		&& m->vtotal <= 16384;
 }
 
+/* head's half of the wide surface for m */
+static bool
+wide_half(int head, const dcn_mode* m, dcn_surface* s)
+{
+	*s = (dcn_surface){ RDCN_SLOT + head * m->hdisplay * 4, (m->hdisplay * 8 + 255) & ~255u,
+		m->hdisplay, m->vdisplay, DCN_FMT_XRGB8888 };
+	/* shortcut: a linear surface starts at a multiple of 256 bytes, so only widths of a multiple of
+	 * 64 (not 1680, 1440, 1366, 1360, 800, 720); a source x in dcn_surface if one of them is needed */
+	return m->hdisplay % 64 == 0 && (uint64)s->pitch_bytes * m->vdisplay <= RDCN_SLOT_BYTES;
+}
+
 bool
 rdcn_slot_pick(const struct rdcn_ms* ms, int head, const dcn_mode* m, dcn_surface* s)
 {
 	memset(s, 0, sizeof(*s));
+	if (ms->wide) {
+		bool ok = wide_half(head, m, s);
+		if (head == 0)
+			s->format = ms->gop.format;
+		return ok;
+	}
 	if (head == 0) {	/* P2b.9 D1: every geometry on the GOP surface at the GOP pitch */
 		*s = ms->gop;
 		s->width = m->hdisplay;
 		s->height = m->vdisplay;
 		return m->hdisplay * 4 <= ms->gop.pitch_bytes && m->vdisplay <= ms->gop.height;
 	}
-	s->carve_offset = RDCN_SLOT_HEAD1;
+	s->carve_offset = RDCN_SLOT;
 	s->pitch_bytes = (m->hdisplay * 4 + 255) & ~255u;
 	s->width = m->hdisplay;
 	s->height = m->vdisplay;
@@ -103,23 +122,25 @@ cursor(struct rdcn_ms* ms, int head, uint32 how)
 			" result is unchanged\n", head);
 }
 
-/* step 9: the original error stays the result. reread: verify only, no rebuild of the lit pipe.
+/* step 9: the original error stays the result. reread: verify only, no rebuild of the lit pipe,
+ * unless only head 0's surface was to change (moved) and that verify fails: a front-end rebuild.
  * Head 0 is stuck for the boot after any revert (decision 4: no second try) */
 static void
-revert(struct rdcn_ms* ms, int head, bool reread)
+revert(struct rdcn_ms* ms, int head, bool reread, bool moved)
 {
 	const struct rdcn_ms_ops* o = ms->ops;
 	struct rdcn_ms_head* h = &ms->head[head];
 	const dcn_mode* m = head == 0 ? &h->mode : NULL;	/* F2: the mode app_server still shows */
 	const dcn_surface* s = head == 0 ? &h->surf : NULL;
-	bool ok = reread;
-	if (!reread) {
+	bool ok = reread && o->verify(ms->ctx, head, m, s, RDCN_STEP_REVERT) == B_OK;
+	if (!ok && (!reread || moved)) {
+		reread = false;
 		ok = o->commit(ms->ctx, head, m, s, RDCN_STEP_REVERT | (head == 0
 			&& same_timing(m, &h->dc_mode) ? RDCN_STEP_FRONTEND : 0)) == B_OK;
 		if (ok && m != NULL)
 			h->dc_mode = *m;
+		ok = ok && o->verify(ms->ctx, head, m, s, RDCN_STEP_REVERT) == B_OK;
 	}
-	ok = ok && o->verify(ms->ctx, head, m, s, RDCN_STEP_REVERT) == B_OK;
 	if (ok && head == 0) {
 		h->live = true;
 		o->publish(ms->ctx, 0, m, s);
@@ -175,14 +196,12 @@ run(struct rdcn_ms* ms, int head, const dcn_mode* m, uint32 flags)
 			return B_BAD_VALUE;
 		if (o->validate(ms->ctx, head, m, &s) != B_OK)
 			return B_BAD_VALUE;	/* hardware untouched */
-		if (!dry && !(flags & RDCN_MS_FORCE) && h->live && same_timing(&h->mode, m))
+		if (!dry && !(flags & RDCN_MS_FORCE) && h->live && same_timing(&h->mode, m)
+			&& h->surf.carve_offset == s.carve_offset)
 			return B_OK;
-		if (!(flags & MS_KEEP) || !same_timing(&h->filled, m)) {
-			memset(&h->filled, 0, sizeof(h->filled));
-			if (o->fill(ms->ctx, head, m, &s) != B_OK)
-				return B_IO_ERROR;
-			h->filled = *m;
-		}
+		/* wide: cleared once by set_wide, then the desktop's picture (a DPMS on, a relight) */
+		if (!ms->wide && o->fill(ms->ctx, head, m, &s) != B_OK)
+			return B_IO_ERROR;
 	}
 	uint32 f = (dry ? RDCN_STEP_DRY : 0)
 		| (!dry && (ms->fail[head] == RDCN_FAIL_COMMIT || (flags & MS_FAIL)) ? RDCN_STEP_FAIL : 0)
@@ -208,8 +227,10 @@ run(struct rdcn_ms* ms, int head, const dcn_mode* m, uint32 flags)
 		/* B8: after a failed commit DC's state is unknown; a request of the revert target (the
 		 * previous mode) has no second try. P3.1a: head 0's OFF reverts by a verify of the lit
 		 * mode; its failed ON is retried at native by rdcn_ms_dpms instead */
+		bool moved = head == 0 && m != NULL && s.carve_offset != h->surf.carve_offset;
 		if (!(flags & MS_DPMS) || m == NULL || head != 0)
-			revert(ms, head, head == 0 && (m == NULL || !committed || same_timing(m, &h->mode)));
+			revert(ms, head, head == 0 && (m == NULL || !committed
+				|| (same_timing(m, &h->mode) && !moved)), moved && same_timing(m, &h->mode));
 		return st;
 	}
 	h->live = m != NULL;
@@ -232,9 +253,18 @@ rdcn_modeset(struct rdcn_ms* ms, int head, const dcn_mode* m, uint32 flags)
 		return B_BAD_INDEX;
 	if (__atomic_exchange_n(&ms->busy, 1, __ATOMIC_ACQUIRE) != 0)
 		return B_BUSY;
-	status_t st = run(ms, head, m, flags);
+	/* wide: the heads change together (rdcn_ms_set) */
+	status_t st = ms->wide && !(flags & RDCN_MS_DRY) ? B_NOT_ALLOWED : run(ms, head, m, flags);
 	__atomic_store_n(&ms->busy, 0, __ATOMIC_RELEASE);
 	return st;
+}
+
+/* head 1 is out of the wide desktop: nothing relights or wakes it */
+static void
+head1_forget(struct rdcn_ms* ms)
+{
+	ms->wide = false;
+	ms->head[1].relight = ms->head[1].asleep = ms->head[1].lost = false;
 }
 
 static status_t
@@ -298,6 +328,8 @@ dpms(struct rdcn_ms* ms, int head, uint32 d, uint32 flags)
 	ms->ops->log("dpms: head 0 ON at %ux%u failed (%s): one retry at native %ux%u\n", m.hdisplay,
 		m.vdisplay, strerror(st), ms->native.hdisplay, ms->native.vdisplay);
 	memset(&h->dc_mode, 0, sizeof(h->dc_mode));
+	if (ms->wide)	/* native on the GOP surface; head 1 is dark already */
+		head1_forget(ms);
 	m = ms->native;
 	status_t r = run(ms, 0, &m, RDCN_MS_FORCE | MS_DPMS);
 	if (r == B_OK) {
@@ -313,6 +345,27 @@ dpms(struct rdcn_ms* ms, int head, uint32 d, uint32 flags)
 	return st;
 }
 
+/* wide: head 1's checks read head 0, so head 0 sleeps last and wakes first */
+static status_t
+dpms_wide(struct rdcn_ms* ms, uint32 d)
+{
+	const struct rdcn_ms_head* h0 = &ms->head[0];
+	status_t st = B_OK, s1 = B_OK;
+	if (d == DCN_DPMS_ON)
+		st = dpms(ms, 0, d, 0);
+	/* head 0 asleep: off already (a new word), or an ON without a sink (hotplug runs it) */
+	if (st == B_OK && !h0->asleep)
+		s1 = dpms(ms, 1, d, 0);
+	if (d != DCN_DPMS_ON) {
+		st = dpms(ms, 0, d, 0);
+		if (st != B_OK && s1 == B_OK)	/* head 0 stays lit: head 1 beside it again */
+			s1 = dpms(ms, 1, DCN_DPMS_ON, 0);
+	}
+	if (s1 != B_OK)
+		ms->ops->log("dpms: wide: head 1 failed (%s); head 0's result stands\n", strerror(s1));
+	return st;
+}
+
 status_t
 rdcn_ms_dpms(struct rdcn_ms* ms, int head, uint32 d, uint32 flags)
 {
@@ -320,7 +373,8 @@ rdcn_ms_dpms(struct rdcn_ms* ms, int head, uint32 d, uint32 flags)
 		return B_BAD_INDEX;
 	if (__atomic_exchange_n(&ms->busy, 1, __ATOMIC_ACQUIRE) != 0)
 		return B_BUSY;
-	status_t st = dpms(ms, head, d, flags);
+	status_t st = !ms->wide || (flags & RDCN_MS_DRY) ? dpms(ms, head, d, flags)
+		: head == 0 ? dpms_wide(ms, d) : B_NOT_ALLOWED;
 	__atomic_store_n(&ms->busy, 0, __ATOMIC_RELEASE);
 	return st;
 }
@@ -334,6 +388,8 @@ rdcn_ms_list(struct rdcn_ms* ms, int head, dcn_mode* l, uint32* n, uint32 max)
 		return B_BAD_INDEX;
 	if (__atomic_exchange_n(&ms->busy, 1, __ATOMIC_ACQUIRE) != 0)
 		return B_BUSY;
+	bool wide = ms->wide;
+	ms->wide = false;	/* the head's own modes on its own surface */
 	for (uint32 i = 0; i < *n; i++) {
 		const dcn_mode* m = &l[i];
 		bool nat = head == 0 && same_timing(m, &ms->native);
@@ -348,6 +404,7 @@ rdcn_ms_list(struct rdcn_ms* ms, int head, dcn_mode* l, uint32* n, uint32 max)
 			j = k;
 		l[k++] = *m;
 	}
+	ms->wide = wide;
 	__atomic_store_n(&ms->busy, 0, __ATOMIC_RELEASE);
 	if (head == 1) {
 		*n = k;
@@ -362,35 +419,107 @@ rdcn_ms_list(struct rdcn_ms* ms, int head, dcn_mode* l, uint32* n, uint32 max)
 	return B_OK;
 }
 
-status_t
-rdcn_ms_set(struct rdcn_ms* ms, int head, const struct rdcn_sink* k, const dcn_mode* l,
-	uint32 n, const dcn_mode* m)
+const dcn_mode*
+rdcn_wide_pair(const dcn_mode* l1, uint32 n1, const dcn_mode* m)
 {
-	if (head < 0 || head >= RDCN_HEADS)
-		return B_BAD_INDEX;
+	const dcn_mode* p = NULL;
+	for (uint32 i = 0; i < n1; i++) {
+		const dcn_mode* e = &l1[i];
+		if (same_timing(e, m))
+			return e;
+		if (p == NULL && same_size(e, m) && e->clock_khz == m->clock_khz && e->htotal == m->htotal
+			&& e->vtotal == m->vtotal && ((e->flags ^ m->flags) & DCN_MODE_INTERLACE) == 0)
+			p = e;
+	}
+	return p;
+}
+
+void
+rdcn_wide_list(dcn_mode* l, uint32* n, uint32 max, const dcn_mode* l1, uint32 n1)
+{
+	dcn_surface s;
+	for (uint32 i = 0, all = *n; i < all && *n < max; i++)
+		if (rdcn_wide_pair(l1, n1, &l[i]) != NULL && wide_half(1, &l[i], &s)
+			&& rdcn_wide_pair(l + all, *n - all, &l[i]) == NULL) {	/* one per pairing */
+			l[*n] = l[i];
+			l[(*n)++].flags |= DCN_MODE_WIDE;
+		}
+}
+
+static status_t
+set_wide(struct rdcn_ms* ms, const dcn_mode* m, const dcn_mode* m1)
+{
+	struct rdcn_ms_head *h0 = &ms->head[0], *h1 = &ms->head[1];
+	const uint32 real = 3 | RDCN_REAL_HEAD0_ANY;
+	bool was = ms->wide;
+	dcn_surface s0, s1;
+	if (ms->state == RDCN_MS_DOWN)
+		return B_NO_INIT;
+	/* run()'s gates for both heads, before head 1 is touched */
+	if (ms->state != RDCN_MS_UP || h0->stuck || h1->stuck || ms->planned || (ms->real & real) != real
+		|| h0->asleep || h1->asleep || h1->gone)
+		return B_NOT_ALLOWED;
+	ms->wide = true;
+	if (was && h0->live && same_timing(m, &h0->mode))
+		return B_OK;
+	if (m1 == NULL || !sane(m) || !sane(m1) || !rdcn_slot_pick(ms, 0, m, &s0)
+		|| !rdcn_slot_pick(ms, 1, m1, &s1)
+		|| ms->ops->validate(ms->ctx, 0, m, &s0) != B_OK
+		|| ms->ops->validate(ms->ctx, 1, m1, &s1) != B_OK) {
+		ms->wide = was;
+		return B_BAD_VALUE;	/* hardware untouched */
+	}
+	status_t st = run(ms, 1, NULL, 0);	/* lit-to-lit is a write the gate refuses (P3.3b) */
+	s0.width *= 2;	/* both halves black; wide to wide: head 0 still scans them until its commit */
+	if (st == B_OK && ms->ops->fill(ms->ctx, 0, m, &s0) != B_OK)
+		st = B_IO_ERROR;
+	if (st == B_OK)
+		st = run(ms, 1, m1, 0);
+	if (st == B_OK)
+		st = run(ms, 0, m, 0);	/* its failure put head 0 back on its mode and surface */
+	if (st != B_OK) {
+		status_t off = run(ms, 1, NULL, 0);
+		head1_forget(ms);
+		ms->wide = was;
+		ms->ops->log("wide: %ux%u failed (%s); head 1 off -> %s\n", m->hdisplay, m->vdisplay,
+			strerror(st), strerror(off));
+		return st;
+	}
+	h1->relight = false;
+	return B_OK;
+}
+
+static status_t
+leave_wide(struct rdcn_ms* ms, const dcn_mode* m)
+{
+	ms->wide = false;
+	status_t st = run(ms, 0, m, 0);
+	if (st != B_OK) {	/* head 0 is on its half still, head 1 untouched */
+		ms->wide = true;
+		return st;
+	}
+	status_t off = ms->head[1].live ? run(ms, 1, NULL, 0) : B_OK;
+	head1_forget(ms);
+	if (off != B_OK)
+		ms->ops->log("wide: left, but head 1's stream-off failed (%s)\n", strerror(off));
+	return B_OK;
+}
+
+status_t
+rdcn_ms_set(struct rdcn_ms* ms, const struct rdcn_sink* k, const dcn_mode* l, uint32 n,
+	const dcn_mode* m)
+{
 	if (n != 0 && (m = rdcn_list_match(l, n, m)) == NULL)
 		return B_BAD_VALUE;
 	if (!rdcn_mode_fits(k, m))
 		return B_BAD_VALUE;
-	/* decision 12: no real head-0 change with head 1 lit before P3.3c's dry plans (the P3.1b
-	 * timing sync of a lit head 1 among them); the live mode stays run()'s no-op */
-	if (head == 0 && ms->node1 && ms->head[1].live
-		&& !(ms->head[0].live && same_timing(m, &ms->head[0].mode)))
-		return B_NOT_ALLOWED;
-	/* P3.3b: a lit-to-lit head-1 commit turns head 1's transmitter off, a write the gate refuses;
-	 * so a different timing runs the dev path's sequence: stream-off, then the modeset from dark
-	 * (validated first, so a mode DC refuses leaves head 1 lit) */
-	struct rdcn_ms_head* h = &ms->head[1];
-	dcn_surface s;
-	if (head == 0 || !h->live || same_timing(m, &h->mode))
-		return rdcn_modeset(ms, head, m, 0);
+	dcn_mode t = *m;	/* the backend knows no wide mode */
+	t.flags &= ~DCN_MODE_WIDE;
 	if (__atomic_exchange_n(&ms->busy, 1, __ATOMIC_ACQUIRE) != 0)
 		return B_BUSY;
-	/* the validate only where run() would call DC (not DEAD, not stuck); else its gates answer */
-	status_t st = ms->state == RDCN_MS_UP && !h->stuck && (!sane(m) || !rdcn_slot_pick(ms, 1, m, &s)
-		|| ms->ops->validate(ms->ctx, 1, m, &s) != B_OK) ? B_BAD_VALUE : run(ms, 1, NULL, 0);
-	if (st == B_OK)
-		st = run(ms, 1, m, 0);
+	const dcn_mode* m1 = ms->n1 != 0 ? rdcn_wide_pair(ms->l1, ms->n1, &t) : &t;
+	status_t st = m->flags & DCN_MODE_WIDE ? set_wide(ms, &t, m1) : ms->wide ? leave_wide(ms, &t)
+		: run(ms, 0, &t, 0);
 	__atomic_store_n(&ms->busy, 0, __ATOMIC_RELEASE);
 	return st;
 }
@@ -432,12 +561,18 @@ rdcn_edid_hash(const uint8* e, size_t len)
 }
 
 bool
-rdcn_hp_listed(const uint8* e, size_t len, int policy, const dcn_mode* m)
+rdcn_hp_listed(struct rdcn_ms* ms, int head, const uint8* e, size_t len, int policy)
 {
 	static dcn_mode l[RDCN_LIST_MAX];	/* 2.5 KiB off the kernel stack; callers hold the command lock */
 	struct rdcn_sink k;
 	uint32 n = rdcn_edid_list(e, len, policy, &k, l, RDCN_LIST_MAX);
-	return rdcn_list_match(l, n, m) != NULL;
+	struct rdcn_ms_head* h = &ms->head[head];
+	if (head == 0 || !ms->wide)
+		return rdcn_list_match(l, n, &h->mode) != NULL;
+	const dcn_mode* p = rdcn_wide_pair(l, n, &ms->head[0].mode);
+	if (p != NULL && !h->live)
+		h->mode = *p;	/* what the relight or the wake runs: this monitor's own sync */
+	return p != NULL;
 }
 
 static status_t
@@ -469,12 +604,13 @@ hotplug(struct rdcn_ms* ms, int head, bool present, bool changed, bool listed)
 	if (!listed)
 		return B_OK;	/* no relight on a new geometry: app_server picks from the new list */
 	if (h->asleep)	/* an ON while it was gone is due now; else it stays off */
-		return h->dpms == DCN_DPMS_ON ? dpms(ms, head, DCN_DPMS_ON, 0) : B_OK;
+		return h->dpms != DCN_DPMS_ON ? B_OK : head == 0 && ms->wide ? dpms_wide(ms, DCN_DPMS_ON)
+			: dpms(ms, head, DCN_DPMS_ON, 0);
 	if (head == 1) {
 		if (!h->relight || h->dpms != DCN_DPMS_ON)
 			return B_OK;
 		dcn_mode m = h->mode;
-		status_t st = run(ms, 1, &m, MS_KEEP);	/* decision 21: the slot survived the stream-off */
+		status_t st = run(ms, 1, &m, 0);
 		h->relight = st != B_OK && !h->stuck;
 		return st;
 	}
@@ -498,23 +634,28 @@ rdcn_ms_hotplug(struct rdcn_ms* ms, int head, bool present, bool changed, bool l
  * selftest: fake steps record one letter per call (V validate, F fill, C commit,
  * c stream-off, D dry commit, Y verify, y verify off, E dry verify, R revert
  * commit, r revert verify, P publish) and fail the calls whose index is in a
- * mask (or that carry RDCN_STEP_FAIL); feMask: the commits that carried RDCN_STEP_FRONTEND.
+ * mask (or that carry RDCN_STEP_FAIL); feMask: the commits that carried RDCN_STEP_FRONTEND;
+ * who: each step's head; at: each head's last committed surface (its stream-off clears it).
  */
 static struct {
 	struct rdcn_ms* ms;
-	char seq[32];
+	char seq[32], who[32];
+	dcn_surface at[RDCN_HEADS], filled;
 	uint32 n, failMask, feMask;
 	bool reenter, litHit;
 	status_t inner;
 	dcn_mode pub;	/* the last published mode */
+	dcn_surface pubAt;
 } sFake;
 
 static status_t
-fake(char c, uint32 f)
+fake(char c, int head, uint32 f)
 {
 	uint32 i = sFake.n;
-	if (i < sizeof(sFake.seq) - 1)
+	if (i < sizeof(sFake.seq) - 1) {
+		sFake.who[i] = '0' + head;
 		sFake.seq[sFake.n++] = c;
+	}
 	return (sFake.failMask >> i & 1) || (f & RDCN_STEP_FAIL) ? B_ERROR : B_OK;
 }
 
@@ -525,13 +666,14 @@ fake_validate(void* c, int head, const dcn_mode* m, const dcn_surface* s)
 		sFake.reenter = false;
 		sFake.inner = rdcn_modeset(sFake.ms, head, m, 0);
 	}
-	return fake('V', 0);
+	return fake('V', head, 0);
 }
 
 static status_t
 fake_fill(void* c, int head, const dcn_mode* m, const dcn_surface* s)
 {
-	return fake('F', 0);
+	sFake.filled = *s;
+	return fake('F', head, 0);
 }
 
 static status_t
@@ -539,23 +681,25 @@ fake_commit(void* c, int head, const dcn_mode* m, const dcn_surface* s, uint32 f
 {
 	if (head == 1 && sFake.litHit && !(f & RDCN_STEP_REVERT)) {	/* as host.c's lit check */
 		sFake.ms->lit_changed = true;
-		return fake('C', RDCN_STEP_FAIL);
+		return fake('C', head, RDCN_STEP_FAIL);
 	}
 	sFake.feMask |= (f & RDCN_STEP_FRONTEND ? 1u : 0) << sFake.n;
-	return fake(f & RDCN_STEP_REVERT ? 'R' : f & RDCN_STEP_DRY ? 'D' : m != NULL ? 'C' : 'c', f);
+	sFake.at[head] = m != NULL ? *s : (dcn_surface){ 0 };
+	return fake(f & RDCN_STEP_REVERT ? 'R' : f & RDCN_STEP_DRY ? 'D' : m != NULL ? 'C' : 'c', head, f);
 }
 
 static status_t
 fake_verify(void* c, int head, const dcn_mode* m, const dcn_surface* s, uint32 f)
 {
-	return fake(f & RDCN_STEP_REVERT ? 'r' : f & RDCN_STEP_DRY ? 'E' : m != NULL ? 'Y' : 'y', f);
+	return fake(f & RDCN_STEP_REVERT ? 'r' : f & RDCN_STEP_DRY ? 'E' : m != NULL ? 'Y' : 'y', head, f);
 }
 
 static void
 fake_publish(void* c, int head, const dcn_mode* m, const dcn_surface* s)
 {
 	sFake.pub = *m;
-	fake('P', 0);
+	sFake.pubAt = *s;
+	fake('P', head, 0);
 }
 
 static void
@@ -576,7 +720,7 @@ rearm_log(const char* fmt, ...)
 static status_t
 fake_cursor(void* c, int head, uint32 how)
 {
-	return fake(how == RDCN_CUR_QUIESCE ? 'q' : 'a', 0);
+	return fake(how == RDCN_CUR_QUIESCE ? 'q' : 'a', head, 0);
 }
 
 static const struct rdcn_ms_ops kFake = { fake_validate, fake_fill, fake_commit, fake_verify,
@@ -646,19 +790,45 @@ hp_case(struct rdcn_ms* ms, int head, bool present, bool changed, bool listed, u
 	return st == want && strcmp(sFake.seq, seq) == 0 && ms->busy == 0;
 }
 
-/* one SET (no list: m itself; a sink without limits), as fake_case */
+/* one SET (no list: m itself; a sink without limits), as fake_case; who: each step's head */
 static bool
-set_case(struct rdcn_ms* ms, int head, const dcn_mode* m, uint32 mask, status_t want,
-	const char* seq)
+set_case(struct rdcn_ms* ms, const dcn_mode* m, bool wide, uint32 mask, status_t want,
+	const char* seq, const char* who)
 {
 	static const struct rdcn_sink k;
+	dcn_mode t = *m;
+	t.flags |= wide ? DCN_MODE_WIDE : 0;
 	memset(sFake.seq, 0, sizeof(sFake.seq));
+	memset(sFake.who, 0, sizeof(sFake.who));
 	sFake.ms = ms;
 	sFake.n = 0;
 	sFake.failMask = mask;
 	sFake.feMask = 0;
-	status_t st = rdcn_ms_set(ms, head, &k, NULL, 0, m);
-	return st == want && strcmp(sFake.seq, seq) == 0 && ms->busy == 0;
+	status_t st = rdcn_ms_set(ms, &k, NULL, 0, &t);
+	return st == want && strcmp(sFake.seq, seq) == 0 && strcmp(sFake.who, who) == 0 && ms->busy == 0;
+}
+
+/* wide at m: published, head 0 on the left half, head 1 (lit) on the right one, one pitch */
+static bool
+wide_lit(const struct rdcn_ms* ms, const dcn_mode* m, bool head1)
+{
+	const dcn_surface *a = &sFake.at[0], *b = &sFake.at[1];
+	uint32 pitch = (2 * m->hdisplay * 4 + 255) & ~255u;
+	return ms->wide && ms->head[0].live && same_timing(&ms->head[0].mode, m)
+		&& same_timing(&sFake.pub, m) && sFake.pubAt.carve_offset == RDCN_SLOT
+		&& a->carve_offset == RDCN_SLOT && a->pitch_bytes == pitch && a->width == m->hdisplay
+		&& a->format == DCN_FMT_ARGB8888 && ms->head[1].live == head1
+		&& (head1 ? b->carve_offset == RDCN_SLOT + m->hdisplay * 4u && b->pitch_bytes == pitch
+			&& b->width == m->hdisplay && same_timing(&ms->head[1].mode, m) : b->pitch_bytes == 0);
+}
+
+/* not wide at m, head 1 off */
+static bool
+single_lit(const struct rdcn_ms* ms, const dcn_mode* m)
+{
+	return !ms->wide && ms->head[0].live && same_timing(&ms->head[0].mode, m)
+		&& same_timing(&sFake.pub, m) && sFake.pubAt.carve_offset == 0 && !ms->head[1].live
+		&& !ms->head[1].relight && !ms->head[1].asleep;
 }
 
 /* the debounce: feed samples (a string of 0/1), the changes seen as a string of 0/1 */
@@ -688,8 +858,8 @@ rdcn_ms_selftest(void (*log)(const char* fmt, ...))
 	struct rdcn_ms ms;
 	uint32 n = 0, bad = 0;
 	dcn_surface s;
-	/* sane, but 4096 x 4 x 1100 bytes do not fit a 16 MiB slot */
-	dcn_mode big = { 74250, 4096, 4096, 4100, 4200, 1100, 1100, 1105, 1125, 0 };
+	/* sane, but 4096 x 4 x 2200 bytes do not fit the 32 MiB slot */
+	dcn_mode big = { 74250, 4096, 4096, 4100, 4200, 2200, 2200, 2205, 2225, 0 };
 #define CASE(x)	(n++, bad += !(x))
 	/* gates: down, degraded, dead, real refused (this build), bad modes, a second caller */
 	fake_reset(&ms, false);
@@ -889,7 +1059,7 @@ rdcn_ms_selftest(void (*log)(const char* fmt, ...))
 	fake_reset(&ms, true);
 	CASE(fake_case(&ms, 1, NULL, 0, 0, B_OK, "", RDCN_MS_UP));	/* already off */
 	CASE(fake_case(&ms, 1, &kNative, 0, 0, B_OK, "VFCY", RDCN_MS_UP) && ms.head[1].live
-		&& ms.head[1].surf.carve_offset == RDCN_SLOT_HEAD1);
+		&& ms.head[1].surf.carve_offset == RDCN_SLOT);
 	CASE(fake_case(&ms, 1, NULL, 0, 0, B_OK, "cy", RDCN_MS_UP) && !ms.head[1].live);
 	CASE(fake_case(&ms, 1, &kX, 0, 1u << 2, B_ERROR, "VFCRr", RDCN_MS_UP) && !ms.head[1].live
 		&& !ms.head[1].stuck);
@@ -917,12 +1087,12 @@ rdcn_ms_selftest(void (*log)(const char* fmt, ...))
 	CASE(rdcn_slot_pick(&ms, 0, &kNative, &s) && s.carve_offset == 0 && s.pitch_bytes == 7680);
 	CASE(rdcn_slot_pick(&ms, 0, &kP50, &s) && s.carve_offset == 0 && s.pitch_bytes == 7680
 		&& s.format == DCN_FMT_ARGB8888);
-	CASE(rdcn_slot_pick(&ms, 1, &kP50, &s) && s.carve_offset == RDCN_SLOT_HEAD1);
+	CASE(rdcn_slot_pick(&ms, 1, &kP50, &s) && s.carve_offset == RDCN_SLOT);
 	CASE(rdcn_slot_pick(&ms, 0, &kX, &s) && s.carve_offset == 0 && s.pitch_bytes == 7680
 		&& s.width == 1280 && s.height == 720 && s.format == DCN_FMT_ARGB8888);
-	CASE(rdcn_slot_pick(&ms, 1, &kX, &s) && s.carve_offset == RDCN_SLOT_HEAD1 && s.pitch_bytes == 5120
+	CASE(rdcn_slot_pick(&ms, 1, &kX, &s) && s.carve_offset == RDCN_SLOT && s.pitch_bytes == 5120
 		&& s.format == DCN_FMT_XRGB8888);
-	CASE(rdcn_slot_pick(&ms, 1, &kNative, &s) && s.carve_offset == RDCN_SLOT_HEAD1
+	CASE(rdcn_slot_pick(&ms, 1, &kNative, &s) && s.carve_offset == RDCN_SLOT
 		&& s.carve_offset + (uint64)s.pitch_bytes * s.height <= RDCN_SLOT_RESERVE);
 	CASE(!rdcn_slot_pick(&ms, 0, &big, &s));
 	dcn_mode tall = kNative;	/* 1920 x 1200 does not fit the GOP surface's 1080 lines */
@@ -1008,7 +1178,7 @@ rdcn_ms_selftest(void (*log)(const char* fmt, ...))
 	CASE(dpms_case(&ms, 1, DCN_DPMS_ON, 0, 0, B_NOT_ALLOWED, "", RDCN_MS_UP));
 	CASE(dpms_case(&ms, 0, DCN_DPMS_ON, 0, 0, B_OK, "VFqCYPa", RDCN_MS_UP) && dpms_lit(&ms, &kX));
 	CASE(dpms_case(&ms, 1, DCN_DPMS_ON, 0, 0, B_OK, "VFqCY", RDCN_MS_UP) && ms.head[1].live
-		&& !ms.head[1].asleep && ms.head[1].surf.carve_offset == RDCN_SLOT_HEAD1);
+		&& !ms.head[1].asleep && ms.head[1].surf.carve_offset == RDCN_SLOT);
 	/* head 1 dark: a word change only, both ways */
 	fake_reset(&ms, true);
 	ms.real = kOff;
@@ -1160,23 +1330,14 @@ rdcn_ms_selftest(void (*log)(const char* fmt, ...))
 	CASE(hp_case(&ms, 1, true, true, false, 0, B_OK, "") && ms.head[1].lost && !ms.head[1].live
 		&& ms.head[1].relight);	/* a sink without the mode: no new geometry */
 	CASE(hp_case(&ms, 1, false, false, false, 0, B_OK, "") && ms.head[1].relight);
-	/* decision 21: the relight keeps the slot (no fill) */
-	CASE(hp_case(&ms, 1, true, false, true, 0, B_OK, "VCY") && ms.head[1].live
+	CASE(hp_case(&ms, 1, true, false, true, 0, B_OK, "VFCY") && ms.head[1].live
 		&& same_timing(&ms.head[1].mode, &kX) && !ms.head[1].relight && !ms.head[1].gone
 		&& !ms.head[1].lost);
 	CASE(hp_case(&ms, 1, true, false, true, 0, B_OK, ""));	/* the same sink: nothing */
 	/* a failed relight: the machine's revert, the relight kept for the next connect */
 	CASE(hp_case(&ms, 1, false, false, false, 0, B_OK, "cy"));
-	CASE(hp_case(&ms, 1, true, false, true, 1u << 1, B_ERROR, "VCRr") && !ms.head[1].live
+	CASE(hp_case(&ms, 1, true, false, true, 1u << 2, B_ERROR, "VFCRr") && !ms.head[1].live
 		&& !ms.head[1].stuck && ms.head[1].relight);
-	/* the slot refilled for another mode while gone (a failed modeset): the relight fills again */
-	CASE(fake_case(&ms, 1, &kY, 0, 1u << 2, B_ERROR, "VFCRr", RDCN_MS_UP) && !ms.head[1].live
-		&& same_timing(&ms.head[1].mode, &kX) && same_timing(&ms.head[1].filled, &kY));
-	CASE(hp_case(&ms, 1, false, false, false, 0, B_OK, "") && ms.head[1].gone);
-	CASE(hp_case(&ms, 1, true, false, true, 0, B_OK, "VFCY") && ms.head[1].live
-		&& same_timing(&ms.head[1].filled, &kX));
-	/* any other call (here a FORCE of the lit mode) still fills: only the relight keeps */
-	CASE(fake_case(&ms, 1, &kX, RDCN_MS_FORCE, 0, B_OK, "VFCY", RDCN_MS_UP));
 	/* head 1 while head 0 sleeps: retried (B_BUSY), nothing run; a second caller B_BUSY */
 	fake_reset(&ms, true);
 	ms.real = kOff;
@@ -1219,38 +1380,149 @@ rdcn_ms_selftest(void (*log)(const char* fmt, ...))
 		&& ms.head[0].dpms == DCN_DPMS_ON);
 	CASE(hp_case(&ms, 0, true, false, true, 0, B_OK, "VFCYP") && dpms_lit(&ms, &kNative)
 		&& sFake.feMask == 0);
-	/* P3.3b fix 1: a head-1 SET of another timing while lit: validate, stream-off, the modeset
-	 * from dark; the same timing the no-op; a failure of either step reverts by run()'s rules */
+	/*
+	 * the wide desktop. SET from the same timing: both validated, the slot cleared (both halves),
+	 * head 1 from dark, head 0 in the front end alone; the same mode again a no-op; wide to wide
+	 * from head 1 off; back: head 0 to the GOP surface, then head 1 off
+	 */
 	fake_reset(&ms, true);
-	CASE(set_case(&ms, 1, &kX, 0, B_OK, "VFCY") && ms.head[1].live);	/* from dark: as before */
-	CASE(set_case(&ms, 1, &kX, 0, B_OK, "V"));
-	CASE(set_case(&ms, 1, &kY, 0, B_OK, "VcyVFCY") && ms.head[1].live
-		&& same_timing(&ms.head[1].mode, &kY) && !ms.head[1].stuck);
-	CASE(set_case(&ms, 1, &kX, 1u << 0, B_BAD_VALUE, "V") && ms.head[1].live
-		&& same_timing(&ms.head[1].mode, &kY));	/* refused by DC: head 1 stays lit */
-	CASE(set_case(&ms, 1, &kX, 1u << 1, B_ERROR, "VcRr") && !ms.head[1].live
-		&& !ms.head[1].stuck);	/* the stream-off fails, its revert turns head 1 off */
-	CASE(set_case(&ms, 1, &kY, 0, B_OK, "VFCY") && ms.head[1].live);
-	CASE(set_case(&ms, 1, &kX, 1u << 5, B_ERROR, "VcyVFCRr") && !ms.head[1].live
-		&& !ms.head[1].stuck);	/* the modeset fails: stream-off revert, dark */
-	CASE(set_case(&ms, 1, &kY, 0, B_OK, "VFCY"));
-	CASE(set_case(&ms, 1, &kX, 1u << 1 | 1u << 2, B_ERROR, "VcR") && ms.head[1].stuck);
-	CASE(set_case(&ms, 1, &kY, 0, B_NOT_ALLOWED, ""));	/* stuck: no step, not even validate */
+	ms.real = kOff;
+	CASE(set_case(&ms, &kNative, true, 0, B_OK, "VVFVCYVCYP", "0101110000")
+		&& wide_lit(&ms, &kNative, true) && sFake.feMask == 1u << 7
+		&& sFake.filled.carve_offset == RDCN_SLOT && sFake.filled.pitch_bytes == 15360
+		&& sFake.filled.width == 3840 && sFake.filled.height == 1080);
+	CASE(set_case(&ms, &kNative, true, 0, B_OK, "", ""));
+	/* the dev commands are refused, a dry plan is not */
+	CASE(fake_case(&ms, 1, NULL, 0, 0, B_NOT_ALLOWED, "", RDCN_MS_UP));
+	CASE(fake_case(&ms, 1, &kX, 0, 0, B_NOT_ALLOWED, "", RDCN_MS_UP));
+	CASE(fake_case(&ms, 0, &kNative, RDCN_MS_FORCE, 0, B_NOT_ALLOWED, "", RDCN_MS_UP));
+	CASE(set_case(&ms, &kX, true, 0, B_OK, "VVcyFVCYVCYP", "011101110000")
+		&& wide_lit(&ms, &kX, true) && sFake.feMask == 0);
+	CASE(set_case(&ms, &kX, false, 0, B_OK, "VFCYPcy", "0000011") && single_lit(&ms, &kX)
+		&& sFake.feMask == 1u << 2);
+	CASE(set_case(&ms, &kNative, true, 0, B_OK, "VVFVCYVCYP", "0101110000")
+		&& wide_lit(&ms, &kNative, true) && sFake.feMask == 0);
+	CASE(set_case(&ms, &kX, false, 0, B_OK, "VFCYPcy", "0000011") && single_lit(&ms, &kX));
+	/* a dev head-1 mode is turned off first; 1680 is not a multiple of 64; gates, no step */
+	CASE(fake_case(&ms, 1, &kY, 0, 0, B_OK, "VFCY", RDCN_MS_UP));
+	CASE(set_case(&ms, &kX, true, 0, B_OK, "VVcyFVCYVCYP", "011101110000")
+		&& wide_lit(&ms, &kX, true));
+	dcn_mode w1680 = kNative;
+	w1680.hdisplay = 1680;
+	CASE(set_case(&ms, &w1680, true, 0, B_BAD_VALUE, "", "") && wide_lit(&ms, &kX, true));
 	fake_reset(&ms, true);
-	CASE(set_case(&ms, 1, &kX, 0, B_OK, "VFCY"));
+	for (int i = 0; i < 6; i++) {
+		bool* gate[] = { &ms.head[0].stuck, &ms.head[1].stuck, &ms.planned, &ms.head[0].asleep,
+			&ms.head[1].asleep, &ms.head[1].gone };
+		*gate[i] = true;
+		CASE(set_case(&ms, &kNative, true, 0, B_NOT_ALLOWED, "", "") && !ms.wide);
+		*gate[i] = false;
+	}
+	ms.real = rdcn_ms_real(3, 0);	/* the firmware lit both links */
+	CASE(set_case(&ms, &kNative, true, 0, B_NOT_ALLOWED, "", "") && !ms.wide);
+	/* a failure at every step: head 0 on its previous mode and surface, head 1 off, not wide */
+	static const struct { uint32 mask; status_t st; const char *seq, *who; bool stuck; } kWide[] = {
+		{ 1u << 0, B_BAD_VALUE, "V", "0", false },
+		{ 1u << 1, B_BAD_VALUE, "VV", "01", false },
+		{ 1u << 2, B_IO_ERROR, "VVF", "010", false },
+		{ 1u << 4, B_ERROR, "VVFVCRr", "0101111", false },
+		{ 1u << 5, B_ERROR, "VVFVCYRr", "01011111", false },
+		{ 1u << 6, B_BAD_VALUE, "VVFVCYVcy", "010111011", false },
+		/* head 0's commit: a verify of the old surface, and the rebuild when that fails */
+		{ 1u << 7, B_ERROR, "VVFVCYVCrPcy", "010111000011", true },
+		{ 1u << 7 | 1u << 8, B_ERROR, "VVFVCYVCrRrPcy", "01011100000011", true },
+		/* head 0's verify: the surface moved, so no mere re-read: the rebuild on the old one */
+		{ 1u << 8, B_ERROR, "VVFVCYVCYRrPcy", "01011100000011", true },
+	};
+	for (uint32 i = 0; i < sizeof(kWide) / sizeof(kWide[0]); i++) {
+		fake_reset(&ms, true);
+		ms.real = kOff;
+		sFake.pub = kNative;
+		sFake.pubAt = ms.gop;
+		sFake.at[0] = ms.gop;
+		CASE(set_case(&ms, &kNative, true, kWide[i].mask, kWide[i].st, kWide[i].seq, kWide[i].who)
+			&& single_lit(&ms, &kNative) && ms.head[0].stuck == kWide[i].stuck
+			&& ms.state == RDCN_MS_UP && ms.head[0].surf.carve_offset == 0);
+		if (strchr(kWide[i].seq, 'R') != NULL && kWide[i].stuck)
+			CASE(sFake.at[0].carve_offset == 0 && sFake.at[1].pitch_bytes == 0);
+	}
+	/* the old surface not back either: DEAD, head 1 takes no more calls */
+	fake_reset(&ms, true);
+	CASE(set_case(&ms, &kNative, true, 1u << 8 | 1u << 9, B_ERROR, "VVFVCYVCYR", "0101110000")
+		&& ms.state == RDCN_MS_DEAD);
+	/* wide to wide fails on head 1: still wide on the previous mode, head 1 dark; leaving works */
+	fake_reset(&ms, true);
+	ms.real = kOff;
+	CASE(set_case(&ms, &kNative, true, 0, B_OK, "VVFVCYVCYP", "0101110000"));
+	CASE(set_case(&ms, &kX, true, 1u << 6, B_ERROR, "VVcyFVCRr", "011101111")
+		&& ms.wide && !ms.head[1].live && ms.head[0].live && same_timing(&ms.head[0].mode, &kNative)
+		&& ms.head[0].surf.carve_offset == RDCN_SLOT && !ms.head[0].stuck);
+	CASE(set_case(&ms, &kNative, false, 0, B_OK, "VFCYP", "00000") && single_lit(&ms, &kNative));
+	/* leaving fails on head 0: still wide, both heads lit */
+	CASE(set_case(&ms, &kNative, true, 0, B_OK, "VVFVCYVCYP", "0101110000"));
+	CASE(set_case(&ms, &kNative, false, 1u << 3, B_ERROR, "VFCYRrP", "0000000")
+		&& wide_lit(&ms, &kNative, true) && ms.head[0].stuck);
+	/* DPMS: off head 1 then head 0, on head 0 then head 1, the picture kept (no fill); head 1 alone
+	 * refused; the word changes while asleep run nothing */
+	fake_reset(&ms, true);
+	ms.real = kOff;
+	CASE(set_case(&ms, &kNative, true, 0, B_OK, "VVFVCYVCYP", "0101110000"));
+	CASE(dpms_case(&ms, 1, DCN_DPMS_OFF, 0, 0, B_NOT_ALLOWED, "", RDCN_MS_UP));
+	memset(sFake.who, 0, sizeof(sFake.who));
+	CASE(dpms_case(&ms, 0, DCN_DPMS_STANDBY, 0, 0, B_OK, "cycy", RDCN_MS_UP)
+		&& strcmp(sFake.who, "1100") == 0 && ms.head[0].asleep && ms.head[1].asleep && ms.wide);
+	CASE(dpms_case(&ms, 0, DCN_DPMS_OFF, 0, 0, B_OK, "", RDCN_MS_UP)
+		&& ms.head[0].dpms == DCN_DPMS_OFF);
+	CASE(set_case(&ms, &kX, false, 0, B_NOT_ALLOWED, "", "") && ms.wide);
+	memset(sFake.who, 0, sizeof(sFake.who));
+	CASE(dpms_case(&ms, 0, DCN_DPMS_ON, 0, 0, B_OK, "VCYPVCY", RDCN_MS_UP)
+		&& strcmp(sFake.who, "0000111") == 0 && wide_lit(&ms, &kNative, true)
+		&& !ms.head[0].asleep && !ms.head[1].asleep);
+	/* head 0's off fails: it stays lit (stuck), head 1 lit again */
+	CASE(dpms_case(&ms, 0, DCN_DPMS_OFF, 0, 1u << 2, B_ERROR, "cycrPVCY", RDCN_MS_UP)
+		&& ms.wide && ms.head[0].live && ms.head[0].stuck && ms.head[1].live
+		&& sFake.at[1].carve_offset == RDCN_SLOT + 7680);
+	/* head 0's on fails: native on the GOP surface, not wide, head 1 dark */
+	fake_reset(&ms, true);
+	ms.real = kOff;
+	CASE(set_case(&ms, &kX, true, 0, B_OK, "VVFVCYVCYP", "0101110000"));
+	CASE(dpms_case(&ms, 0, DCN_DPMS_OFF, 0, 0, B_OK, "cycy", RDCN_MS_UP));
+	CASE(dpms_case(&ms, 0, DCN_DPMS_ON, 0, 1u << 1, B_ERROR, "VCVFCYP", RDCN_MS_UP)
+		&& single_lit(&ms, &kNative) && ms.head[0].stuck);
+	/* hotplug: head 1 out and back: its half relit, no fill, head 0 untouched; another sink without
+	 * the mode: dark and lost, and leaving works */
+	fake_reset(&ms, true);
+	ms.real = kOff;
+	CASE(set_case(&ms, &kNative, true, 0, B_OK, "VVFVCYVCYP", "0101110000"));
+	CASE(hp_case(&ms, 1, false, false, false, 0, B_OK, "cy") && wide_lit(&ms, &kNative, false));
+	CASE(hp_case(&ms, 1, true, false, true, 0, B_OK, "VCY") && wide_lit(&ms, &kNative, true));
+	CASE(hp_case(&ms, 1, false, false, false, 0, B_OK, "cy"));
+	CASE(hp_case(&ms, 1, true, true, false, 0, B_OK, "") && wide_lit(&ms, &kNative, false)
+		&& ms.head[1].lost);
+	CASE(set_case(&ms, &kNative, false, 0, B_OK, "VFCYP", "00000") && single_lit(&ms, &kNative));
+	/* head 0 out and back: relit on the wide surface; its ON while unplugged waits for the replug,
+	 * which wakes both */
+	CASE(set_case(&ms, &kNative, true, 0, B_OK, "VVFVCYVCYP", "0101110000"));
+	CASE(hp_case(&ms, 0, false, false, false, 0, B_OK, "") && ms.head[0].live);
+	CASE(hp_case(&ms, 0, true, false, true, 0, B_OK, "VCYP") && sFake.feMask == 0
+		&& wide_lit(&ms, &kNative, true));
+	CASE(hp_case(&ms, 0, false, false, false, 0, B_OK, ""));
+	CASE(dpms_case(&ms, 0, DCN_DPMS_OFF, 0, 0, B_OK, "cycy", RDCN_MS_UP));
+	CASE(dpms_case(&ms, 0, DCN_DPMS_ON, 0, 0, B_OK, "", RDCN_MS_UP) && ms.head[0].asleep);
+	CASE(hp_case(&ms, 0, true, false, true, 0, B_OK, "VCYPVCY") && wide_lit(&ms, &kNative, true));
+	/* the list while wide is the single-head one: 1680 wide fits the GOP surface, not a half */
+	{
+		dcn_mode l[3] = { kNative, kX, w1680 };
+		uint32 k = 3;
+		CASE(rdcn_ms_list(&ms, 0, l, &k, 3) == B_OK && k == 3 && ms.wide);
+	}
+	/* a plain head-0 SET leaves a dev head 1 lit, as before */
+	fake_reset(&ms, true);
+	CASE(fake_case(&ms, 1, &kX, 0, 0, B_OK, "VFCY", RDCN_MS_UP));
+	CASE(set_case(&ms, &kY, false, 0, B_OK, "VFCYP", "00000") && ms.head[1].live);
 	ms.busy = 1;
 	sFake.n = 0;
-	CASE(rdcn_ms_set(&ms, 1, &(struct rdcn_sink){ 0 }, NULL, 0, &kY) == B_BUSY && sFake.n == 0);
-	ms.busy = 0;
-	sFake.litHit = true;	/* a step saw the lit head disturbed: stuck after the revert */
-	CASE(set_case(&ms, 1, &kY, 0, B_ERROR, "VCRr") && ms.head[1].stuck && !ms.head[1].live);
-	sFake.litHit = false;
-	/* head 0 unchanged: its lit-to-lit stays one modeset (the reprogram path), no stream-off */
-	fake_reset(&ms, true);
-	CASE(set_case(&ms, 1, &kX, 0, B_OK, "VFCY"));
-	CASE(set_case(&ms, 0, &kY, 0, B_OK, "VFCYP") && ms.head[1].live);
-	ms.node1 = true;
-	CASE(set_case(&ms, 0, &kNative, 0, B_NOT_ALLOWED, "") && same_timing(&ms.head[0].mode, &kY));
+	CASE(rdcn_ms_set(&ms, &(struct rdcn_sink){ 0 }, NULL, 0, &kX) == B_BUSY && sFake.n == 0);
 	/* the machine DEAD: flags only, nothing run */
 	fake_reset(&ms, true);
 	ms.state = RDCN_MS_DEAD;
@@ -1261,9 +1533,9 @@ rdcn_ms_selftest(void (*log)(const char* fmt, ...))
 		" step, revert, DEAD, head-1 stuck, B_BUSY, fail_at, negatives, head 0 native geometry,"
 		" frontend by DC's mode, revert rule, revert to the previous mode, SET no-op, cursor"
 		" quiesce/rearm, DPMS off/on, failed ON retry at native, DEAD; P3.2a debounce, R4, R17,"
-		" hpd force, hotplug policy; P3.3b head-1 SET stream-off first; P3.3d relight keeps the"
-		" slot) and"
-		" surfaces GOP/head 1:"
+		" hpd force, hotplug policy; the wide desktop: set, leave, a failure at every step, DPMS,"
+		" hotplug) and"
+		" surfaces GOP/head 1/wide:"
 		" %u cases, wrong %u: %s\n", n, bad, bad == 0 ? "PASS" : "FAIL");
 	return bad == 0;
 }

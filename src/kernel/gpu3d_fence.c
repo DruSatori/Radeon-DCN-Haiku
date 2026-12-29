@@ -10,8 +10,13 @@
 
 #include <stdlib.h>
 
-int32 g3_live;
+int32 g3_live, g3_orphans;
 void (*g3_fence_freed)(struct g3_fence* f);
+/* fences with a completion their waiters have not seen, in order, one reference each. A callback that completes an sp
+ * (a transfer) only adds to it, the outermost g3_sp_complete drains it: a chain of transfers must not recurse on the
+ * 16 KiB kernel stack */
+static struct g3_fence *sWork, *sWorkTail;
+static bool sDraining;
 
 static bool
 eval(struct g3_node* n)
@@ -28,21 +33,21 @@ eval(struct g3_node* n)
 	return n->cap->done;
 }
 
-/* every node that became ready runs its callback; a callback may unregister nodes, complete other
- * sps (recursively notifying) or drop references, so the scan restarts after each one */
+/* every node that became ready runs its callback; a callback may unregister nodes (g3_node_del keeps f->cur valid),
+ * complete other sps (their fences, f included, go on the work list) or drop references */
 static void
 notify(struct g3_fence* f)
 {
 	f->ref++;
-again:
-	for (struct g3_node* n = f->nodes; n != NULL; n = n->next) {
+	f->cur = f->nodes;
+	while (f->cur != NULL) {
+		struct g3_node* n = f->cur;
+		f->cur = n->next;
 		if (n->ready || !eval(n))
 			continue;
 		n->ready = true;
-		if (n->fn != NULL) {
+		if (n->fn != NULL)
 			n->fn(n);
-			goto again;
-		}
 	}
 	g3_fence_put(f);
 }
@@ -138,8 +143,27 @@ g3_sp_complete(struct g3_sp* sp)
 		f->signaled = h->point;
 		g3_sp_put(h);
 	}
-	notify(f);
-	g3_fence_put(f);
+	if (f->listed)
+		g3_fence_put(f);	/* the list holds its own */
+	else {			/* sp's reference goes to the list */
+		f->listed = true;
+		f->work = NULL;
+		if (sWork != NULL)
+			sWorkTail->work = f;
+		else
+			sWork = f;
+		sWorkTail = f;
+	}
+	if (sDraining)
+		return;
+	sDraining = true;
+	while ((f = sWork) != NULL) {
+		sWork = f->work;
+		f->listed = false;	/* a completion from here on lists it again */
+		notify(f);
+		g3_fence_put(f);
+	}
+	sDraining = false;
 }
 
 void
@@ -153,20 +177,67 @@ g3_sp_put(struct g3_sp* sp)
 		if (--sp->ref > 0)
 			return;
 	}
+	if (sp->acct != NULL && --sp->acct->n == 0 && sp->acct->closed) {
+		free(sp->acct);
+		g3_orphans--;
+	}
 	free(sp);
 	g3_live--;
+}
+
+bool
+g3_room(const struct g3_acct* a, uint32 k)
+{
+	return a == NULL || k <= (uint32)(G3_CLIENT_POINTS - a->n);
+}
+
+void
+g3_sp_charge(struct g3_sp* sp, struct g3_acct* a)
+{
+	sp->acct = a;
+	if (a != NULL)
+		a->n++;
+}
+
+void
+g3_acct_close(struct g3_acct* a)
+{
+	if (a->n == 0) {
+		free(a);
+		return;
+	}
+	a->closed = true;
+	g3_orphans++;
+}
+
+status_t
+g3_signal_all(struct g3_acct* a, struct g3_fence* const* f, const uint64* point, uint32 n)
+{
+	for (uint32 i = 0; i < n; i++) {
+		if (f[i]->timeline && point[i] <= f[i]->last_queued)
+			return B_BAD_VALUE;
+		for (uint32 j = 0; j < i; j++)
+			if (f[j] == f[i])
+				return B_BAD_VALUE;
+	}
+	if (!g3_room(a, n))
+		return B_NO_MEMORY;
+	for (uint32 i = 0; i < n; i++) {
+		struct g3_sp* sp;
+		status_t st = g3_sp_queue(f[i], point[i], &sp);
+		if (st != B_OK)
+			return st;	/* B_NO_MEMORY only */
+		g3_sp_charge(sp, a);
+		g3_sp_complete(sp);
+		g3_sp_put(sp);
+	}
+	return B_OK;
 }
 
 status_t
 g3_signal(struct g3_fence* f, uint64 point)
 {
-	struct g3_sp* sp;
-	status_t st = g3_sp_queue(f, point, &sp);
-	if (st != B_OK)
-		return st;
-	g3_sp_complete(sp);
-	g3_sp_put(sp);
-	return B_OK;
+	return g3_signal_all(NULL, &f, &point, 1);
 }
 
 status_t
@@ -213,6 +284,8 @@ void
 g3_node_del(struct g3_node* n)
 {
 	struct g3_fence* f = n->f;
+	if (f->cur == n)
+		f->cur = n->next;
 	if (n->prev != NULL)
 		n->prev->next = n->next;
 	else
@@ -237,10 +310,12 @@ xfer_fn(struct g3_node* n)
 }
 
 status_t
-g3_transfer(struct g3_fence* dst, uint64 dst_point, struct g3_fence* src, uint64 src_point)
+g3_transfer(struct g3_acct* a, struct g3_fence* dst, uint64 dst_point, struct g3_fence* src, uint64 src_point)
 {
 	if (dst->timeline ? dst_point <= dst->last_queued : dst_point != 0)
 		return B_BAD_VALUE;
+	if (!g3_room(a, 1))
+		return B_NO_MEMORY;
 	struct g3_node* n = calloc(1, sizeof(*n));
 	if (n == NULL)
 		return B_NO_MEMORY;
@@ -256,6 +331,7 @@ g3_transfer(struct g3_fence* dst, uint64 dst_point, struct g3_fence* src, uint64
 		g3_live--;
 		return st;
 	}
+	g3_sp_charge(sp, a);
 	n->fn = xfer_fn;
 	n->arg = sp;
 	if (n->ready)

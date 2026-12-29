@@ -111,6 +111,31 @@ g3_charge_put(struct g3_charge** list, const void* owner, uint64 size, uint64* u
 	}
 }
 
+bool
+g3_fits(uint64 used, uint64 size, uint64 cap)
+{
+	return used <= cap && size <= cap - used;
+}
+
+int64
+g3_pool_get(struct gpu3d_heap* h, int32* own, int32 owner, uint32 max)
+{
+	uint32 n = 0;
+	for (uint32 i = 0; i < h->pages; i++)
+		n += own[i] == owner;
+	int64 p = n < max ? gpu3d_heap_alloc(h, 1, 1) : -1;
+	if (p >= 0)
+		own[p] = owner;
+	return p;
+}
+
+void
+g3_pool_put(struct gpu3d_heap* h, int32* own, uint32 page)
+{
+	own[page] = 0;
+	gpu3d_heap_free(h, page, 1);
+}
+
 int32
 g3_slot_get(struct g3_slots* s)
 {

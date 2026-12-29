@@ -80,6 +80,8 @@ struct host {
 	bool user_dma;			/* setting gpu3d_user_dma (default true, D15): SUBMIT on engine DMA offered */
 	bool user_compute;		/* setting gpu3d_user_compute (default false, D19 until C5): the compute ring
 					 * brought up and SUBMIT on engine COMPUTE offered (step 13) */
+	bool debug3d;			/* setting gpu3d_debug (default false): the dev commands that act on a client's
+					 * objects (gpu3d-vm, gpu3d-bo, gpu3d-fence) or run the cmp-* experiment */
 	uint8* gfx_carve;		/* the GFX staging window (GFX_CARVE_OFFSET), uncached */
 	struct g3i_hw g3;		/* step 11: what GPU3D_AMDGPU_INFO reports (psp.c, gfx.c S6) */
 	dcn_host_ops ops;

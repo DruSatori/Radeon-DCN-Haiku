@@ -260,9 +260,9 @@ scan_one(struct g3s_blob* b, uint32 at, uint64 va, uint32 n, uint64* next, uint3
 			return refuse(w, va, p, h, "a packet running past the end of its IB");
 		switch (op) {
 			case PKT3_IB: {
-				uint32 ctl = d[p + 3];
-				if (cnt != 2)
+				if (cnt != 2)	/* before dword 3 is read: a shorter packet may end the copy */
 					return refuse(w, va, p, h, "INDIRECT_BUFFER with a count other than 2 (COND_INDIRECT_BUFFER)");
+				uint32 ctl = d[p + 3];
 				if ((ctl & 1u << 20) == 0)
 					return refuse(w, va, p, h, "a nested INDIRECT_BUFFER (IB2; compute takes chains only)");
 				if ((ctl & 1u << 31) != 0 || (ctl >> 24 & 0xf) != 0)

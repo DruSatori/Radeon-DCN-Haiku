@@ -105,7 +105,10 @@ team_id team_get_current_team_id(void);
 	| GPU3D_FEAT_CPU_COHERENT | GPU3D_FEAT_CLIENT_VM | GPU3D_FEAT_USER_FENCE | GPU3D_FEAT_MULTI_CONTEXT)
 #define MAX_CONTEXTS	16	/* per client, the default one included (spec 7.3 caps) */
 #define PT_POOL_PAGES	2048	/* 8 MiB of page tables at the start of the 3D heap */
-#define PT_CLIENT_MAX	512	/* tables per client (a hostile client cannot take the pool alone) */
+/* tables per team, over all its opens (a hostile process cannot take the pool alone; a forked child's use of an
+ * inherited file counts for the opener). shortcut: several teams together still can; a cap per user or a reserve per
+ * client when untrusted users share a machine */
+#define PT_TEAM_MAX	512
 #define MAX_MAPS	4096	/* mapping pieces per client */
 #define MAX_JOBS	64	/* unfinished jobs per client (gpu3d_info.max_jobs_in_flight) */
 #define MAX_QUEUED	256	/* jobs queued, not yet emitted, per ring (all clients) */
@@ -114,6 +117,7 @@ team_id team_get_current_team_id(void);
  * in the reserved top, after the restore page's 64 KiB (AMDGPU_VA_RESERVED_TOP's seq64/CSA part, unused here) */
 #define SH_PAGES	256
 #define SH_VA		(GPU3D_RESTORE_VA + 0x10000)
+_Static_assert(G3_CLIENT_POINTS >= MAX_JOBS * (G3S_MAX_POINTS + 1) + 2 * G3_SLOTS, "gpu3d_fence.h's bound");
 #define VA_FLAGS	(GPU3D_AMDGPU_VM_PAGE_READABLE | GPU3D_AMDGPU_VM_PAGE_WRITEABLE \
 	| GPU3D_AMDGPU_VM_PAGE_EXECUTABLE | GPU3D_AMDGPU_VM_PAGE_PRT | GPU3D_AMDGPU_VM_MTYPE_MASK \
 	| GPU3D_AMDGPU_VM_PAGE_NOALLOC)
@@ -167,6 +171,8 @@ struct client {
 	int32 init;		/* 1 once CLIENT_INIT succeeded (atomic test-and-set: exactly once) */
 	uint32 id;
 	uint64 features;
+	team_id team;		/* that opened it: its page tables' owner */
+	struct g3_acct* acct;	/* its sync points (sLock) */
 	sem_id bo_lock;
 	void** bos;		/* struct bo_h*, index = handle - 1 */
 	uint32 nbos;
@@ -246,6 +252,7 @@ static uint32 sRetIrq, sRetPoll;
 /* step 6: the page-table pool (heap pages [0, PT_POOL_PAGES), mapped uncached: every table write
  * reaches memory before the ring kick that flushes) and the VMIDs (sLock) */
 static struct gpu3d_heap sPtHeap;
+static int32 sPtTeam[PT_POOL_PAGES];	/* each used table's team (g3_pool_get) */
 static area_id sPtArea = -1;
 static uint8* sPt;
 static uint64 sPtPa;
@@ -710,16 +717,8 @@ fence_signal(struct client* c, void* arg, size_t len)
 	lock();
 	if (st == B_OK)
 		st = resolve(c, t->h, a.count, t->f);
-	/* all or nothing: every timeline point above what is queued, no fence twice */
-	for (uint32 i = 0; i < a.count && st == B_OK; i++) {
-		if (t->f[i]->timeline && (a.points == 0 || t->p[i] <= t->f[i]->last_queued))
-			st = B_BAD_VALUE;
-		for (uint32 j = 0; j < i; j++)
-			if (t->f[j] == t->f[i])
-				st = B_BAD_VALUE;
-	}
-	for (uint32 i = 0; i < a.count && st == B_OK; i++)
-		st = g3_signal(t->f[i], t->p[i]);	/* B_NO_MEMORY only */
+	if (st == B_OK)	/* all or nothing; without points every one is 0: refused for a timeline */
+		st = g3_signal_all(c->acct, t->f, t->p, a.count);
 	unlock();
 	free(t);
 	return st;
@@ -807,7 +806,8 @@ fence_transfer(struct client* c, void* arg, size_t len)
 	lock();
 	struct g3_fence* d = h_get(c->fences, c->nfences, a.dst);
 	struct g3_fence* s = h_get(c->fences, c->nfences, a.src);
-	status_t st = d == NULL || s == NULL ? B_BAD_VALUE : g3_transfer(d, a.dst_point, s, a.src_point);
+	status_t st = d == NULL || s == NULL ? B_BAD_VALUE : g3_transfer(c->acct, d, a.dst_point, s,
+		a.src_point);
 	unlock();
 	return st;
 }
@@ -932,7 +932,7 @@ bo_alloc(uint64 size, uint64 align, uint32 domain, uint32 flags, struct bo** out
 		}
 	} else {
 		lock();
-		bool ok = sGttUsed + size <= sGttCap;
+		bool ok = g3_fits(sGttUsed, size, sGttCap);
 		sGttUsed += ok ? size : 0;
 		unlock();
 		if (!ok) {
@@ -1071,9 +1071,9 @@ bo_create(struct client* c, void* arg, size_t len)
 	 * SYSTEM first; 6.1 and amdgpu's VRAM|GTT agree on device first) */
 	struct bo* b = NULL;
 	status_t st = B_NO_MEMORY;
-	if ((a.domains & GPU3D_DOMAIN_DEVICE) != 0 && c->dev_bytes + size <= sHeapBytes / 2)
+	if ((a.domains & GPU3D_DOMAIN_DEVICE) != 0 && g3_fits(c->dev_bytes, size, sHeapBytes / 2))
 		st = bo_alloc(size, a.alignment, GPU3D_DOMAIN_DEVICE, a.flags, &b);
-	if (b == NULL && (a.domains & GPU3D_DOMAIN_SYSTEM) != 0 && c->sys_bytes + size <= sRamBytes / 4)
+	if (b == NULL && (a.domains & GPU3D_DOMAIN_SYSTEM) != 0 && g3_fits(c->sys_bytes, size, sRamBytes / 4))
 		st = bo_alloc(size, a.alignment, GPU3D_DOMAIN_SYSTEM, a.flags, &b);
 	int32 h = 0;
 	if (b != NULL) {
@@ -1277,7 +1277,7 @@ bo_import_area(struct client* c, void* arg, size_t len)
 		return B_BAD_VALUE;
 	acquire_sem(c->bo_lock);
 	struct bo* b = calloc(1, sizeof(*b));
-	status_t st = b == NULL || c->sys_bytes + size > sRamBytes / 4 ? B_NO_MEMORY : B_OK;
+	status_t st = b == NULL || !g3_fits(c->sys_bytes, size, sRamBytes / 4) ? B_NO_MEMORY : B_OK;
 	void* k = NULL;
 	if (st == B_OK) {
 		*b = (struct bo){ .ref = 1, .size = size, .domain = GPU3D_DOMAIN_SYSTEM,
@@ -1326,10 +1326,8 @@ static uint64
 pt_alloc(void* ctx)
 {
 	struct client* c = ctx;
-	if (c->vm.tables >= PT_CLIENT_MAX)
-		return 0;
 	lock();
-	int64 i = gpu3d_heap_alloc(&sPtHeap, 1, 1);
+	int64 i = g3_pool_get(&sPtHeap, sPtTeam, c->team, PT_TEAM_MAX);
 	unlock();
 	if (i < 0)
 		return 0;
@@ -1341,7 +1339,7 @@ static void
 pt_free(void* ctx, uint64 pa)
 {
 	lock();
-	gpu3d_heap_free(&sPtHeap, (uint32)((pa - sPtPa) / B_PAGE_SIZE), 1);
+	g3_pool_put(&sPtHeap, sPtTeam, (uint32)((pa - sPtPa) / B_PAGE_SIZE));
 	unlock();
 }
 
@@ -1361,18 +1359,16 @@ pt_pte(void* ctx, void* bo, uint64 off, uint32 flags)
 	return gpu3d_pte(pe.address, flags, true, coherent);
 }
 
-/* the number of the client's oldest unfinished job (emitted jobs are older than queued ones),
- * UINT64_MAX: none (sLock) */
+/* the number of the client's oldest unfinished job, UINT64_MAX: none (sLock). A context's queue is in number order; a
+ * ring's emitted list is not: a job of another context, waiting on a fence, is overtaken by later ones */
 static uint64
 oldest(struct client* c)
 {
 	uint64 o = UINT64_MAX;
 	for (int e = 0; e < E_N; e++) {
 		for (struct job* j = sEng[e].emit; j != NULL; j = j->next)
-			if (j->c == c) {	/* the ring's first one of c is its oldest there */
-				o = j->num < o ? j->num : o;
-				break;
-			}
+			if (j->c == c && j->num < o)
+				o = j->num;
 		for (uint32 i = 0; i < MAX_CONTEXTS; i++)
 			if (c->cx[i].qhead[e] != NULL && c->cx[i].qhead[e]->num < o)
 				o = c->cx[i].qhead[e]->num;
@@ -2196,6 +2192,8 @@ job_queue(struct client* c, struct g3ctx* x, int e, const struct g3s_req* r, str
 	int32* qh)
 {
 	const struct gpu3d_submit* s = &r->s;
+	if (!g3_room(c->acct, s->signal_count + 1))	/* every point below, before any is queued */
+		return B_NO_MEMORY;
 	struct job* j = calloc(1, sizeof(*j) + r->nbos * sizeof(struct bo*) + s->signal_count * sizeof(struct g3_sp*)
 		+ s->wait_count * sizeof(struct g3_node));
 	if (j == NULL)
@@ -2223,6 +2221,7 @@ job_queue(struct client* c, struct g3ctx* x, int e, const struct g3s_req* r, str
 		free(j);
 		return st;
 	}
+	g3_sp_charge(j->qsp, c->acct);	/* a client can stall this timeline too: it has a handle on it */
 	for (uint32 i = 0; i < s->wait_count; i++) {	/* cannot fail after g3s_resolve */
 		g3_node_add(&j->wn[i], r->wf[i], r->wait[i].point, (r->wait[i].flags & GPU3D_SYNC_WAIT_FOR_SUBMIT) != 0,
 			job_wait_fn, j);
@@ -2230,8 +2229,10 @@ job_queue(struct client* c, struct g3ctx* x, int e, const struct g3s_req* r, str
 	}
 	j->nwait = s->wait_count;
 	for (uint32 i = 0; i < s->signal_count && st == B_OK; i++)
-		if ((st = g3_sp_queue(r->sf[i], r->sig[i].point, &j->sig[i])) == B_OK)
+		if ((st = g3_sp_queue(r->sf[i], r->sig[i].point, &j->sig[i])) == B_OK) {
+			g3_sp_charge(j->sig[i], c->acct);
 			j->nsig = i + 1;
+		}
 	if (st != B_OK) {	/* no memory for a point: not queued; what was queued signals, the context is lost */
 		x->flags |= GPU3D_CTX_LOST;
 		for (uint32 i = 0; i < j->nwait; i++)
@@ -3025,12 +3026,15 @@ gpu3d_command(const char* cmd)
 static status_t
 g3_open(const char* name, uint32 flags, void** cookie)
 {
-	if (atomic_add(&sClients, 1) >= GPU3D_MAX_CLIENTS) {
+	/* closed clients whose sync points another client keeps alive count as well: reopening gains no memory */
+	if (atomic_add(&sClients, 1) >= GPU3D_MAX_CLIENTS || atomic_get(&g3_orphans) >= GPU3D_MAX_CLIENTS) {
 		atomic_add(&sClients, -1);
 		return B_NO_MEMORY;
 	}
 	struct client* c = calloc(1, sizeof(*c));
-	if (c != NULL && (c->bo_lock = create_sem(1, "gpu3d client")) < 0) {
+	if (c != NULL && ((c->acct = calloc(1, sizeof(*c->acct))) == NULL
+			|| (c->bo_lock = create_sem(1, "gpu3d client")) < 0)) {
+		free(c->acct);
 		free(c);
 		c = NULL;
 	}
@@ -3039,6 +3043,7 @@ g3_open(const char* name, uint32 flags, void** cookie)
 		return B_NO_MEMORY;
 	}
 	c->vm.max = MAX_MAPS;
+	c->team = team_get_current_team_id();
 	lock();
 	c->next = sClientList;
 	sClientList = c;
@@ -3065,6 +3070,7 @@ teardown(struct client* c)
 	 * handed out until the reset finished */
 	if (c->vm.vmid >= 1 && c->vm.vmid <= 15 && sVmids.owner[c->vm.vmid] == c)
 		sVmids.owner[c->vm.vmid] = NULL;
+	g3_acct_close(c->acct);	/* no job of it is left; its last point frees it */
 	unlock();
 	struct gpu3d_vm_ops o = vm_ops(c);
 	gpu3d_vm_fini(&o, &c->vm);	/* the mappings' BO references, the tables */

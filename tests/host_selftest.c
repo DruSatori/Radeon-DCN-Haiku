@@ -194,7 +194,7 @@ pattern_cases(void)
 	enum { W = 1920, H = 1080, SW = 1280, SH = 720 };
 	uint32* img = malloc((size_t)W * H * 4);
 	uint32* small = malloc((size_t)SW * SH * 4);
-	uint32 id = rdcn_pattern_id(W, H, 60), got, bar;
+	uint32 id = rdcn_pattern_id(W, H, 60), got = 0, bar = 0;
 	char what[200];
 	bool fill = rdcn_pattern_fill(img, W, W, H, id, 600);
 	bool dec = fill && decode(img, W, H, &got, &bar);
@@ -2204,7 +2204,7 @@ static void
 gpu3d_fence_cases(void)
 {
 	int32 live0 = g3_live;
-	struct g3_sp *a, *b, *c;
+	struct g3_sp *a = NULL, *b = NULL, *c = NULL;
 	struct g3_node n1, n2, n3;
 	int w1 = 0, w2 = 0, w3 = 0;
 	struct g3_fence* t = g3_fence_new(true, false, 0);
@@ -2284,20 +2284,20 @@ gpu3d_fence_cases(void)
 
 	struct g3_fence* d1 = g3_fence_new(false, false, 0);
 	struct g3_fence* d2 = g3_fence_new(true, false, 2);
-	ok = g3_transfer(d1, 0, t, 7) == B_OK && g3_query(d1, false) == 1	/* src already past 7 */
-		&& g3_transfer(d1, 0, t, 10) == B_BAD_VALUE && g3_transfer(d2, 2, t, 1) == B_BAD_VALUE
-		&& g3_transfer(d1, 1, t, 1) == B_BAD_VALUE;
-	ok &= g3_sp_queue(t, 12, &a) == B_OK && g3_transfer(d2, 4, t, 11) == B_OK
+	ok = g3_transfer(NULL, d1, 0, t, 7) == B_OK && g3_query(d1, false) == 1	/* src already past 7 */
+		&& g3_transfer(NULL, d1, 0, t, 10) == B_BAD_VALUE && g3_transfer(NULL, d2, 2, t, 1) == B_BAD_VALUE
+		&& g3_transfer(NULL, d1, 1, t, 1) == B_BAD_VALUE;
+	ok &= g3_sp_queue(t, 12, &a) == B_OK && g3_transfer(NULL, d2, 4, t, 11) == B_OK
 		&& g3_query(d2, true) == 4 && g3_query(d2, false) == 2;
 	g3_sp_complete(a);
 	ok &= g3_query(d2, false) == 4;
 	g3_sp_put(a);
-	ok &= g3_reset(bn) == B_OK && g3_sp_queue(bn, 0, &b) == B_OK && g3_transfer(bn, 0, bn, 0) == B_OK
+	ok &= g3_reset(bn) == B_OK && g3_sp_queue(bn, 0, &b) == B_OK && g3_transfer(NULL, bn, 0, bn, 0) == B_OK
 		&& g3_query(bn, false) == 0 && bn->payload != b;
 	g3_sp_complete(b);	/* the self-transfer waited on the old payload, not on itself */
 	ok &= g3_query(bn, false) == 1;
 	g3_sp_put(b);
-	ok &= g3_sp_queue(bn, 0, &b) == B_OK && g3_transfer(d2, 6, bn, 0) == B_OK && g3_query(d2, false) == 4;
+	ok &= g3_sp_queue(bn, 0, &b) == B_OK && g3_transfer(NULL, d2, 6, bn, 0) == B_OK && g3_query(d2, false) == 4;
 	g3_sp_complete(b);
 	ok &= g3_query(d2, false) == 6;
 	g3_sp_put(b);
@@ -2321,6 +2321,160 @@ gpu3d_fence_cases(void)
 	ok &= g3_live == live0;
 	check(ok, "gpu3d fence lifetime: destroying the handle under a waiter frees the fence only when the waiter"
 		" leaves; every fence, point and transfer node freed at the end");
+}
+
+/* the per-client limit on sync points (struct g3_acct): what GPU3D_FENCE_TRANSFER and _SIGNAL run, and SUBMIT's charge */
+static void
+gpu3d_fence_limit_cases(void)
+{
+	int32 live0 = g3_live;
+	struct g3_acct *ac = calloc(1, sizeof(*ac)), *other = calloc(1, sizeof(*other));
+	struct g3_fence* src = g3_fence_new(true, false, 0);
+	struct g3_fence* dst = g3_fence_new(true, false, 0);
+	struct g3_fence* bin = g3_fence_new(false, false, 0);
+	struct g3_sp* p = NULL;
+	bool ok = g3_sp_queue(src, 1, &p) == B_OK && ac->n == 0;	/* the pending source: a kernel job's, uncharged */
+	uint32 k = 0;
+	while (k < G3_CLIENT_POINTS - 1 && g3_transfer(ac, dst, k + 1, src, 1) == B_OK)
+		k++;
+	ok &= k == G3_CLIENT_POINTS - 1 && ac->n == (int32)k;
+	/* room for one: two signals change nothing, one fits (done, but it stays behind the pending points) */
+	struct g3_fence* two[2] = { bin, dst };
+	uint64 pt[2] = { 0, k + 1 };
+	int32 live1 = g3_live;
+	ok &= g3_signal_all(ac, two, pt, 2) == B_NO_MEMORY && bin->payload == NULL && dst->last_queued == k
+		&& g3_live == live1 && ac->n == (int32)k;
+	ok &= g3_signal_all(ac, &two[1], &pt[1], 1) == B_OK && ac->n == G3_CLIENT_POINTS && g3_query(dst, false) == 0;
+	live1 = g3_live;
+	ok &= g3_transfer(ac, dst, k + 2, src, 1) == B_NO_MEMORY && g3_signal_all(ac, two, pt, 1) == B_NO_MEMORY
+		&& !g3_room(ac, 1) && dst->last_queued == k + 1 && bin->payload == NULL && g3_live == live1;
+	check(ok, "gpu3d fence limit: a client's transfers from a pending source, and its signals behind them, stop at"
+		" G3_CLIENT_POINTS with B_NO_MEMORY and nothing changed; a FENCE_SIGNAL of two with room for one signals none;"
+		" a kernel point is not charged");
+
+	ok = g3_signal_all(other, two, pt, 1) == B_OK && other->n == 1;	/* another client is not affected */
+	ok &= g3_reset(bin) == B_OK && other->n == 0;	/* a done binary payload counts until it goes */
+	g3_fence_put(dst);	/* FENCE_DESTROY releases nothing: the points are still pending */
+	ok &= ac->n == G3_CLIENT_POINTS;
+	g3_sp_complete(p);
+	g3_sp_put(p);
+	ok &= ac->n == 0 && g3_transfer(ac, bin, 0, src, 1) == B_OK && ac->n == 1 && g3_query(bin, false) == 1
+		&& g3_reset(bin) == B_OK && ac->n == 0;
+	check(ok, "gpu3d fence limit: another client's points are its own; destroying the handle releases none; the source's"
+		" completion releases all, and the client can create points again");
+
+	/* the client closes first: its account lives until the last of its points is freed */
+	ok = g3_sp_queue(src, 2, &p) == B_OK && g3_transfer(ac, bin, 0, src, 2) == B_OK && g3_orphans == 0;
+	g3_acct_close(ac);
+	g3_acct_close(other);	/* no point left: freed at once */
+	ok &= g3_orphans == 1;
+	g3_sp_complete(p);
+	g3_sp_put(p);
+	ok &= g3_query(bin, false) == 1 && g3_orphans == 1;	/* bin's payload is still the closed client's */
+	g3_fence_put(bin);
+	ok &= g3_orphans == 0;
+	g3_fence_put(src);
+	ok &= g3_live == live0;
+	check(ok, "gpu3d fence limit: a client gone before its points: they complete and free its account with the last one;"
+		" nothing left");
+}
+
+/* a waiter that notes how deep the stack is when it is called, then unregisters itself and the node in also */
+struct deep_w {
+	struct g3_node n;
+	struct g3_node* also;
+	uintptr_t sp;
+	int calls;
+};
+
+static __attribute__((noinline)) void
+deep_fn(struct g3_node* n)
+{
+	struct deep_w* w = (struct deep_w*)n;
+	w->sp = (uintptr_t)__builtin_frame_address(0);
+	w->calls++;
+	g3_node_del(n);
+	if (w->also != NULL)
+		g3_node_del(w->also);
+}
+
+/* the longest chain of transfers one client can build, timelines and binaries in turn, every handle destroyed as it goes;
+ * gone: the client and the source's handle go too, before the source completes (g3_free, then job_end). True: each end's
+ * waiter called once, at the same stack depth, nothing left */
+static bool
+fence_chain(bool gone, bool first_binary)
+{
+	int32 live0 = g3_live;
+	struct g3_acct* ac = calloc(1, sizeof(*ac));
+	struct deep_w w[2] = { 0 };
+	struct g3_sp* p = NULL;
+	bool bin = first_binary, ok = true;
+	struct g3_fence* src = g3_fence_new(!bin, false, 0);
+	struct g3_fence* f = src;
+	ok &= g3_sp_queue(src, bin ? 0 : 1, &p) == B_OK;
+	for (uint32 i = 0; i < G3_CLIENT_POINTS && ok; i++) {
+		struct g3_fence* d = g3_fence_new(bin, false, 0);
+		ok &= g3_transfer(ac, d, bin ? 1 : 0, f, bin ? 0 : 1) == B_OK;
+		if (f != src)
+			g3_fence_put(f);
+		f = d;
+		bin = !bin;
+		if (i == 0)
+			ok &= g3_node_add(&w[0].n, f, bin ? 0 : 1, false, deep_fn, NULL) == B_OK;
+	}
+	ok &= g3_node_add(&w[1].n, f, bin ? 0 : 1, false, deep_fn, NULL) == B_OK && ac->n == G3_CLIENT_POINTS;
+	g3_fence_put(f);
+	if (gone) {
+		if (first_binary)
+			g3_reset(src);
+		g3_fence_put(src);
+		g3_acct_close(ac);
+	}
+	g3_sp_complete(p);
+	ok &= w[0].calls == 1 && w[1].calls == 1 && w[0].sp - w[1].sp + 512 < 1024 && g3_orphans == 0;
+	g3_sp_put(p);
+	if (!gone) {
+		ok &= ac->n == 0;
+		g3_acct_close(ac);
+		g3_fence_put(src);
+	}
+	return ok && g3_live == live0;
+}
+
+static void
+gpu3d_fence_chain_cases(void)
+{
+	check(fence_chain(false, false) && fence_chain(false, true), "gpu3d fence chain: G3_CLIENT_POINTS transfers in a row,"
+		" timeline and binary in turn, complete from the source at one stack depth, each end's waiter called once before"
+		" the call returns");
+	check(fence_chain(true, false) && fence_chain(true, true), "gpu3d fence chain: the same with every handle and the client"
+		" gone before the source completes; nothing left");
+
+	/* a fan-out whose callbacks unregister themselves and the next node; a chain back into the fence being notified */
+	int32 live0 = g3_live;
+	struct g3_fence* a = g3_fence_new(true, false, 0);
+	struct g3_fence* b = g3_fence_new(true, false, 0);
+	struct g3_sp* p = NULL;
+	struct deep_w w[5] = { 0 };
+	bool ok = g3_sp_queue(a, 1, &p) == B_OK && g3_transfer(NULL, b, 1, a, 1) == B_OK
+		&& g3_transfer(NULL, a, 2, b, 1) == B_OK;	/* a 1 -> b 1 -> a 2 */
+	for (int i = 0; i < 5; i++)	/* the newest is looked at first: 4, 3, .. 0; 1 waits for a 2 */
+		ok &= g3_node_add(&w[i].n, a, i == 1 ? 2 : 1, false, deep_fn, NULL) == B_OK;
+	w[4].also = &w[3].n;	/* the next one */
+	g3_sp_complete(p);
+	g3_sp_put(p);
+	ok &= w[4].calls == 1 && w[3].calls == 0 && w[2].calls == 1 && w[1].calls == 1 && w[0].calls == 1
+		&& g3_query(a, false) == 2 && a->nodes == NULL;
+	/* the last reference of a pending point (a binary payload no wait captured, reset): it completes and is freed */
+	struct g3_fence* c = g3_fence_new(false, false, 0);
+	ok &= g3_sp_queue(c, 0, &p) == B_OK && g3_reset(c) == B_OK && c->ref == 2;
+	g3_sp_put(p);
+	ok &= c->ref == 1;
+	g3_fence_put(a);
+	g3_fence_put(b);
+	g3_fence_put(c);
+	check(ok && g3_live == live0, "gpu3d fence notify: a callback may unregister itself and the next node; a transfer chain"
+		" back into the same fence wakes its later point too; a dropped pending point completes");
 }
 
 /* the brute-force first fit: the lowest page index, a multiple of align, starting n free pages */
@@ -2394,11 +2548,31 @@ gpu3d_heap_cases(void)
 	gpu3d_heap_fini(&h);
 	check(ok, "gpu3d heap: contiguous first fit (a freed hole is reused by a run that fits, a bigger run goes"
 		" past it), alignment honoured, no run -> -1, size 0 and a non-power-of-two alignment refused");
+	ok = g3_fits(4096, 4096, 8192) && !g3_fits(4096, 8192, 8192) && g3_fits(0, 0, 0) && !g3_fits(8192, 0, 4096)
+		&& !g3_fits(4096, ~4095ull, 8192) && !g3_fits(8192, ~4095ull, 1ull << 40);	/* these two sums wrap to 0, 4096 */
+	check(ok, "gpu3d caps: used + size against a cap; a size near 2^64 does not wrap under it");
+	{	/* the page-table pool, 4 tables per team: two clients of team 7, one of team 9 */
+		int32 own[16] = { 0 };
+		int64 t[4];
+		gpu3d_heap_init(&h, 16);
+		ok = true;
+		for (int i = 0; i < 4; i++)
+			ok &= (t[i] = g3_pool_get(&h, own, 7, 4)) == i;
+		ok &= g3_pool_get(&h, own, 7, 4) == -1 && h.used == 4 && g3_pool_get(&h, own, 9, 4) == 4;
+		g3_pool_put(&h, own, (uint32)t[1]);	/* whichever client gave it back */
+		ok &= g3_pool_get(&h, own, 7, 4) == 1 && g3_pool_get(&h, own, 7, 4) == -1 && h.used == 5;
+		for (int i = 0; i < 5; i++)
+			g3_pool_put(&h, own, i);
+		ok &= h.used == 0 && g3_pool_get(&h, own, 7, 4) == 0;
+		gpu3d_heap_fini(&h);
+		check(ok, "gpu3d page-table pool: the cap is a team's over all its clients, another team still gets tables, a"
+			" freed table comes back to the team");
+	}
 	/* K2: the client cap counts every BO the client keeps alive. Cap 10 pages, 4-page BOs: map-then-close
 	 * (the handle goes, the mapping stays) must not free the charge; the third BO is refused */
 	{
 		struct g3_charge* bo[3] = { NULL, NULL, NULL };
-		int cl, other;
+		int cl = 0, other = 0;
 		uint64 used = 0, used2 = 0, cap = 10;
 		bool k = g3_charge_get(&bo[0], &cl, 4, &used, cap)	/* handle */
 			&& g3_charge_get(&bo[0], &cl, 4, &used, UINT64_MAX) && used == 4;	/* VM mapping: no new charge */
@@ -3494,6 +3668,19 @@ gpu3d_scan_cases(void)
 	SC_CASE("COND_EXEC count 2", (sScTop[46] = SC_PKT3(0x22, 2), sScTop[50] = 0x80000000), B_NOT_ALLOWED);
 	SC_CASE("COND_EXEC with EXEC_COUNT above 14 bits", sScTop[50] = 0x4007, B_NOT_ALLOWED);
 #undef SC_CASE
+	/* INDIRECT_BUFFER of count 1 and 0, its dword 3 past the end of an IB that fills the blob's first 1024 dwords: refused
+	 * without reading it (-fsanitize=address sees the read) */
+	for (uint32 cnt = 0; cnt < 2; cnt++) {
+		for (int i = 0; i < 1024; i++)
+			sScBig[i] = 0xffff1000;
+		sScBig[1024 - (cnt + 2)] = SC_PKT3(0x3f, cnt);
+		sScReq.nib = 1;
+		sScReq.ib[0] = (struct gpu3d_amdgpu_ib){ 0x40000000, 4096, 0 };
+		st = g3s_scan(sc_fetch, NULL, &sScReq, &b, &w);
+		cases++;
+		if (st != B_NOT_ALLOWED || w.off != 1024 - (cnt + 2) || b != NULL)
+			bad++;
+	}
 	/* the refusal names the IB, the dword and the header; a top-level IB outside every mapping is B_BAD_VALUE */
 	n = sc_good();
 	sScTop[61] |= 1u << 31;
@@ -3557,6 +3744,8 @@ main(int argc, char** argv)
 	gpu3d_header_cases();
 	gpu3d_ring_cases();
 	gpu3d_fence_cases();
+	gpu3d_fence_limit_cases();
+	gpu3d_fence_chain_cases();
 	gpu3d_heap_cases();
 	gpu3d_vm_cases();
 	gpu3d_submit_cases();

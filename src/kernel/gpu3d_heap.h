@@ -43,6 +43,17 @@ bool g3_charge_get(struct g3_charge** list, const void* owner, uint64 size, uint
 /* one reference of owner less; the last returns the charge. An owner without a charge: no-op */
 void g3_charge_put(struct g3_charge** list, const void* owner, uint64 size, uint64* used);
 
+/* size more on top of used stays within cap; no size wraps it */
+bool g3_fits(uint64 used, uint64 size, uint64 cap);
+
+/*
+ * The page-table pool's cap (gpu3d_dev.c pt_alloc): own[page] is the owner (a team, > 0) of each used page of h, 0
+ * when free, so an owner's count covers all its clients, the freed ones that still hold pages included.
+ */
+/* one page for owner; -1: none free, or owner has max */
+int64 g3_pool_get(struct gpu3d_heap* h, int32* own, int32 owner, uint32 max);
+void g3_pool_put(struct gpu3d_heap* h, int32* own, uint32 page);
+
 /*
  * A per-client handle table's slots (gpu3d_dev.c's BO and fence handles, under the caller's lock): the lowest
  * free one first, in O(1) by two levels of bits instead of a scan of the table (which slowed every new handle

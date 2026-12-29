@@ -1,5 +1,6 @@
 /*
  * Copyright 2026 Druware. Distributed under the terms of the MIT License.
+ * Copyright Advanced Micro Devices, Inc. (the PM4 and SDMA packets follow Linux's nvd.h, sdma_v6_0_0_pkt_open.h and sdma_v6_0.c)
  *
  * gpu3d_test: the userland side of docs/3D-KERNEL-INTERFACE.md steps 2, 4, 5, 6 and 7 on the box. Opens the
  * first /dev/gpu/radeon_dcn_* node (or the one named last on the command line).
@@ -75,7 +76,8 @@
  *   cmp-hang-kill, hang-kill3, hang-kill-gd  hang-kill with the child's hung job on COMPUTE, on all three engines,
  *                 or on GFX and DMA; cmp-inject: dma-inject on COMPUTE (beside a soak)
  * fence, bo, vm*, hostile, submit* and hang* use the dev commands gpu3d, gpu3d-fence, gpu3d-bo, gpu3d-vm
- * and gpu3d-client of /dev/misc/radeon_dcn (root).
+ * and gpu3d-client of /dev/misc/radeon_dcn (root); gpu3d-fence, -bo and -vm need the driver setting gpu3d_debug true
+ * (else NOT RUN, exit status 2).
  * Exit status 0: every check passed.
  */
 #include <dirent.h>
@@ -385,7 +387,10 @@ check(bool ok, const char* fmt, ...)
 	sBad += !ok;
 }
 
-/* one dev command (the driver's text interface); its status */
+static bool report_line(const char* prefix, char* out, size_t n);
+
+/* one dev command (the driver's text interface); its status. One refused for want of the setting gpu3d_debug ends the
+ * run: the test cannot check anything without it */
 static status_t
 dev_cmd(const char* fmt, ...)
 {
@@ -399,6 +404,14 @@ dev_cmd(const char* fmt, ...)
 		return errno;
 	status_t st = write(fd, b, strlen(b)) < 0 ? errno : B_OK;
 	close(fd);
+	if (st == B_NOT_ALLOWED) {
+		char l[128], want[64];
+		snprintf(want, sizeof(want), "%.*s: refused: needs the driver setting", (int)strcspn(b, " "), b);
+		if (report_line(want, l, sizeof(l))) {
+			fprintf(stderr, "NOT RUN: %s\n(gpu3d_debug true in ~/config/settings/kernel/drivers/radeon_dcn, then reboot)\n", l);
+			exit(2);
+		}
+	}
 	return st;
 }
 

@@ -65,7 +65,7 @@
  * above. Settings ~/config/settings/kernel/drivers/radeon_dcn: disabled,
  * fail_at <step>, stop_after <step|none>, framebuffer_accelerant, gpu3d_user_dma (step 10: SUBMIT on engine DMA,
  * default on, false turns it off; D15), gpu3d_user_compute (step 13: the compute ring and SUBMIT on engine COMPUTE,
- * default off until the C5 hostile suite, D19), gfx_bringup (3D S0-S9, psp.c, gfx.c;
+ * default off until the C5 hostile suite, D19), gpu3d_debug (the dev commands of kDebugCmds), gfx_bringup (3D S0-S9, psp.c, gfx.c;
  * the dev command ih prints the IH counters, read only; after S0-S9 passed the CP gfx ring 0 and
  * SDMA0 queue 0 stay live, gpu3d-ring <n> runs n WRITE_DATA-IB + fence jobs on each, and the 3D node
  * /dev/gpu/radeon_dcn_<bus><dev><fn> is published, gpu3d_dev.c).
@@ -749,6 +749,7 @@ init_driver(void)
 	gHost.gfx = get_driver_boolean_parameter(set, "gfx_bringup", false, true);
 	gHost.user_dma = get_driver_boolean_parameter(set, "gpu3d_user_dma", true, true);
 	gHost.user_compute = get_driver_boolean_parameter(set, "gpu3d_user_compute", false, true);
+	gHost.debug3d = get_driver_boolean_parameter(set, "gpu3d_debug", false, true);
 	if (gHost.user_compute)
 		report("settings: gpu3d_user_compute true: the compute ring (MEC ME1 pipe 0 queue 0) after S8, SUBMIT on"
 			" engine COMPUTE (step 13)\n");
@@ -799,7 +800,7 @@ init_driver(void)
 		.fb_mc_base = gHost.fb_mc_base,
 		.fb_phys_base = gHost.carve_phys - gHost.carve_vram_off,
 		.dmub_cmd = host_dmub_cmd,
-		.dpm_clocks = dpm_clocks,
+		.dpm_clocks = gHost.gfx ? dpm_clocks : NULL,	/* 3D off: no SMU message of ours */
 	};
 	adopt_at_load();
 	/* DIG stride 0x400, HPD 0x20 (dcn_3_1_4_offset.h); shortcut: HPD instance = DIG, true on
@@ -4188,6 +4189,10 @@ rdcn_read(void* cookie, off_t pos, void* buf, size_t* len)
 	return B_OK;
 }
 
+/* refused without the setting gpu3d_debug: they reach any client's objects, or run the compute HQD experiment (the
+ * reports gpu3d, gpu3d-client, gpu3d-banks, cmp-survey and ih stay) */
+static const char* const kDebugCmds[] = { "gpu3d-vm", "gpu3d-bo", "gpu3d-fence", "cmp-ring", "cmp-reset" };
+
 static status_t
 rdcn_write(void* cookie, off_t pos, const void* buf, size_t* len)
 {
@@ -4213,6 +4218,12 @@ rdcn_write(void* cookie, off_t pos, const void* buf, size_t* len)
 		report("report: cleared\n");
 		return B_OK;
 	}
+	for (size_t i = 0; !gHost.debug3d && i < sizeof(kDebugCmds) / sizeof(kDebugCmds[0]); i++)
+		if (strncmp(cmd, kDebugCmds[i], strlen(kDebugCmds[i])) == 0) {
+			report("%s: refused: needs the driver setting gpu3d_debug true\n", kDebugCmds[i]);
+			*len = 0;
+			return B_NOT_ALLOWED;
+		}
 	if (strcmp(cmd, "ih") == 0) {	/* 3.2: the IH counters (read only) */
 		gfx_ih_report();
 		return B_OK;

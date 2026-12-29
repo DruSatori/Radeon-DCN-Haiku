@@ -1,0 +1,18 @@
+# Copyright 2026 Druware. Distributed under the terms of the MIT License.
+name: licence
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  licence:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - name: Gate self-test
+        run: sh tools/test_license_gate.sh
+      - name: upstream/ is unmodified
+        run: python3 -I tools/extract_upstream.py --check
+      - name: Fetch the register headers
+        run: python3 -I tools/fetch_regs.py "$RUNNER_TEMP/regs"
+      - name: Licence gate
+        run: sh tools/license_gate.sh --allow tools/license-allow.txt $(cat tools/license_dirs.txt) "$RUNNER_TEMP/regs"

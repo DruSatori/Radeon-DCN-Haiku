@@ -1,6 +1,8 @@
-# 3D project (planned, not started)
+# 3D project (in progress on a branch)
 
-Status: planned and unstarted. No line of 3D code exists in this repository. This document collects what the retired scoping and phase plans (tag `v0.3.0-1`, `docs/AMDGPU-PORT-SCOPE.md` section 4 phase P4 and sections 5 and 6) say about 3D, and turns it into a phased outline that another developer can pick up. Statements marked (scope) come from those documents; statements marked (guess) are this document's own proposals and have not been checked against code or hardware. Treat sizes as order-of-magnitude estimates. The existing 2D driver is described in [DEVELOPER.md](DEVELOPER.md).
+Status: in progress on the branch `3d-phase-3.0`, not merged; `main` and the released packages contain no 3D code. The branch has a native Haiku 3D core (firmware and GFX bring-up, SDMA, an optional compute queue, per-client GPU virtual memory, buffers, fences, a scheduler and hang recovery) behind the driver setting `gfx_bringup` (off by default), and a RADV (Vulkan) backend for Mesa. It has no OpenGL. Its hardware results are from one machine; RADV was last verified on RenkuOS, and stock Haiku has no normal way for an application to present Vulkan frames yet. The branch's own copy of this file has the detailed status and the open issues.
+
+The rest of this document is the original plan, kept as written. It collects what the retired scoping and phase plans (tag `v0.3.0-1`, `docs/AMDGPU-PORT-SCOPE.md` section 4 phase P4 and sections 5 and 6) say about 3D, and turns it into a phased outline that another developer can pick up. Statements marked (scope) come from those documents; statements marked (guess) are this document's own proposals and have not been checked against code or hardware. Treat sizes as order-of-magnitude estimates. The existing 2D driver is described in [DEVELOPER.md](DEVELOPER.md).
 
 ## 1. What exists today, and what 3D needs on top
 

@@ -68,12 +68,12 @@ To move to a new hrev later:
 SYS2=$PWD/sysroot/hrev60504
 meson setup build-hrev60504 --cross-file tools/haiku-x86_64.ini -Dhaiku_sysroot=$SYS2 -Dlinux_regs=$HOME/rdcn-regs
 ninja -C build-hrev60504
-tools/check_build.sh build-hrev60504 $SYS2
+REGS=$HOME/rdcn-regs tools/check_build.sh build-hrev60504 $SYS2
 ```
 
 To change a sysroot in an existing build directory instead, use `meson configure build-hrev59866_79 -Dhaiku_sysroot=...`, but separate directories are safer and let you diff the two outputs. Do not edit a snapshot after taking it.
 
-Packaging: `tools/make_hpkg.sh BUILDDIR FWDIR [HOST]` needs a running Haiku box with `package` (it ssh-es, builds both hpkgs there and copies them back). The packaging step does not depend on the sysroot, but the resulting package is only meaningful on a box whose kernel matches the `_KERNEL_` you linked. The driver package declares `haiku >= r1~beta6_hrev59866` in `packaging/radeon_dcn.PackageInfo`, so it installs on the current box. When you move the SDK target to a newer hrev, raise that requirement to match the snapshot you built against, because the add-on is only known good against that `_KERNEL_`.
+Packaging: `REGS=$HOME/rdcn-regs tools/make_hpkg.sh BUILDDIR FWDIR [HOST]` runs the licence gate first and needs a running Haiku box with `package` (it ssh-es, builds both hpkgs there and copies them back). The packaging step does not depend on the sysroot, but the resulting package is only meaningful on a box whose kernel matches the `_KERNEL_` you linked. The driver package declares `haiku >= r1~beta6_hrev59866` in `packaging/radeon_dcn.PackageInfo`, so it installs on the current box. When you move the SDK target to a newer hrev, raise that requirement to match the snapshot you built against, because the add-on is only known good against that `_KERNEL_`.
 
 ## 4. Updating the box afterwards
 

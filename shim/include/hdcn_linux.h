@@ -179,22 +179,9 @@ extern void __hdcn_build_bug(void) __attribute__((__error__("BUILD_BUG")));
 #define WRITE_ONCE(x, v)	(*(volatile __typeof__(x) *)&(x) = (v))
 #define BIT(n)			(1UL << (n))
 #define BIT_ULL(n)		(1ULL << (n))
-#define GENMASK(h, l)		(((~0UL) << (l)) & (~0UL >> (63 - (h))))
-#define GENMASK_ULL(h, l)	(((~0ULL) << (l)) & (~0ULL >> (63 - (h))))
-#define lower_32_bits(n)	((u32)((n) & 0xffffffff))
-#define upper_32_bits(n)	((u32)(((u64)(n)) >> 32))
+/* bits h..l set: (h - l + 1) ones moved up by l; 2UL << 63 wraps to 0, so h - l == 63 works */
+#define GENMASK(h, l)		(((2UL << ((h) - (l))) - 1) << (l))
 #define DIV_ROUND_UP(n, d)	(((n) + (d) - 1) / (d))
-#define DIV_ROUND_UP_ULL(n, d)	((u64)DIV_ROUND_UP((u64)(n), (u64)(d)))
-#define DIV_ROUND_CLOSEST(x, d)	({ __typeof__(x) __x = (x); __typeof__(d) __d = (d); \
-	(((__typeof__(x))-1) > 0 || ((__typeof__(d))-1) > 0 || ((__x) > 0) == ((__d) > 0)) ? \
-	(((__x) + ((__d) / 2)) / (__d)) : (((__x) - ((__d) / 2)) / (__d)); })
-#define DIV_ROUND_CLOSEST_ULL(x, d) ({ u64 __x = (x); u32 __d = (d); (__x + __d / 2) / __d; })
-#define roundup(x, y)		((((x) + ((y) - 1)) / (y)) * (y))
-#define rounddown(x, y)		((x) - ((x) % (y)))
-#define round_up(x, y)		((((x) - 1) | ((__typeof__(x))((y) - 1))) + 1)
-#define round_down(x, y)	((x) & ~((__typeof__(x))((y) - 1)))
-#define ALIGN(x, a)		(((x) + ((__typeof__(x))(a) - 1)) & ~((__typeof__(x))(a) - 1))
-#define IS_ALIGNED(x, a)	(((x) & ((__typeof__(x))(a) - 1)) == 0)
 
 #define min(a, b)	({ __typeof__(a) __a = (a); __typeof__(b) __b = (b); __a < __b ? __a : __b; })
 #define max(a, b)	({ __typeof__(a) __a = (a); __typeof__(b) __b = (b); __a > __b ? __a : __b; })
@@ -210,11 +197,6 @@ extern void __hdcn_build_bug(void) __attribute__((__error__("BUILD_BUG")));
 
 #define ilog2(n)	((int)(sizeof(n) <= 4 ? 31 - __builtin_clz((u32)(n)) : 63 - __builtin_clzll((u64)(n))))
 #define is_power_of_2(n)	((n) != 0 && (((n) & ((n) - 1)) == 0))
-#define order_base_2(n)	((n) > 1 ? ilog2((n) - 1) + 1 : 0)
-static inline unsigned long roundup_pow_of_two(unsigned long n)
-{
-	return n <= 1 ? 1 : 1UL << (64 - __builtin_clzl(n - 1));
-}
 static inline unsigned int hweight32(u32 w) { return __builtin_popcount(w); }
 static inline unsigned int hweight8(u8 w) { return __builtin_popcount(w); }
 static inline unsigned long __ffs(unsigned long w) { return __builtin_ctzl(w); }

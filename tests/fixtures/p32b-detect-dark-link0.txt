@@ -1,0 +1,20 @@
+# P3.2b dry plan on haiku780 (2026-11-24, 0.4.0~p32a-2, settings comment-only: hotplug false),
+# its own boot: head 1 dark (streams 1), then plan-detect 0 (GATE_PLAN: every write dropped).
+# Writes: the trace (/dev/misc/radeon_dcn_trace) read before the reboot, seq 1206..1216.
+# DC's detect saw the sink (HPD sense 1) but, with the DDC engine setup dropped, read no EDID
+# (so no EDID and no serial here); the I2C transaction writes of a successful read are not in
+# this plan (the boot detect runs them under GATE_DDC, 0 refused).
+# Box: detect: link 0 dc_link_detect 0 type 1 sink yes signal HDMI edid 0 B mfr 0x0000 product 0x0000 serial 0x00000000 week 0 year 1990 name '' hdmi 0 scdc 0 hdcp2ver 0x00 lanes 0
+# Box: plan-detect: link 0: detect No error, connected 1, 11 writes dropped, outside GATE_DDC 0: PASS; DC's link state may be ahead of the hardware: real modesets refused until reboot
+# Replayed through rdcn_ddc_allowed (GATE_DDC) by tests/host_selftest.c (P3.2b detect_plan_cases).
+   1206 g6 R 0x17640 new 0xcf401010 old 0xcf401010 generic_reg_update_ex
+   1207 g6 R 0x17640 new 0xcf401010 old 0xcf401010 generic_reg_update_ex
+   1208 g6 R 0x17774 new 0x0001f000 old 0x0001f000 generic_reg_update_ex
+   1209 g6 R 0x176fc new 0x00155400 old 0x00155400 generic_reg_update_ex
+   1210 g6 R 0x14d60 new 0x00100108 old 0x00100108 generic_reg_update_ex
+   1211 g6 R 0x14e78 new 0x00000000 old 0x00000001 generic_reg_update_ex
+   1212 g6 R 0x14d64 new 0x00100000 old 0x00000000 generic_reg_update_ex
+   1213 g6 R 0x14d60 new 0x00100108 old 0x00100108 generic_reg_update_ex
+   1214 g6 R 0x14d88 new 0x00780202 old 0x00780202 generic_reg_update_ex
+   1215 g6 R 0x14d64 new 0x00200000 old 0x00000000 generic_reg_update_ex
+   1216 g6 R 0x14e78 new 0x00000001 old 0x00000001 generic_reg_update_ex

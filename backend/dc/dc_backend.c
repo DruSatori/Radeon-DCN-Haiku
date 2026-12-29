@@ -499,6 +499,9 @@ static void p1d_knobs(struct dc *dc)
 	dc->debug.disable_stutter = true;
 	dc->debug.disable_z10 = true;
 	dc->debug.pipe_split_policy = MPC_SPLIT_AVOID;
+	/* P3.3c: two independent displays; DC's same-timing sync (dc.c dc_trigger_sync ->
+	 * dcn10_enable_timing_synchronization) resets the other head's live OTG (OTG1 TRIGA) */
+	dc->debug.disable_timing_sync = true;
 }
 
 /* plan 5.1: stream timing from the mode, RGB 8 bpc, no audio, no cursor */
@@ -705,11 +708,12 @@ static struct {
 	void (*stream)(struct pipe_ctx *);
 	void (*unblank)(struct pipe_ctx *, struct dc_link_settings *);
 	void (*resync)(struct dce_hwseq *, struct dc *, struct dc_state *, unsigned int);
+	void (*clocks)(struct clk_mgr *, struct dc_state *, bool);
 } sOrig;
-enum { H_ACCEL, H_INIT_PIPES, H_TIMING, H_TMDS, H_STREAM, H_UNBLANK, H_RESYNC, H_COUNT };
+enum { H_ACCEL, H_INIT_PIPES, H_TIMING, H_TMDS, H_STREAM, H_UNBLANK, H_RESYNC, H_CLOCKS, H_COUNT };
 static const char *const kHookName[H_COUNT] = { "enable_accelerated_mode", "init_pipes",
 	"enable_stream_timing", "enable_tmds_link_output", "enable_stream", "unblank_stream",
-	"resync_fifo_dccg_dio" };
+	"resync_fifo_dccg_dio", "update_clocks_lower" };
 static uint32 sHookCalls[H_COUNT];
 static bool sAdopting;	/* an ADOPT dc_commit_streams is running */
 
@@ -779,6 +783,29 @@ static void w_resync(struct dce_hwseq *hws, struct dc *dc, struct dc_state *ctx,
 	sOrig.resync(hws, dc, ctx, i);
 }
 
+/*
+ * P3.1d: with no display left (dcn314_get_active_display_cnt_wa 0: no stream, and the DIG BE
+ * the DMCUB's TRANSMITTER disable turned off) a safe-to-lower update_clocks sends SMU
+ * SetDisplayIdleOptimizations 0x12 = 7 (DF requests off, PHY refclk off, S0i2 ready), which
+ * GATE_MODESET refuses; a dry plan never sees it (the DMCUB runs no command, the DIG stays on).
+ * "Already in LOW_POWER" makes dcn314_update_clocks skip it, whatever the DIG reads; the old
+ * state back keeps the next raise from sending 0x12 = 0. Every other message is unchanged.
+ * shortcut: a faked DC soft state (as decision 20), until display idle power states are supported
+ */
+static void w_clocks(struct clk_mgr *cm, struct dc_state *ctx, bool safe_to_lower)
+{
+	enum dcn_pwr_state was = cm->clks.pwr_state;
+
+	if (!safe_to_lower) {
+		sOrig.clocks(cm, ctx, false);
+		return;
+	}
+	hook_log(H_CLOCKS, -1);
+	cm->clks.pwr_state = DCN_PWR_STATE_LOW_POWER;
+	sOrig.clocks(cm, ctx, true);
+	cm->clks.pwr_state = was;
+}
+
 static void hooks_install(struct dc *dc)
 {
 	if (sOrig.accel != NULL || dc->hwss.enable_accelerated_mode == NULL)
@@ -803,6 +830,10 @@ static void hooks_install(struct dc *dc)
 	sOrig.resync = dc->hwseq->funcs.resync_fifo_dccg_dio;
 	if (sOrig.resync != NULL)
 		dc->hwseq->funcs.resync_fifo_dccg_dio = w_resync;
+	/* dcn314_funcs is DC's one static table (one dc per load, as the guard above) */
+	sOrig.clocks = dc->clk_mgr != NULL ? dc->clk_mgr->funcs->update_clocks : NULL;
+	if (sOrig.clocks != NULL)
+		dc->clk_mgr->funcs->update_clocks = w_clocks;
 }
 
 /*
@@ -1305,6 +1336,12 @@ static void do_stream_off(void *arg)
 	hd->plane = NULL;
 	hd->stream = NULL;
 	c->st = B_OK;
+	/* P3.1a R3: the remaining head stays on its OTG (dc_commit_streams refreshes otg_offset) */
+	if (other->stream != NULL && other->stream->out.otg_offset != !h) {
+		sOps->log("stream-off: head %d stream now on OTG%u, not OTG%d; stop\n", !h,
+			other->stream->out.otg_offset, !h);
+		c->st = B_ERROR;
+	}
 }
 
 /* shortcut: OFF is stream-off; ON is a modeset (DPMS proper is P2b.11) */

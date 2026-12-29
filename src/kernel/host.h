@@ -116,6 +116,13 @@ struct host_bank_op {
 	bool wr;
 };
 bool host_run_hqd(uint32 sel, struct host_bank_op* op, int n);
+/* P3.2a: DC's reads and the HPD poller's, the hpd force override applied (the driver's own
+ * verify and lit snapshot read the wire through host_rd32) */
+uint32 host_dc_rd32(void* h, uint32 dword);
+/* hpd force: HPD instance inst's sense as DC reads it; how 1 on, 0 off, -1 the wire */
+void trace_hpd_force(uint32 inst, int how);
+/* P3.2a plan-detect: writes [from, to) outside GATE_DDC's classes, each reported; their count */
+uint32 trace_ddc_report(uint32 from, uint32 to, const char* s);
 
 uint32 trace_seq(void);
 /* reports the writes since seq: totals, refused per register (with caller), SMU messages */

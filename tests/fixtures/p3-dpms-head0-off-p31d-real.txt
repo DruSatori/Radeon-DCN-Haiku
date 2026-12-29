@@ -1,0 +1,117 @@
+# P3.1d boot A on haiku780 (2026-11-24, 0.4.0~p31b-1): the first real head-0 DPMS off (dpms 0 off
+# 10, head 1 dark, the user at the Samsung). GATE_MODESET, scope poweroff. FAILED: SMU 0x12
+# SetDisplayIdleOptimizations param 7 refused (seq 854), COMMIT ABORT, every later write refused,
+# verify 0 frames, revert verify-only FAILED -> DEAD, reboot.
+# Writes: /dev/misc/radeon_dcn_trace seq 762..863 as recorded (gate 8; W written, R refused),
+# rewritten "g6 R" so the dry-plan replay reads them; seq 853 dropped (the host's C2PMSG_91 put
+# back, not DC's). "dmub" lines: the four commands DC published, from the report.
+# Against the dry plan (p3-dpms-head0-off-plan.txt, same seq range): the same writes except
+# read-modify-write values (the dry plan's dropped writes) and the 0x12 message, which the dry
+# plan cannot see: dcn314_update_clocks sends it when no display is left, and its display count
+# reads DIG_BE_EN, which the DMCUB's TRANSMITTER disable turns off only on the real run.
+# Replayed through GATE_MODESET by tests/host_selftest.c (P3.1d poweroff_cases).
+dmub 73 0 0 0002533c 000247a3 00030d40 000029b1
+dmub 128 1 60 00020000 00000000 f60c0001 00000000
+dmub 128 2 16 00000000 010f0014 000000ff 00000000
+dmub 73 0 0 0002533c 000247a3 000000c8 000029b1
+    762 g6 R 0x0da58 new 0x00000300 old 0x000002c0 dmub_srv
+    763 g6 R 0x0e6f0 new 0x20001002 old 0x20001002 generic_reg_update_ex
+    764 g6 R 0x0e5e8 new 0x00041919 old 0x00041919 generic_reg_update_ex
+    765 g6 R 0x14144 new 0x00000000 old 0x00000000 generic_reg_update_ex
+    766 g6 R 0x14128 new 0x00000001 old 0x00000000 generic_reg_set_ex
+    767 g6 R 0x13458 new 0x07800438 old 0x07800438 generic_reg_set_ex
+    768 g6 R 0x13468 new 0x00000000 old 0x00000000 generic_reg_set_ex
+    769 g6 R 0x13464 new 0x00000000 old 0x00000000 generic_reg_set_ex
+    770 g6 R 0x13460 new 0x00000000 old 0x00000000 generic_reg_set_ex
+    771 g6 R 0x1345c new 0x00000000 old 0x00000000 generic_reg_set_ex
+    772 g6 R 0x13450 new 0x00000041 old 0x00000000 generic_reg_update_ex
+    773 g6 R 0x13458 new 0x07800438 old 0x07800438 generic_reg_set_ex
+    774 g6 R 0x0e5ec new 0x00000300 old 0x00000303 generic_reg_update_ex
+    775 g6 R 0x25600 new 0x0000410f old 0x00004100 generic_reg_update_ex
+    776 g6 R 0x24000 new 0x0000000f old 0x00000000 generic_reg_set_ex
+    777 g6 R 0x24004 new 0x0000000f old 0x0000000f generic_reg_set_ex
+    778 g6 R 0x24008 new 0x0000000f old 0x00000000 generic_reg_set_ex
+    779 g6 R 0x24014 new 0x0000000f old 0x00000000 generic_reg_set_ex
+    780 g6 R 0x14128 new 0x00000000 old 0x00000101 generic_reg_set_ex
+    781 g6 R 0x0eacc new 0x000f040b old 0x000f040a generic_reg_update_ex
+    782 g6 R 0x0eb70 new 0x00000040 old 0x00000040 generic_reg_update_ex
+    783 g6 R 0x0ead0 new 0x00f11110 old 0x00f11111 generic_reg_update_ex
+    784 g6 R 0x10614 new 0x70000000 old 0x70000010 generic_reg_update_ex
+    785 g6 R 0x0d554 new 0x00000001 old 0x00000000 generic_reg_set_ex
+    786 g6 R 0x106c4 new 0x00000084 old 0x00000084 generic_reg_update_ex
+    787 g6 R 0x0d554 new 0x00000000 old 0x00000001 generic_reg_set_ex
+    788 g6 R 0x0e5ec new 0x00000000 old 0x00000000 generic_reg_update_ex
+    789 g6 R 0x13e30 new 0x00000000 old 0x00000000 generic_reg_update_ex
+    790 g6 R 0x13e34 new 0x00000000 old 0x00000000 generic_reg_set_ex
+    791 g6 R 0x13e38 new 0x00000000 old 0x00000000 generic_reg_update_ex
+    792 g6 R 0x13fe0 new 0x00000000 old 0x00000000 generic_reg_update_ex
+    793 g6 R 0x14004 new 0x00010300 old 0x00010301 generic_reg_update_ex
+    794 g6 R 0x0e7b4 new 0x04610002 old 0x84610002 generic_reg_update_ex
+    795 g6 R 0x14114 new 0x00000100 old 0x00000101 generic_reg_update_ex
+    796 g6 R 0x13e3c new 0x00000004 old 0x00000006 generic_reg_update_ex
+    797 g6 R 0x13e2c new 0xfff00000 old 0xfff00000 generic_reg_set_ex
+    798 g6 R 0x13fb8 new 0x00030000 old 0x00030000 generic_reg_update_ex
+    799 g6 R 0x13e40 new 0x00000000 old 0x00000000 generic_reg_set_ex
+    800 g6 R 0x13fcc new 0x00000000 old 0x00000000 generic_reg_update_ex
+    801 g6 R 0x13fc4 new 0x00000000 old 0x00000000 generic_reg_set_ex
+    802 g6 R 0x13fc0 new 0x00000000 old 0x00000000 generic_reg_set_ex
+    803 g6 R 0x1551c new 0x00000110 old 0x00000130 generic_reg_update_ex
+    804 g6 R 0x15508 new 0x04000800 old 0x04000800 generic_reg_update_ex
+    805 g6 R 0x1551c new 0x00000110 old 0x00000110 generic_reg_update_ex
+    806 g6 R 0x15508 new 0x04000800 old 0x04000800 generic_reg_update_ex
+    807 g6 R 0x15544 new 0x1000001c old 0x1000001d generic_reg_update_ex
+    808 g6 R 0x15544 new 0x0000001c old 0x0000001c generic_reg_update_ex
+    809 g6 R 0x155c4 new 0x00020000 old 0x00020100 generic_reg_update_ex
+    810 g6 R 0x0da58 new 0x00000340 old 0x00000300 dmub_srv
+    811 g6 R 0x154b4 new 0x00000010 old 0x00000001 generic_reg_update_ex
+    812 g6 R 0x0da58 new 0x00000380 old 0x00000340 dmub_srv
+    813 g6 R 0x0e6f4 new 0x000000a4 old 0x000000a4 generic_reg_set_ex
+    814 g6 R 0x0e714 new 0x0000005b old 0x0000005b generic_reg_set_ex
+    815 g6 R 0x0e710 new 0x00000041 old 0x00000041 generic_reg_set_ex
+    816 g6 R 0x0e6f8 new 0x00000060 old 0x00000060 generic_reg_set_ex
+    817 g6 R 0x0e718 new 0x000000a4 old 0x000000a4 generic_reg_set_ex
+    818 g6 R 0x0e738 new 0x0000005b old 0x0000005b generic_reg_set_ex
+    819 g6 R 0x0e734 new 0x00000041 old 0x00000041 generic_reg_set_ex
+    820 g6 R 0x0e71c new 0x00000060 old 0x00000060 generic_reg_set_ex
+    821 g6 R 0x0e73c new 0x000000a4 old 0x000000a4 generic_reg_set_ex
+    822 g6 R 0x0e75c new 0x0000005b old 0x0000005b generic_reg_set_ex
+    823 g6 R 0x0e758 new 0x00000041 old 0x00000041 generic_reg_set_ex
+    824 g6 R 0x0e740 new 0x00000060 old 0x00000060 generic_reg_set_ex
+    825 g6 R 0x0e760 new 0x000000a4 old 0x000000a4 generic_reg_set_ex
+    826 g6 R 0x0e780 new 0x0000005b old 0x0000005b generic_reg_set_ex
+    827 g6 R 0x0e77c new 0x00000041 old 0x00000041 generic_reg_set_ex
+    828 g6 R 0x0e764 new 0x00000060 old 0x00000060 generic_reg_set_ex
+    829 g6 R 0x0e6fc new 0x000001b6 old 0x000001b6 generic_reg_set_ex
+    830 g6 R 0x0e704 new 0x00000186 old 0x00000186 generic_reg_set_ex
+    831 g6 R 0x0e700 new 0x000038b2 old 0x000038b2 generic_reg_set_ex
+    832 g6 R 0x0e708 new 0x000024ea old 0x000024ea generic_reg_set_ex
+    833 g6 R 0x0e720 new 0x000001b6 old 0x000001b6 generic_reg_set_ex
+    834 g6 R 0x0e728 new 0x00000186 old 0x00000186 generic_reg_set_ex
+    835 g6 R 0x0e724 new 0x000038b2 old 0x000038b2 generic_reg_set_ex
+    836 g6 R 0x0e72c new 0x000024ea old 0x000024ea generic_reg_set_ex
+    837 g6 R 0x0e744 new 0x000001b6 old 0x000001b6 generic_reg_set_ex
+    838 g6 R 0x0e74c new 0x00000186 old 0x00000186 generic_reg_set_ex
+    839 g6 R 0x0e748 new 0x000038b2 old 0x000038b2 generic_reg_set_ex
+    840 g6 R 0x0e750 new 0x000024ea old 0x000024ea generic_reg_set_ex
+    841 g6 R 0x0e768 new 0x000001b6 old 0x000001b6 generic_reg_set_ex
+    842 g6 R 0x0e770 new 0x00000186 old 0x00000186 generic_reg_set_ex
+    843 g6 R 0x0e76c new 0x000038b2 old 0x000038b2 generic_reg_set_ex
+    844 g6 R 0x0e774 new 0x000024ea old 0x000024ea generic_reg_set_ex
+    845 g6 R 0x0e70c new 0x000001bd old 0x000001bd generic_reg_set_ex
+    846 g6 R 0x0e730 new 0x000001bd old 0x000001bd generic_reg_set_ex
+    847 g6 R 0x0e754 new 0x000001bd old 0x000001bd generic_reg_set_ex
+    848 g6 R 0x0e778 new 0x000001bd old 0x000001bd generic_reg_set_ex
+    849 g6 R 0x0e6f0 new 0x20001002 old 0x20001002 generic_reg_update_ex
+    850 g6 R 0x0e5e8 new 0x00041919 old 0x00041919 generic_reg_update_ex
+    851 g6 R 0x58a6c new 0x00000000 old 0x00000001 dcn314_smu_send_msg_with_param
+    852 g6 R 0x58a4c new 0x00000007 old 0x00000096 dcn314_smu_send_msg_with_param
+    854 g6 R 0x58a0c new 0x00000012 old 0x00000006 dcn314_smu_send_msg_with_param
+    855 g6 R 0x58a6c new 0x00000000 old 0x00000001 dcn314_smu_send_msg_with_param
+    856 g6 R 0x58a4c new 0x00000001 old 0x00000007 dcn314_smu_send_msg_with_param
+    857 g6 R 0x58a0c new 0x00000007 old 0x00000006 dcn314_smu_send_msg_with_param
+    858 g6 R 0x005d8 new 0x00000000 old 0x00000001 generic_reg_update_ex
+    859 g6 R 0x005d8 new 0x00000001 old 0x00000001 generic_reg_update_ex
+    860 g6 R 0x005d8 new 0x00000001 old 0x00000001 generic_reg_update_ex
+    861 g6 R 0x005d8 new 0x00000001 old 0x00000001 generic_reg_update_ex
+    862 g6 R 0x0da58 new 0x000003c0 old 0x00000380 dmub_srv
+    863 g6 R 0x0dae0 new 0x10080000 old 0x00080001 dmub_srv

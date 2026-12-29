@@ -19,6 +19,15 @@
  * B_MOVE_CURSOR, B_SHOW_CURSOR, offered only when the driver's
  * RDCN_CURSOR_RESET at INIT_ACCELERANT succeeds (setting hw_cursor on, the
  * bring-up UP); otherwise NULL and app_server draws the cursor in software.
+ * P3.1a (docs/AMDGPU-P3-PLAN.md 2.1): B_DPMS_CAPABILITIES, B_DPMS_MODE (the
+ * shared tail) and B_SET_DPMS_MODE (VESA_SET_DPMS_MODE), and B_DPMS in the mode
+ * flags, only when the driver reports capabilities (setting dpms, bring-up UP).
+ * P3.2a (docs/AMDGPU-P3-PLAN.md 2.2, decision 7): B_ACCELERANT_MODE_COUNT refetches the list when
+ * the tail's hotplug generation moved; the private hook RDCN_HOOK_HOTPLUG_SEM returns the
+ * driver's hotplug semaphore (RDCN_GET_HOTPLUG_SEM; NULL with the setting hotplug false).
+ * P3.3a (docs/AMDGPU-P3-PLAN.md 2.3, decision 8): one image per node; the driver routes every
+ * ioctl by the node's head, so the head-1 node's shared info, frame buffer (its slot) and list are
+ * head 1's; B_DPMS_MODE reads the tail's word for the area's head; no cursor hooks on head 1.
  */
 #include <Accelerant.h>
 #include <OS.h>
@@ -43,14 +52,29 @@ static struct {
 	area_id shared_area, fb_area;
 	const struct vesa_shared_info* shared;
 	void* fb;
-	sem_id retrace;
+	sem_id retrace, hotplug;
+	uint32 generation;	/* the tail's when the list was fetched */
 	struct rdcn_modes modes;	/* count 0: the live mode alone */
 	display_mode mode;	/* what SET_DISPLAY_MODE accepted (app_server compares it) */
 	bool cursor;		/* the driver offers the hardware cursor (primary only) */
 	struct rdcn_cursor_move pos;	/* the last position, kept across failed moves */
-} sInfo = { -1, false, -1, -1, NULL, NULL, -1 };
+} sInfo = { -1, false, -1, -1, NULL, NULL, -1, -1, ~0u };	/* ~0u: no list fetched yet */
 
 _Static_assert((int)B_RGB32 == RDCN_SPACE_RGB32 && (int)B_RGBA32 == RDCN_SPACE_RGBA32, "color spaces");
+
+/* the driver's list, and the generation it belongs to (read first: a later change refetches). A
+ * failed fetch (B_BUSY: the poller holds the command lock) keeps the generation stale, so the next
+ * MODE_COUNT retries (P3.3b R8) */
+static void
+get_modes(void)
+{
+	uint32 g = RDCN_TAIL(sInfo.shared)->generation;
+	if (ioctl(sInfo.device, RDCN_GET_MODES, &sInfo.modes, sizeof(sInfo.modes)) != 0
+		|| sInfo.modes.version != RDCN_MODES_VERSION)
+		sInfo.modes.count = 0;
+	else
+		sInfo.generation = g;
+}
 
 /* the primary and every clone */
 static status_t
@@ -69,9 +93,9 @@ init_common(int device, bool isClone)
 	/* the driver gives a new semaphore to the caller's team only when it has none alive */
 	if (ioctl(device, RDCN_GET_RETRACE_SEM, &sInfo.retrace, sizeof(sem_id)) != 0)
 		sInfo.retrace = -1;	/* app_server paces by a timer */
-	if (ioctl(device, RDCN_GET_MODES, &sInfo.modes, sizeof(sInfo.modes)) != 0
-		|| sInfo.modes.version != RDCN_MODES_VERSION)
-		sInfo.modes.count = 0;
+	if (ioctl(device, RDCN_GET_HOTPLUG_SEM, &sInfo.hotplug, sizeof(sem_id)) != 0)
+		sInfo.hotplug = -1;
+	get_modes();
 	sInfo.mode = sInfo.shared->current_mode;	/* also after an app_server restart */
 	return B_OK;
 }
@@ -161,10 +185,25 @@ rdcn_retrace_semaphore(void)
 	return sInfo.retrace;
 }
 
+static sem_id
+rdcn_hotplug_semaphore(void)
+{
+	return sInfo.hotplug;
+}
+
+/* app_server sizes GET_MODE_LIST's buffer from this count, so only here is the list refetched */
 static uint32
 rdcn_mode_count(void)
 {
+	if (RDCN_TAIL(sInfo.shared)->generation != sInfo.generation)
+		get_modes();
 	return sInfo.modes.count != 0 ? sInfo.modes.count : 1;
+}
+
+static bool
+dpms_offered(void)
+{
+	return sInfo.shared != NULL && sInfo.shared->dpms_capabilities != 0;
 }
 
 static status_t
@@ -176,6 +215,9 @@ rdcn_get_mode_list(display_mode* modes)
 		modes[i] = rdcn_display_mode(&sInfo.modes.modes[i]);
 		modes[i].flags |= sInfo.cursor ? B_HARDWARE_CURSOR : 0;	/* decision 9 (app_server ignores it) */
 	}
+	/* the count app_server sized the buffer from: no refetch here (a retry could grow the list) */
+	for (uint32 i = 0; i < (sInfo.modes.count != 0 ? sInfo.modes.count : 1); i++)
+		modes[i].flags |= dpms_offered() ? B_DPMS : 0;
 	return B_OK;
 }
 
@@ -288,6 +330,25 @@ rdcn_show_cursor(bool visible)
 	ioctl(sInfo.device, RDCN_CURSOR_MOVE, &sInfo.pos, sizeof(sInfo.pos));
 }
 
+static uint32
+rdcn_dpms_capabilities(void)
+{
+	return sInfo.shared->dpms_capabilities;
+}
+
+static uint32
+rdcn_dpms_mode(void)
+{
+	const struct rdcn_tail* t = RDCN_TAIL(sInfo.shared);
+	return t->dpms[t->head & 1];	/* P3.3a: the node's head */
+}
+
+static status_t
+rdcn_set_dpms_mode(uint32 mode)
+{
+	return ioctl(sInfo.device, VESA_SET_DPMS_MODE, &mode, sizeof(mode)) == 0 ? B_OK : errno;
+}
+
 void*
 get_accelerant_hook(uint32 feature, void* data)
 {
@@ -327,6 +388,14 @@ get_accelerant_hook(uint32 feature, void* data)
 			return sInfo.cursor ? (void*)rdcn_move_cursor : NULL;
 		case B_SHOW_CURSOR:
 			return sInfo.cursor ? (void*)rdcn_show_cursor : NULL;
+		case B_DPMS_CAPABILITIES:
+			return dpms_offered() ? (void*)rdcn_dpms_capabilities : NULL;
+		case B_DPMS_MODE:
+			return dpms_offered() ? (void*)rdcn_dpms_mode : NULL;
+		case B_SET_DPMS_MODE:
+			return dpms_offered() ? (void*)rdcn_set_dpms_mode : NULL;
+		case RDCN_HOOK_HOTPLUG_SEM:
+			return sInfo.hotplug >= 0 ? (void*)rdcn_hotplug_semaphore : NULL;
 	}
 	return NULL;
 }

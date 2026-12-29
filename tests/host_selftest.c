@@ -222,6 +222,11 @@ pattern_cases(void)
 	free(small);
 }
 
+/* writes with seq in [lo, hi] left out of the next replay (P3.1d: a message DC no longer sends) */
+static uint32 sSkipLo = 1, sSkipHi;
+/* P3.3c: the next replay continues r (a stacked plan: the earlier plan's writes as "old") */
+static bool sStack;
+
 /*
  * P2b.3b replay: a recorded dry plan (tests/fixtures/p2b*-head*-plan.txt) through GATE_MODESET.
  * Returns the refused writes (~0u: no fixture); with show, one line per refusal.
@@ -233,7 +238,13 @@ replay(const char* dir, const char* name, const struct gm_scope* s, bool show, s
 	char path[512], line[256];
 	snprintf(path, sizeof(path), "%s/%s", dir, name);
 	FILE* f = fopen(path, "r");
-	memset(r, 0, sizeof(*r));
+	if (!sStack)
+		memset(r, 0, sizeof(*r));
+	else {	/* a new commit: its counts and SetDppclk start again */
+		memset(r->count, 0, sizeof(r->count));
+		r->dppclk = 0;
+	}
+	sStack = false;
 	*dmubBad = *dmubN = 0;
 	if (f == NULL)
 		return ~0u;
@@ -248,7 +259,7 @@ replay(const char* dir, const char* name, const struct gm_scope* s, bool show, s
 			if (show && !ok)
 				printf("     dmub %u/%u %08x %08x %08x REFUSED\n", type, sub, c[1], c[2], c[3]);
 		} else if (sscanf(line, "%u g6 R 0x%x new 0x%x old 0x%x", &seq, &b, &v, &o) == 4
-			&& gm_replay_write(r, s, b / 4, v, o) == GM_REFUSED && show)
+			&& (seq < sSkipLo || seq > sSkipHi) && gm_replay_write(r, s, b / 4, v, o) == GM_REFUSED && show)
 			printf("     seq %u [0x%05x] 0x%08x -> 0x%08x REFUSED\n", seq, b, o, v);
 	}
 	fclose(f);
@@ -799,6 +810,216 @@ ms_samsung(struct rdcn_ms* ms, const dcn_mode* native, uint32 real)
 	sCalls = 0;
 }
 
+/*
+ * P3.2a: a monitor swap on head 0 (Samsung -> Kiwi 1920a -> Kiwi default0 -> Samsung) through the
+ * policy with the lists rebuilt from the fixtures: the hash tells the sinks apart, the head-0 list
+ * is rebuilt (native first), the live mode is relit only where the new sink lists it, else lost
+ */
+static void
+hotplug_cases(const char* dir)
+{
+	static uint8 sam[256], k1[256], k0[256];
+	struct rdcn_ms ms;
+	dcn_mode nat, l[RDCN_LIST_MAX];
+	struct rdcn_sink k;
+	size_t ns = load(dir, "samsung-c27f591", sam, sizeof(sam));
+	size_t n1 = load(dir, "kiwi-1920a", k1, sizeof(k1)), n0 = load(dir, "kiwi-default0", k0,
+		sizeof(k0));
+	check(ns == 256 && n1 == 256 && n0 == 256 && rdcn_dtd(sam + 54, &nat), "hotplug: fixtures");
+	uint32 hs = rdcn_edid_hash(sam, ns), h1 = rdcn_edid_hash(k1, n1), h0 = rdcn_edid_hash(k0, n0);
+	check(hs != h1 && hs != h0 && h1 != h0 && hs == rdcn_edid_hash(sam, ns),
+		"hotplug: EDID hash tells Samsung, Kiwi 1920a, Kiwi default0 apart");
+	ms_samsung(&ms, &nat, 3 | RDCN_REAL_HEAD0_ANY | RDCN_REAL_HEAD0_OFF);
+	/* gone: nothing run; Kiwi 1920a (1080p60 at 142.38 MHz only): the Samsung's 148.5 MHz lost */
+	check(rdcn_ms_hotplug(&ms, 0, false, false, false) == B_OK && sCalls == 0 && ms.head[0].gone,
+		"hotplug: head 0 gone, hardware untouched");
+	bool listed = rdcn_hp_listed(k1, n1, RDCN_LIST_EDID, &ms.head[0].mode);
+	check(!listed && rdcn_ms_hotplug(&ms, 0, true, true, listed) == B_OK && sCalls == 0
+		&& ms.head[0].lost && ms.head[0].live, "hotplug: Kiwi 1920a lacks the mode: lost, no relight");
+	uint32 n = rdcn_edid_list(k1, n1, RDCN_LIST_EDID, &k, l, RDCN_LIST_MAX);
+	check(rdcn_ms_list(&ms, 0, l, &n, RDCN_LIST_MAX) == B_OK && n == 2 && l[0].clock_khz == 148500
+		&& l[1].clock_khz == 142380, "hotplug: list rebuilt for Kiwi 1920a: native first, its 1080p60");
+	/* Kiwi default0 lists 1080p60 at 148.5 MHz: relit (FORCE, the front end) */
+	sCalls = 0;
+	listed = rdcn_hp_listed(k0, n0, RDCN_LIST_EDID, &ms.head[0].mode);
+	check(listed && rdcn_ms_hotplug(&ms, 0, true, true, listed) == B_OK && sCalls == 5
+		&& !ms.head[0].lost, "hotplug: Kiwi default0 lists it: relit (V F C Y P)");
+	n = rdcn_edid_list(k0, n0, RDCN_LIST_EDID, &k, l, RDCN_LIST_MAX);
+	check(rdcn_ms_list(&ms, 0, l, &n, RDCN_LIST_MAX) == B_OK && n == 8 && l[0].clock_khz == 148500,
+		"hotplug: list rebuilt for Kiwi default0: 8 modes, native first");
+	sCalls = 0;
+	listed = rdcn_hp_listed(sam, ns, RDCN_LIST_EDID, &ms.head[0].mode);
+	check(listed && rdcn_ms_hotplug(&ms, 0, true, true, listed) == B_OK && sCalls == 5,
+		"hotplug: the Samsung back: relit");
+	/* two identical monitors: the hash is equal, so only "gone" tells a replug; the heads stay
+	 * apart by link, on either link */
+	static uint8 twin[256];
+	memcpy(twin, sam, sizeof(twin));
+	check(rdcn_edid_hash(twin, ns) == hs, "twins: equal EDID hashes");
+	const uint32 kind[2] = { DCN_CONN_HDMI, DCN_CONN_HDMI };
+	const bool sink[2] = { true, true };
+	check(rdcn_head1_pick(kind, sink, 2, 0) == 1 && rdcn_head1_pick(kind, sink, 2, 1) == 0,
+		"twins: head 1 is the link that is not head 0's, whichever is lit");
+	for (int h = 0; h < 2; h++) {
+		ms_samsung(&ms, &nat, 3 | RDCN_REAL_HEAD0_ANY | RDCN_REAL_HEAD0_OFF);
+		check(rdcn_modeset(&ms, 1, &nat, 0) == B_OK && ms.head[1].live, "twins: head 1 lit at head 0's mode");
+		sCalls = 0;
+		bool same = rdcn_ms_hotplug(&ms, h, true, false, true) == B_OK && sCalls == 0;
+		bool gone = rdcn_ms_hotplug(&ms, h, false, false, false) == B_OK && ms.head[h].gone
+			&& !ms.head[!h].gone && ms.head[!h].live;
+		sCalls = 0;
+		check(same && gone && rdcn_ms_hotplug(&ms, h, true, false, true) == B_OK && sCalls > 0
+			&& ms.head[0].live && ms.head[1].live && !ms.head[h].gone && !ms.head[h].lost,
+			h ? "twins: head 1 replugged, the same EDID: relit, head 0 untouched"
+				: "twins: head 0 replugged, the same EDID: relit, head 1 untouched");
+	}
+	/* the firmware lit both links: no head-1 call, no head-0 off, no step run */
+	const uint32 all = 3 | RDCN_REAL_HEAD0_ANY | RDCN_REAL_HEAD0_OFF;
+	check(rdcn_ms_real(1, 0) == all && rdcn_ms_real(2, 1) == all
+		&& rdcn_ms_real(3, 0) == rdcn_ms_real(3, 1), "firmware lit one link, either: every call allowed");
+	ms_samsung(&ms, &nat, rdcn_ms_real(3, 1));
+	check(rdcn_modeset(&ms, 1, &nat, 0) == B_NOT_ALLOWED
+		&& rdcn_ms_dpms(&ms, 0, DCN_DPMS_OFF, 0) == B_NOT_ALLOWED && sCalls == 0 && ms.head[0].live
+		&& !ms.head[0].stuck, "firmware lit both links: head 1 and head-0 DPMS off refused, no step");
+}
+
+/*
+ * P3.3a: the second node. The cookie's head and the publication rule; head 1's list and SET on its
+ * own sink (Kiwi default0) through the same machine as head 0 (list-match, its slot, no publish);
+ * the guards with head 1 live: a head-0 SET other than the live mode (decision 12, the node on
+ * only) refused with no step; P3.3c: a head-0 off, on and relight run, head 1 left lit
+ */
+static void
+head1_cases(const char* dir)
+{
+	static uint8 sam[256], k0[256];
+	static dcn_mode all[RDCN_LIST_MAX], l[RDCN_LIST_MAX];
+	struct rdcn_sink k, ks;
+	struct rdcn_ms ms;
+	dcn_mode nat;
+	char what[256];
+	check(rdcn_cookie_head(NULL) == -1 && rdcn_cookie_head((void*)1) == -1
+		&& rdcn_cookie_head((void*)4) == -1 && RDCN_GFX_COOKIE(0) == (void*)2
+		&& rdcn_cookie_head(RDCN_GFX_COOKIE(0)) == 0 && rdcn_cookie_head(RDCN_GFX_COOKIE(1)) == 1,
+		"head 1 node: cookie 2 head 0 (as before), 3 head 1, misc and trace no head");
+	check(!rdcn_head1_node(false, true, true, 0) && !rdcn_head1_node(true, true, false, 0)
+		&& !rdcn_head1_node(true, false, true, 0) && rdcn_head1_node(true, true, true, 0),
+		"head 1 node: published only with head1_node, the head-0 node and a sink on head 1's link");
+	/* decision 22 (R8): a client holds the node: the sink goes, the node stays; the last close
+	 * without a sink unpublishes; a replug republishes; never without the setting or head 0 */
+	check(rdcn_head1_node(true, true, false, 1) && rdcn_head1_node(true, true, false, 2)
+		&& !rdcn_head1_node(true, true, false, 0) && rdcn_head1_node(true, true, true, 0)
+		&& rdcn_head1_node(true, true, true, 1) && !rdcn_head1_node(false, true, false, 1)
+		&& !rdcn_head1_node(true, false, false, 1),
+		"head 1 node: kept while open with no sink, unpublished at the last close, back on replug");
+	/* the device list: every combination of the graphics, head-1 and 3D nodes, from stale slots */
+	bool gapless = true;
+	for (int c = 0; c < 8; c++) {
+		static const char g[] = "g", h[] = "h", d[] = "d";
+		const char* s[5] = { c & 1 ? g : NULL, d, d, d, "guard" }, *want[4] = { NULL };
+		int w = 0;
+		if (c & 1) {
+			want[w++] = g;
+			if (c & 2)
+				want[w++] = h;
+			if (c & 4)
+				want[w++] = d;
+		}
+		rdcn_node_slots(s, c & 2 ? h : NULL, c & 4 ? d : NULL);
+		gapless = gapless && memcmp(s, want, sizeof(want)) == 0 && strcmp(s[4], "guard") == 0;
+	}
+	check(gapless, "device list: graphics, head 1, 3D in order, no gap, NULL end, all 8 combinations");
+	size_t ns = load(dir, "samsung-c27f591", sam, sizeof(sam));
+	size_t n0 = load(dir, "kiwi-default0", k0, sizeof(k0));
+	check(ns == 256 && n0 == 256 && rdcn_dtd(sam + 54, &nat), "head 1: fixtures");
+	uint32 n = rdcn_edid_list(k0, n0, RDCN_LIST_EDID, &k, all, RDCN_LIST_MAX), m = n;
+	/* the list: every Kiwi mode validated for head 1, the sink's order, no native inserted */
+	ms_samsung(&ms, &nat, 3 | RDCN_REAL_HEAD0_ANY | RDCN_REAL_HEAD0_OFF);
+	memcpy(l, all, sizeof(l));
+	status_t st = rdcn_ms_list(&ms, 1, l, &m, RDCN_LIST_MAX);
+	check(st == B_OK && n == 8 && m == 8 && sCalls == 8 && memcmp(l, all, sizeof(dcn_mode) * 8) == 0,
+		"head 1 list: Kiwi default0's 8 modes, each validated, in the sink's order");
+	m = n;
+	ms.real = 1 | RDCN_REAL_HEAD0_ANY;
+	check(rdcn_ms_list(&ms, 1, l, &m, RDCN_LIST_MAX) == B_OK && m == 0,
+		"head 1 list: no real head-1 calls, no modes");
+	m = n;
+	ms.real = 3;
+	ms.head[1].stuck = true;
+	check(rdcn_ms_list(&ms, 1, l, &m, RDCN_LIST_MAX) == B_OK && m == 0,
+		"head 1 list: head 1 stuck, no modes");
+	check(rdcn_ms_list(&ms, 2, l, &m, RDCN_LIST_MAX) == B_BAD_INDEX
+		&& rdcn_ms_set(&ms, 2, &k, all, n, &all[0]) == B_BAD_INDEX, "head 2: B_BAD_INDEX");
+	/* SET head 1: 1680x1050 is not a Kiwi mode; 720p60 runs V F C Y on the slot */
+	ms_samsung(&ms, &nat, 3 | RDCN_REAL_HEAD0_ANY | RDCN_REAL_HEAD0_OFF);
+	const dcn_mode* p720 = NULL, *p1080 = NULL;
+	for (uint32 i = 0; i < n; i++) {
+		p720 = all[i].hdisplay == 1280 && rdcn_hz(&all[i]) == 60 ? &all[i] : p720;
+		p1080 = all[i].hdisplay == 1920 && rdcn_hz(&all[i]) == 60 ? &all[i] : p1080;
+	}
+	dcn_mode wsx = { 146250, 1680, 1784, 1960, 2240, 1050, 1053, 1059, 1089, DCN_MODE_PVSYNC };
+	check(p720 != NULL && p1080 != NULL && rdcn_ms_set(&ms, 1, &k, all, n, &wsx) == B_BAD_VALUE
+		&& sCalls == 0 && !ms.head[1].live && !ms.head[1].stuck,
+		"SET head 1 1680x1050: not in its sink's list, B_BAD_VALUE, no step");
+	st = rdcn_ms_set(&ms, 1, &k, all, n, p720);
+	snprintf(what, sizeof(what), "SET head 1 720p60: %d after %u steps (V F C Y, no publish), slot"
+		" 0x%llx pitch %u", st, sCalls, (unsigned long long)ms.head[1].surf.carve_offset,
+		ms.head[1].surf.pitch_bytes);
+	check(st == B_OK && sCalls == 4 && ms.head[1].live && memcmp(&ms.head[1].mode, p720,
+		sizeof(*p720)) == 0 && ms.head[1].surf.carve_offset == RDCN_SLOT_HEAD1
+		&& ms.head[1].surf.pitch_bytes == 5120 && memcmp(&ms.head[0].mode, &nat, sizeof(nat)) == 0,
+		what);
+	sCalls = 0;
+	check(rdcn_ms_set(&ms, 1, &k, all, n, p720) == B_OK && sCalls == 1,
+		"SET head 1 720p60 again: validate only");
+	/* P3.1b's timing sync is a head-0 commit's hazard: head 1 at head 0's timing runs (P3.1c) */
+	sCalls = 0;
+	check(memcmp(p1080, &nat, sizeof(nat)) == 0 && rdcn_ms_set(&ms, 1, &k, all, n, p1080) == B_OK
+		&& sCalls == 7, "SET head 1 1080p60 = head 0's timing, from 720p60 lit: validate, stream-off"
+		" (C Y), the modeset from dark (V F C Y)");
+	/* with head 1 live: the guards on head 0 */
+	ms.node1 = true;
+	sCalls = 0;
+	const dcn_mode* s50 = NULL;
+	uint32 sn = rdcn_edid_list(sam, ns, RDCN_LIST_EDID, &ks, l, RDCN_LIST_MAX);
+	for (uint32 i = 0; i < sn; i++)
+		s50 = l[i].hdisplay == 1920 && rdcn_hz(&l[i]) == 50 ? &l[i] : s50;
+	check(s50 != NULL && rdcn_ms_set(&ms, 0, &ks, l, sn, s50) == B_NOT_ALLOWED && sCalls == 0
+		&& !ms.head[0].stuck && memcmp(&ms.head[0].mode, &nat, sizeof(nat)) == 0,
+		"SET head 0 1080p50, head 1 live, node on: B_NOT_ALLOWED, no step, not stuck (decision 12)");
+	check(rdcn_ms_set(&ms, 0, &ks, l, sn, &nat) == B_OK && sCalls == 1,
+		"SET head 0 its live mode, head 1 live, node on: the no-op (validate only)");
+	/* P3.3c (19b and decision 20 lifted): head 0 off, on and relit with head 1 left lit */
+	sCalls = 0;
+	st = rdcn_ms_dpms(&ms, 0, DCN_DPMS_OFF, 0);
+	snprintf(what, sizeof(what), "head 0 off, head 1 live: %d after %u steps, head 1 left lit",
+		st, sCalls);
+	check(st == B_OK && sCalls == 2 && ms.head[0].asleep && ms.head[1].live, what);
+	sCalls = 0;
+	st = rdcn_ms_dpms(&ms, 0, DCN_DPMS_ON, 0);
+	snprintf(what, sizeof(what), "head 0 on, head 1 live: %d after %u steps, head 1 left lit",
+		st, sCalls);
+	check(st == B_OK && sCalls == 5 && !ms.head[0].asleep && ms.head[0].live && ms.head[1].live
+		&& memcmp(&ms.head[0].mode, &nat, sizeof(nat)) == 0, what);
+	sCalls = 0;
+	st = rdcn_ms_hotplug(&ms, 0, false, false, false);
+	if (st == B_OK)
+		st = rdcn_ms_hotplug(&ms, 0, true, true, true);
+	snprintf(what, sizeof(what), "head 0 sink gone and back, head 1 live: %d after %u steps, relit,"
+		" head 1 left lit", st, sCalls);
+	check(st == B_OK && sCalls == 5 && ms.head[0].live && !ms.head[0].gone && ms.head[1].live, what);
+	/* the node off: the p32a-2 behaviour, the head-0 SET runs (V F C Y P) */
+	ms.node1 = false;
+	sCalls = 0;
+	check(rdcn_ms_set(&ms, 0, &ks, l, sn, s50) == B_OK && sCalls == 5,
+		"SET head 0 1080p50, head 1 live, node off: runs as before P3.3a");
+	/* head 1 through DPMS (its node's VESA_SET_DPMS_MODE): off, then on at its mode */
+	check(rdcn_ms_dpms(&ms, 1, DCN_DPMS_OFF, 0) == B_OK && ms.head[1].asleep
+		&& rdcn_ms_dpms(&ms, 1, DCN_DPMS_ON, 0) == B_OK && !ms.head[1].asleep && ms.head[1].live
+		&& memcmp(&ms.head[1].mode, p1080, sizeof(*p1080)) == 0,
+		"head 1 DPMS off and on: asleep, then lit at its mode");
+}
+
 /* Screen preferences' get_refresh_rate (to 0.1 Hz) and an absolute value, without libm */
 static double
 scr_rate(const display_mode* d)
@@ -830,7 +1051,7 @@ accel_cases(const char* dir)
 	memcpy(l, all, sizeof(l));
 	m = n;
 	ms_samsung(&ms, &nat, 3);
-	status_t st = rdcn_ms_list(&ms, l, &m, RDCN_LIST_MAX);
+	status_t st = rdcn_ms_list(&ms, 0, l, &m, RDCN_LIST_MAX);
 	snprintf(what, sizeof(what), "list under the 9a lock: %u modes, [0] %ux%u@%u, [1] %ux%u@%u,"
 		" DC validated %u", m, l[0].hdisplay, l[0].vdisplay, rdcn_hz(&l[0]), l[1].hdisplay,
 		l[1].vdisplay, rdcn_hz(&l[1]), sCalls);
@@ -840,7 +1061,7 @@ accel_cases(const char* dir)
 	memcpy(l, all, sizeof(l));
 	m = n;
 	ms_samsung(&ms, &nat, 3 | RDCN_REAL_HEAD0_ANY);
-	st = rdcn_ms_list(&ms, l, &m, RDCN_LIST_MAX);
+	st = rdcn_ms_list(&ms, 0, l, &m, RDCN_LIST_MAX);
 	check(st == B_OK && m == 17 && memcmp(&l[0], &nat, sizeof(nat)) == 0 && l[1].hdisplay == 640
 		&& l[16].hdisplay == 1920 && rdcn_hz(&l[16]) == 50 && sCalls == 16,
 		"list, lock lifted: 17, native first, 16 validated");
@@ -858,7 +1079,7 @@ accel_cases(const char* dir)
 	for (uint32 i = 0; i < n; i++) {
 		bool nm = memcmp(&all[i], &nat, sizeof(nat)) == 0;
 		ms_samsung(&ms, &nat, 3 | RDCN_REAL_HEAD0_ANY);
-		ran += rdcn_ms_set(&ms, &k, all, n, &all[i]) == B_OK && sCalls == (nm ? 1u : 5u)
+		ran += rdcn_ms_set(&ms, 0, &k, all, n, &all[i]) == B_OK && sCalls == (nm ? 1u : 5u)
 			&& memcmp(&ms.head[0].mode, &all[i], sizeof(nat)) == 0
 			&& ms.head[0].surf.carve_offset == 0 && ms.head[0].surf.width == all[i].hdisplay
 			&& !ms.head[0].stuck;
@@ -907,16 +1128,16 @@ accel_cases(const char* dir)
 	memcpy(l, all, sizeof(l));
 	m = n;
 	ms.head[0].stuck = true;
-	check(rdcn_ms_list(&ms, l, &m, RDCN_LIST_MAX) == B_OK && m == 1, "list, head 0 stuck: native only");
+	check(rdcn_ms_list(&ms, 0, l, &m, RDCN_LIST_MAX) == B_OK && m == 1, "list, head 0 stuck: native only");
 	ms.busy = 1;
 	m = n;
-	check(rdcn_ms_list(&ms, l, &m, RDCN_LIST_MAX) == B_BUSY && m == n, "list, machine busy: B_BUSY");
+	check(rdcn_ms_list(&ms, 0, l, &m, RDCN_LIST_MAX) == B_BUSY && m == n, "list, machine busy: B_BUSY");
 	/* native missing from a full list: inserted at 0, the last entry dropped */
 	for (uint32 i = 0; i < RDCN_LIST_MAX; i++)
 		l[i] = all[0];
 	m = RDCN_LIST_MAX;
 	ms_samsung(&ms, &nat, 3 | RDCN_REAL_HEAD0_ANY);
-	check(rdcn_ms_list(&ms, l, &m, RDCN_LIST_MAX) == B_OK && m == RDCN_LIST_MAX
+	check(rdcn_ms_list(&ms, 0, l, &m, RDCN_LIST_MAX) == B_OK && m == RDCN_LIST_MAX
 		&& memcmp(&l[0], &nat, sizeof(nat)) == 0 && l[1].hdisplay == 640,
 		"list without native (full): native inserted first");
 	/* the default policy (no modes line, P2b.10) is edid: all 17 */
@@ -926,7 +1147,7 @@ accel_cases(const char* dir)
 	/* modes native: one mode */
 	m = rdcn_edid_list(e, len, RDCN_LIST_NATIVE, &k, l, RDCN_LIST_MAX);
 	ms_samsung(&ms, &nat, 3);
-	check(rdcn_ms_list(&ms, l, &m, RDCN_LIST_MAX) == B_OK && m == 1
+	check(rdcn_ms_list(&ms, 0, l, &m, RDCN_LIST_MAX) == B_OK && m == 1
 		&& memcmp(&l[0], &nat, sizeof(nat)) == 0, "list, modes native: 1");
 	/* SET (9a LIST-MATCH) against the 9a list (1080p60 native, 1080p50); 1080p30 (VIC 34) is
 	 * unlisted -> B_BAD_VALUE, no step, not stuck; without a list (n 0) the range still refuses
@@ -935,40 +1156,40 @@ accel_cases(const char* dir)
 	uint32 n9 = n;
 	memcpy(l9, all, sizeof(l9));
 	ms_samsung(&ms, &nat, 3);
-	rdcn_ms_list(&ms, l9, &n9, RDCN_LIST_MAX);
+	rdcn_ms_list(&ms, 0, l9, &n9, RDCN_LIST_MAX);
 	const dcn_mode* p30 = rdcn_vic(34);
 	ms_samsung(&ms, &nat, 3);
 	check(n9 == 2 && p30 != NULL && rdcn_hz(p30) == 30
-		&& rdcn_ms_set(&ms, &k, l9, n9, p30) == B_BAD_VALUE && sCalls == 0 && !ms.head[0].stuck,
+		&& rdcn_ms_set(&ms, 0, &k, l9, n9, p30) == B_BAD_VALUE && sCalls == 0 && !ms.head[0].stuck,
 		"SET 1080p30: unlisted, B_BAD_VALUE, no step");
 	ms.real |= RDCN_REAL_HEAD0_ANY;
-	check(rdcn_ms_set(&ms, &k, all, n, p30) == B_BAD_VALUE
-		&& rdcn_ms_set(&ms, &k, NULL, 0, p30) == B_BAD_VALUE && sCalls == 0,
+	check(rdcn_ms_set(&ms, 0, &k, all, n, p30) == B_BAD_VALUE
+		&& rdcn_ms_set(&ms, 0, &k, NULL, 0, p30) == B_BAD_VALUE && sCalls == 0,
 		"SET 1080p30, lock lifted: unlisted in all 17, and outside the range without a list");
 	ms.real = 3;
 	const dcn_mode* p50 = &l9[1];
-	st = rdcn_ms_set(&ms, &k, l9, n9, p50);
+	st = rdcn_ms_set(&ms, 0, &k, l9, n9, p50);
 	uint32 c1 = sCalls;
-	status_t st2 = rdcn_ms_set(&ms, &k, l9, n9, p50);
+	status_t st2 = rdcn_ms_set(&ms, 0, &k, l9, n9, p50);
 	snprintf(what, sizeof(what), "SET 1080p50: %d after %u steps; again: %d after %u (validate only)",
 		st, c1, st2, sCalls - c1);
 	check(rdcn_hz(p50) == 50 && st == B_OK && c1 == 5 && st2 == B_OK && sCalls - c1 == 1
 		&& memcmp(&ms.head[0].mode, p50, sizeof(*p50)) == 0, what);
 	/* listed 60 back from 50: runs, the head on the listed entry */
 	c1 = sCalls;
-	check(rdcn_ms_set(&ms, &k, l9, n9, &nat) == B_OK && sCalls - c1 == 5
+	check(rdcn_ms_set(&ms, 0, &k, l9, n9, &nat) == B_OK && sCalls - c1 == 5
 		&& memcmp(&ms.head[0].mode, &nat, sizeof(nat)) == 0, "SET listed 1080p60 after 50: runs");
 	/* a clock 0.5 % off the listed 1080p50 matches; the listed entry runs, not the request;
 	 * 0.7 % off is unlisted */
 	dcn_mode off = *p50;
 	off.clock_khz = 148500 + 742;
 	ms_samsung(&ms, &nat, 3);
-	st = rdcn_ms_set(&ms, &k, l9, n9, &off);
+	st = rdcn_ms_set(&ms, 0, &k, l9, n9, &off);
 	check(st == B_OK && sCalls == 5 && memcmp(&ms.head[0].mode, p50, sizeof(*p50)) == 0,
 		"SET 1080p50 at 149242 kHz (+0.5 %): runs the listed 148500 kHz entry");
 	off.clock_khz = 148500 + 1040;
 	ms_samsung(&ms, &nat, 3);
-	check(rdcn_ms_set(&ms, &k, l9, n9, &off) == B_BAD_VALUE && sCalls == 0,
+	check(rdcn_ms_set(&ms, 0, &k, l9, n9, &off) == B_BAD_VALUE && sCalls == 0,
 		"SET 1080p50 at +0.7 %: unlisted, B_BAD_VALUE, no step");
 	/* A1's Screen GTF modes (55 and 57 Hz): in the range (they ran on 0.1.0-13), unlisted now ->
 	 * B_BAD_VALUE, no step, head 0 not stuck and still on its mode */
@@ -978,7 +1199,7 @@ accel_cases(const char* dir)
 	};
 	for (int i = 0; i < 2; i++) {
 		ms_samsung(&ms, &nat, 3);
-		st = rdcn_ms_set(&ms, &k, l9, n9, &kGtf[i]);
+		st = rdcn_ms_set(&ms, 0, &k, l9, n9, &kGtf[i]);
 		snprintf(what, sizeof(what), "SET GTF %ux%u@%u.%03u %u kHz total %ux%u: in range %d, %d"
 			" after %u steps, stuck %d", kGtf[i].hdisplay, kGtf[i].vdisplay, rdcn_mhz(&kGtf[i]) / 1000,
 			rdcn_mhz(&kGtf[i]) % 1000, kGtf[i].clock_khz, kGtf[i].htotal, kGtf[i].vtotal,
@@ -1025,7 +1246,7 @@ accel_cases(const char* dir)
 		g.htotal += 16;
 		g.clock_khz = (uint32)((uint64)g.htotal * g.vtotal * 60300 / 1000000);
 		ms_samsung(&ms, &nat, 3 | RDCN_REAL_HEAD0_ANY);
-		check(g.hdisplay == 640 && rdcn_ms_set(&ms, &k, all, n, &g) == B_BAD_VALUE && sCalls == 0,
+		check(g.hdisplay == 640 && rdcn_ms_set(&ms, 0, &k, all, n, &g) == B_BAD_VALUE && sCalls == 0,
 			"kernel SET of a 640x480 GTF timing: B_BAD_VALUE (list-match strict)");
 	}
 	/*
@@ -1097,7 +1318,7 @@ accel_cases(const char* dir)
 	}
 	ms_samsung(&ms, &nat, 3);
 	check(rdcn_hz(&all[9]) == 60 && all[9].hdisplay == 1280
-		&& rdcn_ms_set(&ms, &k, all, n, &all[9]) == B_NOT_ALLOWED && !ms.head[0].stuck,
+		&& rdcn_ms_set(&ms, 0, &k, all, n, &all[9]) == B_NOT_ALLOWED && !ms.head[0].stuck,
 		"SET 1280x720@60 (listed in all 17) under the 9a lock: B_NOT_ALLOWED, not stuck");
 	/* 9a pixel-clock limits from the list: 50..60 Hz at every totals Screen sends (2200x1125 60,
 	 * 2640x1125 50, 2560x1115 GTF 55), lo < hi; one listed rate widened; unlisted size refused */
@@ -3861,6 +4082,320 @@ gpu3d_scan_cases(void)
 	check(bad == 0 && ok, what);
 }
 
+/*
+ * P3.2b: the dry plan-detect of each HDMI link, head 1 dark and lit (0.4.0~p32a-2, one boot each,
+ * tests/fixtures/p32b-detect-*.txt): every write inside GATE_DDC; the classifier refuses a write
+ * outside it (OTG, HPD, DIG, another DIO_MEM_PWR_CTRL bit)
+ */
+static void
+detect_plan_cases(const char* dir)
+{
+	static const char* const kPlan[] = { "p32b-detect-dark-link0.txt", "p32b-detect-dark-link1.txt",
+		"p32b-detect-lit-link0.txt", "p32b-detect-lit-link1.txt" };
+	char what[200], path[512], line[256];
+	for (size_t i = 0; i < sizeof(kPlan) / sizeof(kPlan[0]); i++) {
+		uint32 n = 0, out = 0;
+		snprintf(path, sizeof(path), "%s/%s", dir, kPlan[i]);
+		FILE* f = fopen(path, "r");
+		while (f != NULL && fgets(line, sizeof(line), f) != NULL) {
+			unsigned seq, b, v, o;
+			if (sscanf(line, "%u g6 R 0x%x new 0x%x old 0x%x", &seq, &b, &v, &o) == 4) {
+				n++;
+				out += !rdcn_ddc_allowed(b / 4, v);
+			}
+		}
+		if (f != NULL)
+			fclose(f);
+		snprintf(what, sizeof(what), "replay %s through GATE_DDC: %u writes, %u outside", kPlan[i], n,
+			out);
+		check(n == 11 && out == 0, what);
+	}
+	check(!rdcn_ddc_allowed(0x14004 / 4, 0) && !rdcn_ddc_allowed(0x14f70 / 4, 0)
+		&& !rdcn_ddc_allowed(0x1552c / 4, 0) && !rdcn_ddc_allowed(0x14e78 / 4, 3)
+		&& !rdcn_ddc_allowed(0x14de0 / 4, 0) && !rdcn_ddc_allowed(0x1763c / 4, 0)
+		&& rdcn_ddc_allowed(0x14ddc / 4, 0) && rdcn_ddc_allowed(0x14e78 / 4, 1),
+		"GATE_DDC refuses OTG0, HPD, DIG0 FE, DIO_MEM_PWR_CTRL bit 1 and the range edges");
+}
+
+/*
+ * P3.1b the poweroff scope (head 0 DPMS off: khz 0, neither frontend nor reprogram), frozen from
+ * the dry plans of 0.4.0~p31a-1 (tests/fixtures/p3-dpms-*-plan.txt): each plan in its scope,
+ * classified as counted. The head-0 ON with head 1 lit at its timing refuses DC's 7 timing-sync
+ * writes to head 1 (so the machine refuses a head-0 off while head 1 is live). Mutations of the
+ * head-0 off with head 1 lit: another pipe, an on form, a lower SMU bound, head 1 outside its budget
+ */
+static void
+poweroff_cases(const char* dir)
+{
+	static struct gm_replay r, lit;
+	char what[400];
+	static const struct { const char* name; struct gm_scope s; uint32 n, regs, open, same, trig,
+		bud, shared, smu, ref, cmds; } kPlan[] = {
+		{ "p3-dpms-head0-off-plan.txt", { 0, { 0, 1 }, 0, 0 }, 98, 83, 44, 0, 0, 0, 46, 3, 0, 4 },
+		{ "p3-dpms-head0-on-plan.txt", { 0, { 0, 1 }, 148500, 0, false, true }, 394, 215, 252, 0, 1, 0,
+			112, 21, 0, 7 },
+		{ "p3-dpms-head0-off-lit-plan.txt", { 0, { 0, 1 }, 0, 148500 }, 186, 163, 44, 67, 4, 9, 54, 3,
+			0, 4 },
+		{ "p3-dpms-head0-on-lit-plan.txt", { 0, { 0, 1 }, 148500, 148500, false, true }, 496, 292, 253,
+			77, 5, 0, 140, 6, 7, 7 },
+		{ "p3-dpms-head1-off-plan.txt", { 1, { 0, 1 }, 0, 148500 }, 186, 163, 44, 68, 4, 8, 54, 3, 0, 4 },
+		{ "p3-dpms-head1-on-plan.txt", { 1, { 0, 1 }, 74250, 148500 }, 483, 287, 250, 69, 5, 8, 140, 3,
+			0, 7 },
+	};
+	for (size_t i = 0; i < sizeof(kPlan) / sizeof(kPlan[0]); i++) {
+		uint32 bad, n, writes = 0;
+		printf("     %s, refusals:\n", kPlan[i].name);
+		uint32 ref = replay(dir, kPlan[i].name, &kPlan[i].s, true, i == 2 ? &lit : &r, &bad, &n);
+		const struct gm_replay* q = i == 2 ? &lit : &r;
+		for (int c = 0; c < GM_COUNT; c++)
+			writes += q->count[c];
+		snprintf(what, sizeof(what), "replay %s (head %d, %u kHz, other %u kHz%s): %u writes, %u"
+			" registers; open %u, same %u, trigger %u, budget %u, shared %u, SMU %u, DMUB %u, refused"
+			" %u; DMUB commands %u, refused %u", kPlan[i].name, kPlan[i].s.head, kPlan[i].s.khz,
+			kPlan[i].s.other_khz, kPlan[i].s.reprogram ? ", reprogram" : "", writes, q->n,
+			q->count[GM_OPEN], q->count[GM_SAME], q->count[GM_TRIGGER], q->count[GM_BUDGET],
+			q->count[GM_SHARED], q->count[GM_SMU], q->count[GM_DMUB], ref, n, bad);
+		check(ref == kPlan[i].ref && bad == 0 && writes == kPlan[i].n && q->n == kPlan[i].regs
+			&& q->count[GM_OPEN] == kPlan[i].open && q->count[GM_SAME] == kPlan[i].same
+			&& q->count[GM_TRIGGER] == kPlan[i].trig && q->count[GM_BUDGET] == kPlan[i].bud
+			&& q->count[GM_SHARED] == kPlan[i].shared && q->count[GM_SMU] == kPlan[i].smu
+			&& q->count[GM_DMUB] == n + 1 && n == kPlan[i].cmds, what);	/* + the GPINT notify */
+	}
+	/* the head-0 off with head 1 lit: its own instances open, head 1 inside its budget only */
+	const struct gm_scope* po = &kPlan[2].s;
+	static const struct { uint32 b, v; int want; const char* what; } kReg[] = {
+		{ 0x14004, 0x00010300, GM_OPEN, "OTG0_OTG_CONTROL off (own)" },
+		{ 0x174b4, 0x00000000, GM_OPEN, "UNIPHYA_LINK_CNTL (own link)" },
+		{ 0x14328, 0x00000001, GM_TRIGGER, "OTG1 lock (recorded)" },
+		{ 0x0ef90, 0x0d092492, GM_BUDGET, "HUBPREQ1 DLG (another budget)" },
+		{ 0x14404, 0x00000001, GM_REFUSED, "OTG2_OTG_CONTROL on (another pipe)" },
+		{ 0x0f1ac, 0x000f0020, GM_REFUSED, "HUBP2_DCHUBP_CNTL unblank (another pipe)" },
+		{ 0x14204, 0x00000000, GM_REFUSED, "OTG1_OTG_CONTROL off (head 1)" },
+		{ 0x141a8, 0x00000a4f, GM_REFUSED, "OTG1_OTG_H_TOTAL (head 1 timing)" },
+		{ 0x141e4, 0x00010014, GM_REFUSED, "OTG1 TRIGA (the ON's timing sync)" },
+		{ 0x0ee3c, 0x000f0013, GM_REFUSED, "HUBP1_DCHUBP_CNTL blank (head 1)" },
+		{ 0x1552c + 0x400, 0x00000000, GM_REFUSED, "DIG1_DIG_FE_CNTL (link 1)" },
+		{ 0x174b4 + 0x8, 0x00000000, GM_REFUSED, "UNIPHYB_LINK_CNTL (link 1)" },
+		{ 0x00404, 0x00000001, GM_REFUSED, "PHYPLL1_PIXCLK_RESYNC_CNTL (PLL 1)" },
+	};
+	for (size_t i = 0; i < sizeof(kReg) / sizeof(kReg[0]); i++) {
+		snprintf(what, sizeof(what), "poweroff scope, head 1 lit [0x%05x] <- 0x%08x (%s): %s",
+			kReg[i].b, kReg[i].v, kReg[i].what, gm_class_name[kReg[i].want]);
+		check(mutate(&lit, po, kReg[i].b, kReg[i].v) == kReg[i].want, what);
+	}
+	/* SMU: head 1's pixel clock bounds dispclk, dppclk, dcfclk and deep sleep (recorded: 0x08 = 11) */
+	static const struct { uint32 msg, param; bool ok; } kSmu[] = {
+		{ 0x08, 11, true }, { 0x08, 10, false }, { 0x04, 149, true }, { 0x04, 148, false },
+		{ 0x06, 100, false }, { 0x07, 200, true }, { 0x07, 199, false },
+	};
+	for (size_t i = 0; i < sizeof(kSmu) / sizeof(kSmu[0]); i++) {
+		snprintf(what, sizeof(what), "poweroff scope, head 1 lit at 148.5 MHz: SMU 0x%02x = %u MHz: %s",
+			kSmu[i].msg, kSmu[i].param, kSmu[i].ok ? "allowed" : "REFUSED");
+		check(gm_smu_ok(kSmu[i].msg, kSmu[i].param, po->other_khz) == kSmu[i].ok, what);
+	}
+	/* DMUB: link 0's off forms only (recorded), no on form, nothing of link 1, clocks bounded */
+	static const struct { uint32 c[5]; bool ok; const char* what; } kCmd[] = {
+		{ { 60u << 24 | 1 << 8 | 128, 0x00020000, 0, 0xf60c0001 }, true,
+			"TRANSMITTER disable UNIPHYA (recorded)" },
+		{ { 16u << 24 | 2 << 8 | 128, 0, 0x010f0014, 0xff }, true, "SET_PIXEL_CLOCK off PLL0 (recorded)" },
+		{ { 73, 0x0002533c, 0x000247a3, 0x00030d40, 0x000029b1 }, true, "NOTIFY_CLOCKS (recorded)" },
+		{ { 16u << 24 | 2 << 8 | 128, 0x0016a8c8, 0x00021e14, 0, 0 }, false,
+			"SET_PIXEL_CLOCK on PLL0 (an on form)" },
+		{ { 12u << 24 | 128, 0x04020f00, 0x00003a02, 0 }, false, "STREAM_SETUP DIG0 (an on form)" },
+		{ { 60u << 24 | 1 << 8 | 128, 0x04020100, 0x00003a02, 0xf6000001 }, false,
+			"TRANSMITTER enable UNIPHYA (an on form)" },
+		{ { 60u << 24 | 1 << 8 | 128, 0x00020001, 0, 0xf60c0002 }, false,
+			"TRANSMITTER disable UNIPHYB (head 1's)" },
+		{ { 16u << 24 | 2 << 8 | 128, 0, 0x010f0015, 0xff }, false, "SET_PIXEL_CLOCK off PLL1 (head 1's)" },
+		{ { 73, 0x000186a0, 0x000247a3, 0x00030d40, 0x000029b1 }, false,
+			"NOTIFY_CLOCKS dispclk 100 MHz (under head 1's)" },
+	};
+	for (size_t i = 0; i < sizeof(kCmd) / sizeof(kCmd[0]); i++) {
+		snprintf(what, sizeof(what), "poweroff scope, head 1 lit: DMUB %08x %08x %08x %08x (%s): %s",
+			kCmd[i].c[0], kCmd[i].c[1], kCmd[i].c[2], kCmd[i].c[3], kCmd[i].what,
+			kCmd[i].ok ? "allowed" : "REFUSED");
+		check(gm_dmub_ok(po, kCmd[i].c) == kCmd[i].ok, what);
+	}
+	/*
+	 * P3.1d: the real head-0 off of 0.4.0~p31b-1 (head 1 dark) refused exactly SMU 0x12 = 7
+	 * (SetDisplayIdleOptimizations: no display left), which its dry plan did not record; without
+	 * that message (the backend's update_clocks hook, dc_backend.c w_clocks) it replays clean,
+	 * the later SMU 0x07 = 1, DPPCLK_DTO_CTRL x4, NOTIFY_CLOCKS and GPINT notify included
+	 */
+	const struct gm_scope* dark = &kPlan[0].s;
+	uint32 bad, n, ref = replay(dir, "p3-dpms-head0-off-p31d-real.txt", dark, true, &r, &bad, &n);
+	snprintf(what, sizeof(what), "replay p3-dpms-head0-off-p31d-real.txt (the P3.1d failure): %u"
+		" refused (want 1: SMU 0x12 = 7), SMU %u, DMUB commands %u, refused %u", ref,
+		r.count[GM_SMU], n, bad);
+	check(ref == 1 && r.count[GM_SMU] == 5 && n == 4 && bad == 0, what);
+	sSkipLo = 851;	/* C2PMSG_91, _83 = 7, _67 = 0x12 (853 is the host's put-back, not recorded) */
+	sSkipHi = 854;
+	ref = replay(dir, "p3-dpms-head0-off-p31d-real.txt", dark, true, &r, &bad, &n);
+	sSkipLo = 1;
+	sSkipHi = 0;
+	snprintf(what, sizeof(what), "replay the P3.1d failure without the 0x12 message (the fix):"
+		" %u refused, SMU %u, DMUB commands %u, refused %u", ref, r.count[GM_SMU], n, bad);
+	check(ref == 0 && r.count[GM_SMU] == 3 && n == 4 && bad == 0, what);
+	/* the gate's 0x12 rule after the dry plan: 0 only (idle optimisations off); 7 aborts */
+	replay(dir, kPlan[0].name, dark, false, &r, &bad, &n);
+	static const struct { uint32 param; int want; } kIdle[] = { { 7, GM_REFUSED }, { 0, GM_SMU } };
+	for (size_t i = 0; i < sizeof(kIdle) / sizeof(kIdle[0]); i++) {
+		static struct gm_replay q;
+		q = r;
+		gm_replay_write(&q, dark, 0x58a4c / 4, kIdle[i].param, 0);
+		int c = gm_replay_write(&q, dark, 0x58a0c / 4, 0x12, 0x06);
+		snprintf(what, sizeof(what), "poweroff scope, head 1 dark: SMU 0x12 = %u after the dry plan:"
+			" %s", kIdle[i].param, gm_class_name[kIdle[i].want]);
+		check(c == kIdle[i].want, what);
+	}
+}
+
+/*
+ * Head 0 on link 1 (its monitor on the second HDMI port), head 1 none or on link 0: the scopes
+ * follow the link. shortcut: rules only, no recorded head-0 plan on link 1 to replay; add one
+ * (plan-dpms 0 off|on on that wiring) to the poweroff cases once recorded
+ */
+static void
+swapped_link_cases(void)
+{
+	static const struct { uint32 b; bool link1; const char* what; } kReg[] = {
+		{ 0x1592c, true, "DIG1_DIG_FE_CNTL" }, { 0x1552c, false, "DIG0_DIG_FE_CNTL" },
+		{ 0x174bc, true, "UNIPHYB_LINK_CNTL" }, { 0x174b4, false, "UNIPHYA_LINK_CNTL" },
+		{ 0x00404, true, "PHYPLL1_PIXCLK_RESYNC_CNTL" }, { 0x00400, false, "PHYPLL0_PIXCLK_RESYNC_CNTL" },
+	};
+	static const struct { uint32 c[4]; bool link1, on; const char* what; } kCmd[] = {
+		{ { 60u << 24 | 1 << 8 | 128, 0x00020001, 0, 0xf60c0002 }, true, false, "TRANSMITTER disable UNIPHYB" },
+		{ { 60u << 24 | 1 << 8 | 128, 0x00020000, 0, 0xf60c0001 }, false, false, "TRANSMITTER disable UNIPHYA" },
+		{ { 16u << 24 | 2 << 8 | 128, 0, 0x010f0015, 0xff }, true, false, "SET_PIXEL_CLOCK off PLL1" },
+		{ { 16u << 24 | 2 << 8 | 128, 0, 0x010f0014, 0xff }, false, false, "SET_PIXEL_CLOCK off PLL0" },
+		{ { 60u << 24 | 1 << 8 | 128, 0x04020101, 14850, 0xf6000002 }, true, true, "TRANSMITTER enable UNIPHYB" },
+		{ { 60u << 24 | 1 << 8 | 128, 0x04020100, 14850, 0xf6000001 }, false, true, "TRANSMITTER enable UNIPHYA" },
+		{ { 16u << 24 | 2 << 8 | 128, 1485000, 0x00021e15, 0 }, true, true, "SET_PIXEL_CLOCK on PLL1, OTG0" },
+		{ { 16u << 24 | 2 << 8 | 128, 1485000, 0x00021e14, 0 }, false, true, "SET_PIXEL_CLOCK on PLL0, OTG0" },
+		{ { 12u << 24 | 128, 0x04020f01, 14850, 0 }, true, true, "STREAM_SETUP DIG1" },
+		{ { 12u << 24 | 128, 0x04020f00, 14850, 0 }, false, true, "STREAM_SETUP DIG0" },
+	};
+	char what[200];
+	for (int two = 0; two < 2; two++) {
+		const struct gm_scope off = { 0, { 1, two ? 0 : ~0u }, 0, two ? 74250 : 0 };
+		const struct gm_scope on = { 0, { 1, two ? 0 : ~0u }, 148500, two ? 74250 : 0, false, true };
+		const struct gm_scope h1 = { 1, { 1, 0 }, 0, 148500 };
+		for (size_t i = 0; i < sizeof(kReg) / sizeof(kReg[0]); i++) {
+			int want = kReg[i].link1 ? GM_OPEN : GM_REFUSED;
+			snprintf(what, sizeof(what), "head 0 on link 1, head 1 %s, off and on: %s %s",
+				two ? "on link 0" : "none", kReg[i].what, gm_class_name[want]);
+			check(gm_reg_class(&off, kReg[i].b / 4, 1, 0, 0) == want
+				&& gm_reg_class(&on, kReg[i].b / 4, 1, 0, 0) == want
+				&& (!two || gm_reg_class(&h1, kReg[i].b / 4, 1, 0, 0)
+					== (kReg[i].link1 ? GM_REFUSED : GM_OPEN)), what);
+		}
+		for (size_t i = 0; i < sizeof(kCmd) / sizeof(kCmd[0]); i++) {
+			snprintf(what, sizeof(what), "head 0 on link 1, head 1 %s: DMUB %s %s", two ? "on link 0"
+				: "none", kCmd[i].what, kCmd[i].link1 ? "allowed" : "REFUSED");
+			check(gm_dmub_ok(&on, kCmd[i].c) == kCmd[i].link1
+				&& gm_dmub_ok(&off, kCmd[i].c) == (kCmd[i].link1 && !kCmd[i].on)
+				&& (!two || kCmd[i].on || gm_dmub_ok(&h1, kCmd[i].c) == !kCmd[i].link1), what);
+		}
+	}
+	uint32 kind[2] = { DCN_CONN_HDMI, DCN_CONN_HDMI };
+	bool one[2] = { false, true }, both[2] = { true, true };
+	check(rdcn_head1_pick(kind, one, 2, 1) == ~0u && rdcn_head1_pick(kind, both, 2, 1) == 0,
+		"head 0 on link 1: head 1 none while link 0 is empty, link 0 once it has a sink");
+}
+
+/*
+ * P3.3c both heads live: the head-0 dry plans of 0.4.0~p33a-3 with head 1 lit at 720p60 and 1080p60
+ * (tests/fixtures/p33c-*.txt: the P2c.4 six modes, each with its stacked return to native, and DPMS
+ * off / on). Refused: only DC's timing sync of head 1 (OPP1 DPG_DIMENSIONS, OTG1 TRIGA,
+ * FORCE_COUNT_NOW, VERT_SYNC: 7 writes) when head 0 goes to head 1's timing; the backend now sets
+ * disable_timing_sync, so with those writes left out every plan is clean. Head 1's DPP DTO, which
+ * DC re-ratios when head 0 moves the global dppclk (refused before P3.3c), is budget; the stacked
+ * replay carries the forward plan's writes, so the return's DTO drop is classified as on hardware
+ */
+static void
+both_heads_cases(const char* dir)
+{
+	static struct gm_replay r;
+	char name[64], what[300];
+	static const struct { const char* m; uint32 khz; } kMode[] = { { "m1280", 74250 },
+		{ "m1024", 65000 }, { "m800", 40000 }, { "m640", 25175 }, { "m1680", 147100 },
+		{ "m720", 27000 } };
+	/* the timing-sync writes (seq) per fixture; 0: none */
+	static const struct { const char* name; uint32 lo; } kSync[] = {
+		{ "p33c-h720-m1280.txt", 1848 }, { "p33c-h1080-m1280-return.txt", 2334 },
+		{ "p33c-h1080-m1024-return.txt", 2334 }, { "p33c-h1080-m800-return.txt", 2338 },
+		{ "p33c-h1080-m640-return.txt", 2338 }, { "p33c-h1080-m1680-return.txt", 2317 },
+		{ "p33c-h1080-m720-return.txt", 2338 },
+	};
+	for (int h = 0; h < 2; h++) {
+		uint32 other = h ? 148500 : 74250;
+		const char* hn = h ? "h1080" : "h720";
+		for (size_t i = 0; i < 2 * (sizeof(kMode) / sizeof(kMode[0])) + 2; i++) {
+			size_t mi = i / 2;
+			bool dpms = mi == sizeof(kMode) / sizeof(kMode[0]), back = i & 1;
+			struct gm_scope s = { 0, { 0, 1 }, dpms && !back ? 0 : back ? 148500 : kMode[mi].khz, other,
+				false, !dpms || back };
+			if (dpms)
+				snprintf(name, sizeof(name), "p33c-%s-dpms-%s.txt", hn, back ? "on" : "off");
+			else
+				snprintf(name, sizeof(name), "p33c-%s-%s%s.txt", hn, kMode[mi].m, back ? "-return" : "");
+			uint32 lo = 0;
+			for (size_t k = 0; k < sizeof(kSync) / sizeof(kSync[0]); k++)
+				if (strcmp(kSync[k].name, name) == 0)
+					lo = kSync[k].lo;
+			uint32 bad, n, ref = replay(dir, name, &s, true, &r, &bad, &n), bud = r.count[GM_BUDGET];
+			sSkipLo = lo != 0 ? lo : 1;
+			sSkipHi = lo != 0 ? lo + 6 : 0;
+			uint32 bad2, n2, ref2 = replay(dir, name, &s, false, &r, &bad2, &n2);
+			sSkipLo = 1;
+			sSkipHi = 0;
+			snprintf(what, sizeof(what), "replay %s (head 0, %u kHz, other %u kHz): refused %u (want %u:"
+				" the timing sync), budget %u, DMUB commands %u refused %u; without the sync: refused %u",
+				name, s.khz, other, ref, lo ? 7 : 0, bud, n, bad, ref2);
+			check(ref == (lo ? 7u : 0u) && bad == 0 && bad2 == 0 && n > 0 && ref2 == 0, what);
+			if (back || dpms)
+				continue;
+			/* the return on top of the forward plan's writes (the real sequence) */
+			replay(dir, name, &s, false, &r, &bad, &n);
+			snprintf(name + strlen(name) - 4, sizeof(name) - strlen(name) + 4, "-return.txt");
+			struct gm_scope b = s;
+			b.khz = 148500;
+			sStack = true;
+			ref = replay(dir, name, &b, false, &r, &bad, &n);
+			bud = r.count[GM_BUDGET];
+			snprintf(what, sizeof(what), "stacked %s after the forward plan: refused %u (want %u),"
+				" budget %u", name, ref, h ? 7 : 0, bud);
+			check(ref == (h ? 7u : 0u) && bad == 0, what);
+		}
+	}
+	/* the DTO rule, after the 1024x768 plan under head 1 at 720p (head 1's DTO 0xbf, SetDppclk 100 MHz) */
+	const struct gm_scope s = { 0, { 0, 1 }, 65000, 74250, false, true };
+	uint32 bad, n;
+	replay(dir, "p33c-h720-m1024.txt", &s, false, &r, &bad, &n);
+	static const struct { uint32 b, v; int want; const char* what; } kDto[] = {
+		{ 0x00568, 0x00ff00c0, GM_BUDGET, "head 1's DTO raised" },
+		{ 0x00568, 0x00ff00be, GM_BUDGET, "dropped to 74.5 MHz at 100 MHz (over 74.25)" },
+		{ 0x00568, 0x00ff00bd, GM_REFUSED, "dropped to 74.1 MHz (under head 1's clock)" },
+		{ 0x00568, 0x00fe00c0, GM_REFUSED, "modulo 0xfe" },
+		{ 0x0056c, 0x00ff00c0, GM_REFUSED, "DPPCLK2 (another pipe)" },
+		{ 0x00564, 0x00ff0010, GM_OPEN, "DPPCLK0 (head 0's own)" },
+	};
+	for (size_t i = 0; i < sizeof(kDto) / sizeof(kDto[0]); i++) {
+		snprintf(what, sizeof(what), "both heads, DTO [0x%05x] <- 0x%08x (%s): %s", kDto[i].b,
+			kDto[i].v, kDto[i].what, gm_class_name[kDto[i].want]);
+		check(mutate(&r, &s, kDto[i].b, kDto[i].v) == kDto[i].want, what);
+	}
+	const struct gm_scope dark = { 0, { 0, 1 }, 65000, 0, false, true };
+	check(mutate(&r, &dark, 0x00568, 0x00ff00c0) == GM_REFUSED,
+		"both heads, DTO: head 1 dark (no pixel clock) keeps DPPCLK1 same-value only");
+	/* no SetDppclk yet in the commit: a drop is refused, a raise allowed */
+	static struct gm_replay z;
+	memset(&z, 0, sizeof(z));
+	check(gm_replay_write(&z, &s, 0x00568 / 4, 0x00ff0080, 0x00ff00bf) == GM_REFUSED
+		&& gm_replay_write(&z, &s, 0x00568 / 4, 0x00ff00bf, 0x00ff0080) == GM_BUDGET,
+		"both heads, DTO before any SetDppclk: drop REFUSED, raise budget");
+}
+
 int
 main(int argc, char** argv)
 {
@@ -3897,10 +4432,16 @@ main(int argc, char** argv)
 		&& k.tmds_khz == 0, "bad CTA checksum: base block only, list capped at max");
 	pattern_cases();
 	gate_cases(dir);
+	poweroff_cases(dir);
+	swapped_link_cases();
+	both_heads_cases(dir);
+	detect_plan_cases(dir);
 	scanout_cases();
 	rate_cases();
 	check(rdcn_ms_selftest(say), "modeset machine and slots");
 	accel_cases(dir);
+	hotplug_cases(dir);
+	head1_cases(dir);
 	gop_cases();
 	cursor_cases(dir);
 	cursor_plan_cases(dir);

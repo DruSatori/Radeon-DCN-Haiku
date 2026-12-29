@@ -104,6 +104,35 @@
  * poller runs); dev commands cursor shape <16|32|64|128>, alpha, cross, at
  * <x> <y> (unclamped), hide, flip <s>, cursor-test <hz> <s> (the latency
  * histogram).
+ * P3.1a (docs/AMDGPU-P3-PLAN.md 2.1): DPMS through the machine (rdcn_ms_dpms):
+ * VESA_GET_DPMS_MODE / VESA_SET_DPMS_MODE on the graphics node (head 0) and the
+ * shared tail, behind the setting dpms (default false: no capabilities, the
+ * accelerant offers no DPMS hook); dev commands dpms <head> on|standby|suspend|off
+ * [<s>] (head 0 off needs <s>: the auto-ON dead-man) and plan-dpms <head> off|on
+ * (GATE_PLAN, the head-0 off classified in the poweroff scope); fail_at
+ * dpms-off|dpms-on. P3.1b: the poweroff scope frozen from the dry plans
+ * (tests/fixtures/p3-dpms-*-plan.txt), a real head-0 off allowed (RDCN_REAL_HEAD0_OFF), with head
+ * 1 live too since P3.3c (DC's timing sync off).
+ * P3.2a (docs/AMDGPU-P3-PLAN.md 2.2): behind the setting hotplug (default false: no thread), an HPD
+ * poller on the HDMI/DVI links (hpd_poll_ms, 3 equal samples), a due change rescanned (detect under
+ * GATE_DDC, EDID hash) and handed to rdcn_ms_hotplug (decision 6), the head-0 list, the tail and
+ * RDCN_GET_HOTPLUG_SEM's semaphore updated; a drop while the head sleeps waits for its wake (R4);
+ * fail_at rescan; hotplug_links masks the polled links (bit = link, not head: for
+ * unwatched runs leave out head 0's, so 2 with head 0 on link 0, 1 with head 0 on link 1).
+ * Head 1 only on an HDMI/DVI link (R17). Dev commands hpd force <link>
+ * on|off|auto (DC's and the poller's sense read) and plan-detect <link> (GATE_PLAN, P3.2b).
+ * P3.3a (docs/AMDGPU-P3-PLAN.md 2.3, decisions 8-10, 12): setting head1_node (default false: no
+ * second node, the P3.2 behaviour) publishes graphics/<name>_1 while head 1's link has a sink (the
+ * hotplug poller's view, so hotplug true; devfs_rescan_driver from the poller thread). Its cookie
+ * routes every accelerant ioctl to head 1: its own shared info and tail, its slot as the frame
+ * buffer (filled black for an app-driven mode), its list (rdcn_ms_list head 1), SET (list-match),
+ * DPMS, a retrace semaphore of its own poller (OTG1); no hardware cursor (decision 10). With the
+ * node on, a head-0 SET other than the live mode is refused while head 1 is live (decision 12).
+ * P3.3d: a hotplug relight keeps head 1's slot (decision 21, no refill); the node stays published
+ * while a client holds it open, the head absent (tail sink 0), until the last close (decision 22).
+ * P3.4c: the last close of the head-1 node (a client's exit or its team's death) with head 1 lit
+ * by a node SET: the poller turns head 1 off as stream-off 1 does (head1_close_off); fail_at
+ * close-off.
  * After each: the write trace (refused writes per register) and the state.
  * /dev/misc/radeon_dcn_trace reads back every kept write (trace_read).
  *
@@ -164,6 +193,7 @@ _Static_assert(B_BAD_VALUE == INT32_MIN + 5 && B_TIMED_OUT == INT32_MIN + 9, "co
 area_id vm_clone_area(team_id team, const char* name, void** address, uint32 addressSpec,
 	uint32 protection, uint32 mapping, area_id sourceArea, bool kernel);
 status_t _user_get_area_info(area_id area, area_info* info);
+status_t devfs_rescan_driver(const char* driverName);	/* fs/devfs.h (private), P3.3a */
 
 EXPORT int32 api_version = B_CUR_DRIVER_API_VERSION;
 
@@ -180,14 +210,16 @@ static spinlock sReportLock = B_SPINLOCK_INITIALIZER;
 static char sReport[REPORT_SIZE];
 static size_t sReportLen;
 #define TRACE_DEVICE	DEVICE_NAME "_trace"
-static const char* sDevices[] = { DEVICE_NAME, TRACE_DEVICE, NULL, NULL, NULL };	/* [2] graphics, [3] gpu3d */
+/* [2]: graphics, then the head-1 node (P3.3a) and gpu3d, no gap (rdcn_node_slots), and the end */
+static const char* sDevices[] = { DEVICE_NAME, TRACE_DEVICE, NULL, NULL, NULL, NULL };
 #define TRACE_COOKIE	((void*)1)
-#define GFX_COOKIE	((void*)2)
+#define GFX_COOKIE	RDCN_GFX_COOKIE(0)
+#define GFX1_COOKIE	RDCN_GFX_COOKIE(1)
 /* P2a.5; settings framebuffer_accelerant true: the stock one, P2a.4 (plan 3.1 stage 1) */
 static const char* sAccelerant = RDCN_ACCELERANT_NAME;
 static uint64 sVramSize;	/* the carve-out (MMHUB FB aperture), for the device info */
 #define GUARD_AREA	DRIVER_NAME " up"	/* outlives a reload of the add-on (plan 2.1) */
-static char sGfxName[B_OS_NAME_LENGTH];
+static char sGfxName[B_OS_NAME_LENGTH], sGfx1Name[B_OS_NAME_LENGTH];
 static uint64 sFbPhys;		/* Haiku's boot frame buffer (frame_buffer_boot_info) */
 static uint32 sFbW, sFbH, sFbBpr;	/* its size and bytes per row (P2b.9b fix B) */
 static uint32 sStageSeq;
@@ -444,17 +476,32 @@ static struct bringup sBu = { BU_IDLE, B_NO_INIT, -1, STEP_COUNT - 1, bringup_st
 static area_id sSharedArea = -1, sFbArea = -1;
 static struct vesa_shared_info* sShared;
 static void* sFb;		/* the kernel mapping of the GOP surface (sFbArea) */
+/* P3.3a: the head-1 node's shared info and frame buffer (its slot), made at its first
+ * VESA_GET_PRIVATE_DATA (head1_areas), kept on head 1's state by head1_sync */
+static area_id sShared1Area = -1, sFb1Area = -1;
+static struct vesa_shared_info* sShared1;
+static bool sHead1Node;	/* setting head1_node (P3.3a, default false) */
 /* P2b.0: the modeset machine (modeset.c); its steps are below rdcn_bringup */
 static struct rdcn_ms sMs;
 static const char* const kModes[] = { "native", "edid", "standard" };
 static int sModes = RDCN_LIST_DEFAULT;	/* setting modes: the policy of the accelerant's list */
+static bool sDpms;	/* setting dpms (P3.1a, default false): the VESA DPMS ioctls and hooks */
+/* P3.2a settings: hotplug (default false: no HPD poller, the P3.1 behaviour), hpd_poll_ms (20..1000),
+ * fail_at rescan (the first rescan fails before its detect) */
+static bool sHotplug, sHpdFail;
+static bool sCloseOffFail;	/* fail_at close-off (P3.4c): the first close-off fails before its stream-off */
+static uint32 sHpdPollMs = 100;
+static uint32 sHpdLinks = 3;	/* setting hotplug_links: the links the poller acts on (bit = link) */
+/* DCN_DPMS_* -> the B_DPMS_* word */
+static const uint32 kDpmsWord[] = { B_DPMS_ON, B_DPMS_STAND_BY, B_DPMS_SUSPEND, B_DPMS_OFF };
 /*
  * P2b.9: the command lock of the head commands, RDCN_GET_MODES and RDCN_SET_MODE (their statics
  * and sMs's hold/return sequences). Not blocking: a dev hold runs up to 600 s, and app_server
  * calls SET_DISPLAY_MODE under its drawing lock, so the loser gets B_BUSY at once
  */
 static int32 sCmdLock;
-static struct rdcn_modes sModeList;	/* head 0's, built once under the lock; version 0: not yet */
+/* per head (P3.3a), each built once under the lock; version 0: not yet */
+static struct rdcn_modes sModeList[RDCN_HEADS];
 /* P2c: head 0's hardware cursor (its code is below the modeset steps) */
 enum { CUR_FAIL_NONE, CUR_FAIL_SET, CUR_FAIL_VERIFY, CUR_FAIL_MOVE, CUR_FAIL_REFUSE };
 static struct {
@@ -525,6 +572,12 @@ bringup_settings(void)
 		sBu.failAt = -1;
 		if (strncmp(f, "modeset", 7) == 0 && (*r == '\0' || strcmp(r, "-verify") == 0))
 			sMs.fail[h] = *r == '\0' ? RDCN_FAIL_COMMIT : RDCN_FAIL_VERIFY;
+		else if (strcmp(f, "dpms-off") == 0 || strcmp(f, "dpms-on") == 0)	/* P3.1a */
+			sMs.fail_dpms = f[6] == 'f' ? RDCN_FAIL_DPMS_OFF : RDCN_FAIL_DPMS_ON;
+		else if (strcmp(f, "rescan") == 0)	/* P3.2a */
+			sHpdFail = true;
+		else if (strcmp(f, "close-off") == 0)	/* P3.4c */
+			sCloseOffFail = true;
 		/* P2c 2.7: fail_at cursor, cursor-verify, cursor-move, cursor-refuse */
 		else if ((sCur.fail = strcmp(f, "cursor") == 0 ? CUR_FAIL_SET
 				: strcmp(f, "cursor-verify") == 0 ? CUR_FAIL_VERIFY
@@ -549,6 +602,24 @@ bringup_settings(void)
 			sModes = i;
 	if (get_driver_boolean_parameter(set, "native_only", false, true))
 		sModes = RDCN_LIST_NATIVE;
+	sDpms = get_driver_boolean_parameter(set, "dpms", false, true);
+	if (sDpms || sMs.fail_dpms != RDCN_FAIL_NONE)
+		report("settings: dpms %s, fail_at dpms %u (1 off, 2 on)\n", sDpms ? "true" : "false",
+			sMs.fail_dpms);
+	sHotplug = get_driver_boolean_parameter(set, "hotplug", false, true);
+	const char* hp = get_driver_parameter(set, "hpd_poll_ms", NULL, NULL);
+	if (hp != NULL) {
+		unsigned long ms = strtoul(hp, NULL, 10);
+		sHpdPollMs = ms < 20 ? 20 : ms > 1000 ? 1000 : ms;
+	}
+	const char* hl = get_driver_parameter(set, "hotplug_links", NULL, NULL);
+	if (hl != NULL)
+		sHpdLinks = strtoul(hl, NULL, 0) & 3;
+	if (sHotplug || hp != NULL || hl != NULL || sHpdFail || sCloseOffFail)
+		report("settings: hotplug %s, hpd_poll_ms %u, hotplug_links 0x%x, fail_at rescan %s,"
+			" fail_at close-off %s\n", sHotplug ? "true" : "false", sHpdPollMs, sHpdLinks,
+			sHpdFail ? "yes" : "no", sCloseOffFail ? "yes" : "no");
+	sHead1Node = get_driver_boolean_parameter(set, "head1_node", false, true);
 	if (modes != NULL || sMs.fail[0] != RDCN_FAIL_NONE || sMs.fail[1] != RDCN_FAIL_NONE)
 		report("settings: modes %s, fail_at modeset head 0 %u head 1 %u (1 commit, 2 verify)\n",
 			kModes[sModes], sMs.fail[0], sMs.fail[1]);
@@ -783,7 +854,7 @@ init_driver(void)
 	probe_connectors();
 
 	gHost.ops = (dcn_host_ops){
-		.rd32 = host_rd32,
+		.rd32 = host_dc_rd32,	/* P3.2a: hpd force overrides DC's sense read */
 		.wr32 = host_wr32,
 		.carve_alloc = host_carve_alloc,
 		.carve_free = host_carve_free,
@@ -827,10 +898,15 @@ init_driver(void)
 		gHost.pci.device, gHost.pci.function);
 	sDevices[2] = sReady ? sGfxName : NULL;
 	report("P2a graphics node /dev/%s: %s; signature %s, bring-up at the first"
-		" VESA_GET_PRIVATE_DATA; settings: fail_at %s, stop_after %s\n", sGfxName,
+		" VESA_GET_PRIVATE_DATA; settings: fail_at %s, stop_after %s, dpms %s\n", sGfxName,
 		sReady ? "published" : "NOT published (load-time checks)", sAccelerant,
 		sBu.failAt < 0 ? "-" : kStep[sBu.failAt],
-		sBu.stopAfter < 0 ? "none" : kStep[sBu.stopAfter]);
+		sBu.stopAfter < 0 ? "none" : kStep[sBu.stopAfter], sDpms ? "true" : "false");
+	snprintf(sGfx1Name, sizeof(sGfx1Name), "graphics/" DRIVER_NAME "_%02x%02x%02x_1",
+		gHost.pci.bus, gHost.pci.device, gHost.pci.function);
+	if (sHead1Node)
+		report("P3.3a head-1 node /dev/%s: published while head 1's link has a sink%s\n", sGfx1Name,
+			sHotplug ? " (the hotplug poller's view)" : "; NEVER with hotplug false (no sink view)");
 	return B_OK;
 }
 
@@ -1762,7 +1838,8 @@ bringup_commit(const char* s, bool fail)
 		B_ANY_KERNEL_ADDRESS | B_WRITE_COMBINING_MEMORY, B_KERNEL_READ_AREA | B_KERNEL_WRITE_AREA,
 		&sFb);
 	sSharedArea = create_area(DRIVER_NAME " shared info", (void**)&sShared, B_ANY_KERNEL_ADDRESS,
-		(sizeof(*sShared) + B_PAGE_SIZE - 1) & ~(B_PAGE_SIZE - 1), B_FULL_LOCK,
+		(RDCN_TAIL_OFFSET(sShared) + sizeof(struct rdcn_tail) + B_PAGE_SIZE - 1)
+			& ~(B_PAGE_SIZE - 1), B_FULL_LOCK,
 		B_KERNEL_READ_AREA | B_KERNEL_WRITE_AREA | B_CLONEABLE_AREA);
 	if (sFbArea < 0 || sSharedArea < 0) {
 		report("%s: frame buffer area %s, shared area %s\n", s, strerror(sFbArea < 0 ? sFbArea : 0),
@@ -1778,7 +1855,7 @@ bringup_commit(const char* s, bool fail)
 			gop->height, gop->pitch_bytes);
 	}
 	/* what framebuffer_init fills (framebuffer.cpp): the accelerant builds its one mode from it */
-	memset(sShared, 0, sizeof(*sShared));
+	memset(sShared, 0, RDCN_TAIL_OFFSET(sShared) + sizeof(struct rdcn_tail));
 	sShared->current_mode.virtual_width = gop->width;
 	sShared->current_mode.virtual_height = gop->height;
 	sShared->current_mode.space = B_RGB32;
@@ -1892,6 +1969,7 @@ bringup_step(struct bringup* b, int i, bool fail)
 }
 
 static void ms_up(void);
+static void hpd_start(void);
 
 static status_t
 rdcn_bringup(struct bringup* b)
@@ -1910,6 +1988,8 @@ rdcn_bringup(struct bringup* b)
 				atomic_set(&b->state, BU_FAILED);
 			}
 		}
+		if (st == B_OK && sHotplug)
+			hpd_start();
 	}
 	if (first && st != B_BUSY)
 		report("%s: %s (%s) after %lld us; worker stack high water %u; writes done %u"
@@ -2027,10 +2107,10 @@ cmd_adopt(int seconds)
  * (OTG0 restarted) or an edge after more than 50 ms (OTG0 off: the blank,
  * logged) re-seeds the statistics without counting misses.
  */
-static int32 sRetraceSem = -1;	/* sem_id */
+static int32 sRetraceSem = -1, sRetraceSem1 = -1;	/* sem_id; head 1's (P3.3a) */
 static int64 sPollNominal;	/* ns; 0: the bring-up's mode. Set by a head-0 modeset (P2b plan 2.3 step 8) */
 static int32 sPollMissed;	/* frames the poller missed since it started (a head-1 commit checks it) */
-static thread_id sVblankThread = -1;
+static thread_id sVblankThread = -1, sVblank1Thread = -1;
 static int32 sVblankStop;
 
 static uint64
@@ -2229,42 +2309,80 @@ vblank_poller(void* unused)
 }
 
 /*
+ * P3.3a head 1's poller: OTG1's frame counter while head 1 is live, the waiters woken per edge as
+ * head 0's. shortcut: wakes only (no statistics, misses or log windows like head 0's); P3.3b
+ * measures the rate from the client
+ */
+static int32
+vblank1_poller(void* unused)
+{
+	const struct rdcn_ms_head* h = &sMs.head[1];
+	uint32 last = ~0u;
+	while (atomic_get(&sVblankStop) == 0) {
+		uint32 khz = h->mode.clock_khz;
+		if (!h->live || khz == 0) {	/* OTG1 off: its counter is not read */
+			last = ~0u;
+			snooze(10000);
+			continue;
+		}
+		bigtime_t t = system_time();
+		uint32 f = rd(OTG0_FRAME_COUNT + 0x200) & 0xffffff;
+		if (f == last || last == ~0u) {
+			last = f;
+			snooze(250);
+			continue;
+		}
+		last = f;
+		int32 count;
+		sem_id sem = atomic_get(&sRetraceSem1);
+		if (get_sem_count(sem, &count) == B_OK && count < 0)
+			release_sem_etc(sem, -count, B_DO_NOT_RESCHEDULE);
+		snooze_until(next_wake(t, (uint64)h->mode.htotal * h->mode.vtotal * 1000000 / khz),
+			B_SYSTEM_TIMEBASE);
+	}
+	return 0;
+}
+
+/*
  * RDCN_GET_RETRACE_SEM: the semaphore, created for the caller's team when
  * none is alive (the first app_server; a restarted one, since a team's
  * semaphores die with it), and the poller, started once. A later caller (a
- * clone) gets the same semaphore, its owner unchanged.
+ * clone) gets the same semaphore, its owner unchanged. P3.3a: per head.
  */
 static status_t
-retrace_sem(sem_id* out)
+retrace_sem(int head, sem_id* out)
 {
 	static int32 busy;
-	int32 count;
+	int32 count, *rs = head == 0 ? &sRetraceSem : &sRetraceSem1;
+	thread_id* th = head == 0 ? &sVblankThread : &sVblank1Thread;
 	thread_info ti;
 	status_t st = B_OK;
 	if (atomic_test_and_set(&busy, 1, 0) != 0)
 		return B_BUSY;
-	sem_id sem = atomic_get(&sRetraceSem);
+	sem_id sem = atomic_get(rs);
 	if (get_sem_count(sem, &count) != B_OK) {
-		sem = create_sem(0, DRIVER_NAME " retrace");
+		sem = create_sem(0, head == 0 ? DRIVER_NAME " retrace" : DRIVER_NAME " retrace 1");
 		st = sem < 0 ? sem : get_thread_info(find_thread(NULL), &ti);
 		if (st == B_OK)
 			st = set_sem_owner(sem, ti.team);
 		if (st != B_OK && sem >= 0)
 			delete_sem(sem);
-		atomic_set(&sRetraceSem, st == B_OK ? sem : -1);
-		report("retrace: semaphore %d for team %d: %s\n", (int)sem, st == B_OK ? (int)ti.team : -1,
-			strerror(st));
+		atomic_set(rs, st == B_OK ? sem : -1);
+		report("retrace: %ssemaphore %d for team %d: %s\n", head == 0 ? "" : "head 1 ", (int)sem,
+			st == B_OK ? (int)ti.team : -1, strerror(st));
 	}
-	if (st == B_OK && sVblankThread < 0) {
+	if (st == B_OK && *th < 0) {
 		/* real-time: at 20 a 16 yes + 4 dd load woke it up to 16 ms late (32.6 ms edge gap) */
-		thread_id t = spawn_kernel_thread(vblank_poller, DRIVER_NAME " vblank",
+		thread_id t = spawn_kernel_thread(head == 0 ? vblank_poller : vblank1_poller,
+			head == 0 ? DRIVER_NAME " vblank" : DRIVER_NAME " vblank 1",
 			B_REAL_TIME_DISPLAY_PRIORITY, NULL);
 		st = t < 0 ? t : resume_thread(t);
-		sVblankThread = t;
+		*th = t;
 		if (st != B_OK)
-			report("retrace: poller thread not started (%s)\n", strerror(st));
+			report("retrace: %spoller thread not started (%s)\n", head == 0 ? "" : "head 1 ",
+				strerror(st));
 	}
-	*out = atomic_get(&sRetraceSem);
+	*out = atomic_get(rs);
 	atomic_set(&busy, 0);
 	return st;
 }
@@ -2363,6 +2481,8 @@ retrace_selftest(void)
 static uint32 sHeadConn[RDCN_HEADS] = { ~0u, ~0u };
 static area_id sSlotArea = -1;
 static uint8* sSlots;		/* VRAM [8, 56) MiB write-combined, mapped at the first fill */
+static bool sFillBlack;		/* P3.3a: the fill of an app-driven head-1 mode: black, no pattern */
+static bool sHead1App;		/* P3.3a: head 1's slot holds the node's picture (no dev pattern since) */
 static bool sModesetClean;	/* the last commit's gate report */
 /* the target head's flags after the plane add, and when DC cleared them (0: not in this commit) */
 static struct uflags sUfPlane;
@@ -2416,6 +2536,15 @@ ms_fill(void* c, int head, const dcn_mode* m, const dcn_surface* s)
 		sSlots = virt;
 	}
 	uint32* d = (uint32*)(sSlots + (s->carve_offset - RDCN_SLOT_A));
+	if (sFillBlack) {	/* P3.3a (2.3): app_server draws the picture */
+		memset(d, 0, (size_t)s->pitch_bytes * s->height);
+		__asm__ __volatile__("sfence" ::: "memory");
+		report("modeset: head %d slot VRAM 0x%llx %ux%u pitch %u: black (an app-driven mode)\n",
+			head, (unsigned long long)s->carve_offset, s->width, s->height, s->pitch_bytes);
+		return B_OK;
+	}
+	if (head == 1 && sHead1App)
+		return B_OK;	/* P3.3a: a DPMS ON or a relight keeps the node's picture */
 	uint32 pitch = s->pitch_bytes / 4, id = rdcn_pattern_id(m->hdisplay, m->vdisplay, rdcn_hz(m));
 	uint32 bad = 0;
 	bigtime_t t0 = system_time();
@@ -2495,13 +2624,15 @@ ms_commit(void* c, int head, const dcn_mode* m, const dcn_surface* s, uint32 f)
 	 * its link and timing stay. P2b.7: any other head-0 timing is a reprogram of the lit link
 	 * (DC turns the old stream off first: the DMUB off forms) and the lit check is not for it
 	 */
-	bool fe = head == 0 && (f & RDCN_STEP_FRONTEND), target = head == 0 && m != NULL && !fe;
+	bool fe = head == 0 && (f & RDCN_STEP_FRONTEND), target = head == 0 && !fe;
+	/* P3.1a: head 0 off by DPMS is the target too (its own stream goes: the poweroff scope, P3.1b);
+	 * its DPMS ON from off takes the reprogram scope (plan 2.1) */
 	struct gm_scope sc = { head, { sHeadConn[0], sHeadConn[1] }, m != NULL ? m->clock_khz : 0,
-		o->live ? o->mode.clock_khz : 0, fe, target && sMs.head[0].live };
+		o->live ? o->mode.clock_khz : 0, fe, target && m != NULL };
 	/* before DC: a refusal inside DC would close the DMUB inbox until reboot */
 	if (!dry && (f & RDCN_STEP_FAIL)) {
-		report("modeset: head %d %s: fail_at modeset%d (driver settings): B_ERROR before DC, no"
-			" register write\n", head, what, head);
+		report("modeset: head %d %s: fail_at modeset%d or dpms-* (driver settings): B_ERROR before"
+			" DC, no register write\n", head, what, head);
 		/* no write: the gate report is the last real commit's (clean on a fresh boot), for the
 		 * verify-only revert; a refusal in that commit stays a refusal */
 		sModesetClean = trace_modeset_clean();
@@ -2516,7 +2647,8 @@ ms_commit(void* c, int head, const dcn_mode* m, const dcn_surface* s, uint32 f)
 	trace_modeset_begin(&sc);
 	report("--- %s head %d %s from write seq %u: gate %d (%s)%s\n", dry ? "plan-modeset" : "modeset",
 		head, what, seq, dry ? GATE_PLAN : GATE_MODESET, dry ? "every write dropped and recorded"
-			: "any refusal aborts", fe ? ", scope frontend" : sc.reprogram ? ", scope reprogram" : "");
+			: "any refusal aborts", fe ? ", scope frontend" : sc.reprogram ? ", scope reprogram"
+			: target ? ", scope poweroff" : "");
 	/* the poller measures the new period from the change on (P2b.7 section 4) */
 	int64 pn0 = atomic_get64(&sPollNominal);
 	if (!dry && head == 0 && m != NULL)
@@ -2581,7 +2713,7 @@ ms_commit(void* c, int head, const dcn_mode* m, const dcn_surface* s, uint32 f)
 		 * decision 19: a front-end rebuild calls none of these hooks and no DMUB VBIOS command;
 		 * a reprogram (P2b.7, the 0.1.0-10 dry plans) each of the first four once and the five
 		 * type-128 commands (transmitter off, pixel clock off, on, stream setup, transmitter
-		 * on). Both leave OTG1 and DIG1 off
+		 * on). Both leave OTG1 and DIG1 off, or still on while head 1 is live (P3.3c)
 		 */
 		static const uint32 kRe[FE_HOOKS] = { 1, 1, 1, 1, 0 };
 		uint32 hk[FE_HOOKS], bad = 0, unknown = 0, dig1 = sHeadConn[1] != ~0u ? sHeadConn[1]
@@ -2592,13 +2724,18 @@ ms_commit(void* c, int head, const dcn_mode* m, const dcn_surface* s, uint32 f)
 			bad += hk[i] - hk0[i] != (fe ? 0 : kRe[i]);
 		}
 		uint32 otg1 = rd(0x14004 + 0x200), be1 = rd(0x155c8 + dig1 * 0x400), vb = trace_dmub_vbios();
-		sFeFail = bad + unknown != 0 || vb != (fe ? 0u : 5u) || (otg1 & 1) || (be1 & 1);
+		/* a DPMS ON from off has no old stream, so no off forms: 3 (V, P3.1b
+		 * tests/fixtures/p3-dpms-head0-on-plan.txt) */
+		uint32 vbWant = fe ? 0u : sMs.head[0].live ? 5u : 3u;
+		bool on1 = sMs.head[1].live;
+		sFeFail = bad + unknown != 0 || vb != vbWant
+			|| (on1 ? !((otg1 & 1) && (be1 & 1)) : (otg1 & 1) || (be1 & 1));
 		report("modeset: head 0 %s assertions: hook deltas enable_stream_timing %d"
 			" enable_tmds_link_output %d enable_stream %d unblank_stream %d enable_accelerated_mode"
 			" %d (unknown %u), DMUB VBIOS (128) commands %u (want %u), OTG1 ctl 0x%08x, DIG%u BE_EN"
 			" 0x%08x: %s\n", fe ? "front-end" : "reprogram", (int)(hk[0] - hk0[0]),
 			(int)(hk[1] - hk0[1]), (int)(hk[2] - hk0[2]), (int)(hk[3] - hk0[3]),
-			(int)(hk[4] - hk0[4]), unknown, vb, fe ? 0 : 5, otg1, dig1, be1,
+			(int)(hk[4] - hk0[4]), unknown, vb, vbWant, otg1, dig1, be1,
 			sFeFail ? "FAIL" : "PASS");
 	}
 	/* B5: the target head's timing, counter and surface change by design; verify checks it */
@@ -2609,7 +2746,8 @@ ms_commit(void* c, int head, const dcn_mode* m, const dcn_surface* s, uint32 f)
 		" gate %s: %s\n", head, what, differ, frames, (long long)(tf1 - tf0), (long long)dt, want,
 		missed, sVblankThread >= 0 ? ""
 			: " (poller not running)", uf, uf0, sModesetClean ? "clean" : "REFUSED",
-		target ? "not checked (the target: a new timing)" : lit ? "unchanged" : "DISTURBED");
+		target ? m != NULL ? "not checked (the target: a new timing)" : "not checked (the target: off)"
+			: lit ? "unchanged" : "DISTURBED");
 	if (!lit)
 		sMs.lit_changed = true;
 	st = st != B_OK ? st : sModesetClean && lit ? B_OK : B_ERROR;
@@ -2665,9 +2803,15 @@ ms_verify(void* c, int head, const dcn_mode* m, const dcn_surface* s, uint32 f)
 	if (differ != 0)
 		sMs.lit_changed = true;
 	if (m == NULL) {
-		ok = !(ctl & 1) && !(be & 1) && differ == 0;
-		report("verify: head %d off: OTG%d ctl 0x%08x, DIG BE_EN 0x%08x, lit snapshot differs %u:"
-			" %s\n", head, head, ctl, be, differ, ok ? "PASS" : "FAIL");
+		/* P3.1a head 0 off: a lit head 1 still runs OTG1 and scans its slot (R3) */
+		const struct rdcn_ms_head* h1 = &sMs.head[1];
+		uint64 a1 = (uint64)(rd(HUBP0_ADDRESS_HIGH + 0x370) & 0xffff) << 32 | rd(HUBP0_ADDRESS + 0x370);
+		bool other = head == 1 || !h1->live || ((rd(0x14004 + 0x200) & 1)
+			&& a1 == gHost.fb_mc_base + h1->surf.carve_offset);
+		ok = !(ctl & 1) && !(be & 1) && differ == 0 && other;
+		report("verify: head %d off: OTG%d ctl 0x%08x, DIG BE_EN 0x%08x, lit snapshot differs %u%s:"
+			" %s\n", head, head, ctl, be, differ, head == 0 && h1->live ? other
+			? ", head 1 still on its slot" : ", head 1 DISTURBED" : "", ok ? "PASS" : "FAIL");
 		return ok ? B_OK : B_ERROR;
 	}
 	dcn_mode hw;
@@ -2975,26 +3119,114 @@ static void
 ms_up(void)
 {
 	sMs.ops = &kMsOps;
-	sMs.real = 3 | RDCN_REAL_HEAD0_ANY;	/* P2b.9b: head 0 any geometry, on the GOP surface */
+	/* P2b.9b: head 0 any geometry, on the GOP surface; P3.1b: head 0 DPMS off */
+	uint32 lit = 0;	/* shortcut: the HDMI links 0-1 only (HPD_LINKS); P3.2f adds the DP links */
+	for (uint32 l = 0; l < 2; l++)
+		lit |= (rd(0x155c8 + l * 0x400) & 1) << l;
+	sMs.real = rdcn_ms_real(lit, sLive.conn);
+	bool cloned = !(sMs.real & RDCN_REAL_HEAD0_OFF);
+	if (cloned) {
+		report("modeset: the firmware lit links 0x%x, head 0 is link %u: head 1, DPMS and hotplug"
+			" refused this boot (boot with one monitor lit)\n", lit, sLive.conn);
+		sHotplug = false;	/* no poller, so no head-1 node and no relight */
+	}
 	sMs.native = sLive.m;
 	sMs.gop = sLive.gop;
 	sMs.head[0].live = true;
 	sMs.head[0].mode = sLive.m;
 	sMs.head[0].dc_mode = sLive.m;	/* the adopt committed the GOP's timing */
 	sMs.head[0].surf = sLive.gop;
+	sMs.node1 = sHead1Node;
 	sHeadConn[0] = sLive.conn;
 	atomic_set(&sMs.state, sDmubRefused != 0 ? RDCN_MS_DEGRADED : RDCN_MS_UP);
+	/* P3.1a: the DPMS hooks only with the setting and the bring-up UP; all four states (decision 3) */
+	struct rdcn_tail* t = RDCN_TAIL(sShared);
+	t->version = RDCN_TAIL_VERSION;
+	t->dpms[0] = t->dpms[1] = B_DPMS_ON;
+	t->sink[0] = 1;	/* P3.2a: head 1's is the poller's (hpd_start) */
+	sShared->dpms_capabilities = sDpms && !cloned && sDmubRefused == 0
+		? B_DPMS_ON | B_DPMS_STAND_BY | B_DPMS_SUSPEND | B_DPMS_OFF : 0;
 }
 
-/* the head's link and EDID; head 1 is the first other link with a sink */
+/* P3.3a: the head-1 node's shared info from head 1's state and head 0's tail (no-op until made).
+ * The mode app_server set stays published while the head is off (DPMS, hotplug), as head 0's */
+static void
+head1_sync(void)
+{
+	struct vesa_shared_info* s = sShared1;
+	if (s == NULL)
+		return;
+	const struct rdcn_ms_head* h = &sMs.head[1];
+	bool on = h->live || h->asleep || h->relight;
+	struct rdcn_tail* t = RDCN_TAIL(s);
+	*t = *RDCN_TAIL(sShared);
+	t->head = 1;
+	s->current_mode.timing = on ? rdcn_timing(&h->mode) : (display_timing){ 0 };
+	s->current_mode.virtual_width = on ? h->surf.width : 0;
+	s->current_mode.virtual_height = on ? h->surf.height : 0;
+	s->bytes_per_row = on ? h->surf.pitch_bytes : 0;
+	s->dpms_capabilities = sShared->dpms_capabilities;
+}
+
+/* P3.3a, after the bring-up's UP: the head-1 node's areas, once (the slot as its frame buffer) */
+static status_t
+head1_areas(void)
+{
+	static int32 busy;
+	struct vesa_shared_info* s = NULL;
+	void* fb;
+	if (sShared1 != NULL)
+		return B_OK;
+	if (atomic_test_and_set(&busy, 1, 0) != 0)
+		return B_BUSY;
+	sFb1Area = sBar0Size < RDCN_SLOT_RESERVE ? B_BAD_VALUE
+		: map_physical_memory(DRIVER_NAME " head 1 frame buffer", sBar0 + RDCN_SLOT_HEAD1,
+			RDCN_SLOT_BYTES, B_ANY_KERNEL_ADDRESS | B_WRITE_COMBINING_MEMORY,
+			B_KERNEL_READ_AREA | B_KERNEL_WRITE_AREA, &fb);
+	sShared1Area = sFb1Area < 0 ? sFb1Area : create_area(DRIVER_NAME " head 1 shared info",
+		(void**)&s, B_ANY_KERNEL_ADDRESS, (RDCN_TAIL_OFFSET(s) + sizeof(struct rdcn_tail)
+			+ B_PAGE_SIZE - 1) & ~(B_PAGE_SIZE - 1), B_FULL_LOCK,
+		B_KERNEL_READ_AREA | B_KERNEL_WRITE_AREA | B_CLONEABLE_AREA);
+	if (sShared1Area >= 0) {
+		memset(s, 0, RDCN_TAIL_OFFSET(s) + sizeof(struct rdcn_tail));
+		s->current_mode.space = B_RGB32;
+		strlcpy(s->name, "Radeon 780M head 1", sizeof(s->name));
+		s->vram_size = sShared->vram_size;
+		sShared1 = s;
+		head1_sync();
+	} else if (sFb1Area >= 0) {
+		delete_area(sFb1Area);
+		sFb1Area = -1;
+	}
+	report("head 1 node: shared info and frame buffer (VRAM 0x%llx, %llu MiB): %s\n",
+		(unsigned long long)RDCN_SLOT_HEAD1, (unsigned long long)(RDCN_SLOT_BYTES >> 20),
+		strerror(sShared1Area < 0 ? sShared1Area : B_OK));
+	atomic_set(&busy, 0);
+	return sShared1Area < 0 ? sShared1Area : B_OK;
+}
+
+static uint32
+link_kind(uint32 i)
+{
+	dcn_connector_info ci;
+	return kBackends[0]->connector_info(sBackend, i, &ci) == B_OK ? ci.kind : DCN_CONN_UNKNOWN;
+}
+
+/* the head's link and EDID; head 1 is the first other HDMI/DVI link with a sink (R17: the machine
+ * programs TMDS, so a DP sink on links 2-3, USB-C, is never head 1) */
 static bool
 head_edid(int head, uint8* e, size_t* len)
 {
-	uint32 n = kBackends[0]->connector_count(sBackend);
-	for (uint32 i = 0; head == 1 && sHeadConn[1] == ~0u && i < n; i++) {
-		size_t l = *len;
-		if (i != sLive.conn && kBackends[0]->read_edid(sBackend, i, e, &l) == B_OK)
-			sHeadConn[1] = i;
+	uint32 n = kBackends[0]->connector_count(sBackend), kind[16];
+	bool sink[16];
+	if (head == 1 && sHeadConn[1] == ~0u) {
+		n = n < 16 ? n : 16;
+		for (uint32 i = 0; i < n; i++) {
+			size_t l = *len;
+			kind[i] = link_kind(i);
+			sink[i] = kBackends[0]->read_edid(sBackend, i, e, &l) == B_OK;
+		}
+		sHeadConn[1] = rdcn_head1_pick(kind, sink, n, sLive.conn);
 	}
 	return sHeadConn[head] != ~0u && kBackends[0]->read_edid(sBackend, sHeadConn[head], e, len) == B_OK;
 }
@@ -3175,6 +3407,7 @@ head1_watch(void* unused)
 			status_t st = rdcn_modeset(&sMs, 1, NULL, 0);
 			if (st != B_BUSY) {
 				report("head-1 watch: dead-man stream-off -> %s\n", strerror(st));
+				head1_sync();
 				deadman = true;
 				break;
 			}
@@ -3349,6 +3582,7 @@ cmd_head_run(const char* cmd)
 		return B_BAD_VALUE;
 	}
 	const char* s = plan ? "plan-modeset" : real ? "modeset" : "stream-off";
+	sHead1App = sHead1App && head != 1;	/* P3.3a: a dev head-1 mode gets the pattern again */
 	status_t st = rdcn_modeset(&sMs, head, off ? NULL : &m, plan ? RDCN_MS_DRY | RDCN_MS_FORCE
 		: real && head == 0 ? RDCN_MS_FORCE : 0);
 	report("%s: head %d %s -> %s%s\n", s, head, arg, strerror(st), plan && sMs.planned
@@ -3391,6 +3625,8 @@ cmd_unlock(void)
 	__atomic_store_n(&sCmdLock, 0, __ATOMIC_RELEASE);
 }
 
+static status_t cmd_dpms_run(const char* cmd);
+
 static status_t
 cmd_head(const char* cmd)
 {
@@ -3398,8 +3634,80 @@ cmd_head(const char* cmd)
 		report("%s: refused: another head command or an accelerant mode call runs\n", cmd);
 		return B_BUSY;
 	}
-	status_t st = cmd_head_run(cmd);
+	status_t st = strncmp(cmd, "dpms ", 5) == 0 || strncmp(cmd, "plan-dpms ", 10) == 0
+		? cmd_dpms_run(cmd) : cmd_head_run(cmd);
+	head1_sync();
 	cmd_unlock();
+	return st;
+}
+
+static const char* const kDpmsName[] = { "on", "standby", "suspend", "off" };
+
+/* P3.1a, under the command lock: one DPMS call, the shared tail updated */
+static status_t
+dpms_call(int head, uint32 d, uint32 flags, const char* s)
+{
+	status_t st = rdcn_ms_dpms(&sMs, head, d, flags);
+	RDCN_TAIL(sShared)->dpms[head] = kDpmsWord[sMs.head[head].dpms];
+	head1_sync();
+	report("%s: head %d %s -> %s\n", s, head, kDpmsName[d], strerror(st));
+	return st;
+}
+
+/*
+ * P3.1a dpms <head> on|standby|suspend|off [<s>] | plan-dpms <head> off|on (dry). <s> (1..600):
+ * the head on again after s seconds, the command blocking meanwhile: the dead-man a head-0 off
+ * needs
+ */
+static status_t
+cmd_dpms_run(const char* cmd)
+{
+	bool plan = cmd[0] == 'p';
+	const char* a = strchr(cmd, ' ') + 1;
+	int head = a[0] - '0';
+	uint32 d = 0, seconds = 0;
+	size_t l = 0;
+	if ((head != 0 && head != 1) || a[1] != ' ')
+		return B_BAD_VALUE;
+	a += 2;
+	while (d < 4 && (strncmp(a, kDpmsName[d], l = strlen(kDpmsName[d])) != 0
+			|| (a[l] != '\0' && a[l] != ' ')))
+		d++;
+	const char* p = d < 4 ? a + l : "?";
+	if (*p == ' ' && !plan && d != DCN_DPMS_ON) {
+		p++;
+		seconds = parse_num(&p);
+		if (seconds < 1 || seconds > 600)
+			p = "?";
+	}
+	if (*p != '\0' || (plan && d != DCN_DPMS_ON && d != DCN_DPMS_OFF)) {
+		report("%s: usage: dpms <0|1> on|standby|suspend|off [<s> 1..600] | plan-dpms <0|1> off|on\n",
+			cmd);
+		return B_BAD_VALUE;
+	}
+	if (!plan && head == 0 && d != DCN_DPMS_ON && seconds == 0) {
+		report("%s: refused: a head-0 off needs <s>, the auto-ON dead-man\n", cmd);
+		return B_BAD_VALUE;
+	}
+	if (!sReady) {
+		report("%s: refused: load-time checks failed\n", cmd);
+		return B_NOT_ALLOWED;
+	}
+	if (atomic_get(&sMs.state) == RDCN_MS_DOWN)
+		rdcn_bringup(&sBu);	/* the graphics node's, if app_server has not run it */
+	if (atomic_get(&sMs.state) == RDCN_MS_DOWN) {
+		report("%s: refused: the bring-up is not UP\n", cmd);
+		return B_NO_INIT;
+	}
+	const char* s = plan ? "plan-dpms" : "dpms";
+	status_t st = dpms_call(head, d, plan ? RDCN_MS_DRY : 0, s);
+	if (plan && sMs.planned)
+		report("%s: DC's state is now ahead of the hardware: real modesets refused until reboot\n", s);
+	if (st == B_OK && seconds != 0 && sMs.head[head].asleep) {
+		snooze(seconds * 1000000LL);
+		st = dpms_call(head, DCN_DPMS_ON, 0, "dpms auto-ON");
+	}
+	report_state(s);
 	return st;
 }
 
@@ -3950,19 +4258,19 @@ cmd_cursor_plan(const char* cmd, bool held)
 	return bad == 0 && dmub == 0 ? B_OK : B_ERROR;
 }
 
-/* P2b.9, under the command lock: head 0's list for the accelerant, once (D2, D5) */
+/* P2b.9, under the command lock: the head's list for its node's accelerant, once (D2, D5) */
 static status_t
-modes_build(void)
+modes_build(int head)
 {
 	static uint8 e[2048];
 	size_t len = sizeof(e);
-	struct rdcn_modes* l = &sModeList;
+	struct rdcn_modes* l = &sModeList[head];
 	if (l->version != 0)
 		return B_OK;
-	if (!head_edid(0, e, &len))
+	if (!head_edid(head, e, &len))
 		return B_NO_INIT;
 	uint32 n = rdcn_edid_list(e, len, sModes, &l->sink, l->modes, RDCN_LIST_MAX), all = n;
-	status_t st = rdcn_ms_list(&sMs, l->modes, &n, RDCN_LIST_MAX);
+	status_t st = rdcn_ms_list(&sMs, head, l->modes, &n, RDCN_LIST_MAX);
 	if (st != B_OK)
 		return st;
 	l->count = n;
@@ -3972,15 +4280,340 @@ modes_build(void)
 	for (uint32 i = 0; i < n && o < sizeof(line); i++)	/* the report truncates visibly */
 		o += snprintf(line + o, sizeof(line) - o, " %ux%u@%u.%03u", l->modes[i].hdisplay,
 			l->modes[i].vdisplay, rdcn_mhz(&l->modes[i]) / 1000, rdcn_mhz(&l->modes[i]) % 1000);
-	report("modes: head 0 %s list: %u sink modes, %u the machine runs now (head 0 %s):%s\n",
-		kModes[sModes], all, n, sMs.real & RDCN_REAL_HEAD0_ANY ? "any geometry"
-			: "the native geometry only", line);
+	report("modes: head %d %s list: %u sink modes, %u the machine runs now (head %d %s):%s\n",
+		head, kModes[sModes], all, n, head, head == 1 || sMs.real & RDCN_REAL_HEAD0_ANY
+			? "any geometry" : "the native geometry only", line);
 	return B_OK;
+}
+
+/*
+ * P3.2a hotplug (docs/AMDGPU-P3-PLAN.md 2.2, decisions 5-7, R4, R17). A thread reads the HPD sense
+ * of the HDMI/DVI links every hpd_poll_ms (reads only), debounced (rdcn_hpd_sample). A due change
+ * (rdcn_hpd_due: a drop while the head sleeps waits for its wake) is rescanned under the command
+ * lock and the machine: detect under GATE_DDC, the EDID compared by hash, rdcn_ms_hotplug, then on
+ * a change the head-0 list rebuilt, the tail (generation, sink, lost) and the hotplug semaphore.
+ * The lock or the machine busy, or head 1's change while head 0 sleeps: retried at the next poll.
+ * shortcut: HPD instance = link index, true for the HDMI links 0-1 of this VBIOS (links 2-3 are
+ * HPD2 and HPD4); P3.2f maps the DP links when it polls them
+ */
+#define HPD_LINKS	2
+static struct rdcn_hpd sHpd[HPD_LINKS];
+static bool sHpdPolled[HPD_LINKS];
+static uint32 sHpdHash[HPD_LINKS];	/* the last sink's EDID hash on the link, 0: none yet */
+static thread_id sHpdThread = -1;
+static int32 sHpdStop, sHotplugSem = -1;
+static int32 sRepublish;	/* P3.3a: the head-1 node's publication is due (the poller rescans) */
+static int32 sHead1Opens;	/* P3.3d decision 22: open cookies of the head-1 node */
+static int32 sHead1Off;	/* P3.4c: the last node client gone after a node SET: the poller's close-off */
+
+static uint32
+hpd_sense(uint32 l)
+{
+	/* DC_HPD_SENSE_DELAYED, the bit dc_link_detect reads: it rises 500 ms after a plug (link_hpd.c), so
+	 * a rescan on the raw bit 1 found no sink and was not repeated */
+	return host_dc_rd32(&gHost, (RDCN_HPD_STATUS + l * 0x20) / 4) >> 4 & 1;
+}
+
+/* the head a link serves: head 0's link, else head 1's (or the link that will be: R17, polled
+ * links are HDMI/DVI only); -1 none */
+static int
+hpd_head(uint32 l)
+{
+	return l == sHeadConn[0] ? 0 : sHeadConn[1] == ~0u || l == sHeadConn[1] ? 1 : -1;
+}
+
+/* under the command lock: the rescan and the policy; B_BUSY: retry at the next poll */
+static status_t
+hpd_rescan(uint32 l, int sense)
+{
+	static uint8 e[2048];
+	int head = hpd_head(l);
+	if (sHpdFail) {
+		sHpdFail = false;
+		report("hpd: link %u rescan: fail_at rescan (driver settings): B_ERROR before detect, no"
+			" action\n", l);
+		return B_ERROR;
+	}
+	/* holding the machine: a head-1 watch re-arm sets the gate too */
+	if (__atomic_exchange_n(&sMs.busy, 1, __ATOMIC_ACQUIRE) != 0)
+		return B_BUSY;
+	dcn_connection c;
+	memset(&c, 0, sizeof(c));
+	uint32 seq = trace_seq(), refused = gHost.writes_dropped;
+	bigtime_t t0 = system_time();
+	gHost.gate = GATE_DDC;
+	status_t st = kBackends[0]->detect(sBackend, l, &c);
+	gHost.gate = GATE_CLOSED;
+	__atomic_store_n(&sMs.busy, 0, __ATOMIC_RELEASE);
+	size_t len = sizeof(e);
+	bool present = st == B_OK && c.connected
+		&& kBackends[0]->read_edid(sBackend, l, e, &len) == B_OK;
+	uint32 hash = present ? rdcn_edid_hash(e, len) : 0;
+	bool changed = present && hash != sHpdHash[l];
+	report("hpd: link %u rescan (sense %d, head %d): detect %s, %s, EDID %s; %lld us, writes seq"
+		" %u..%u, refused %u\n", l, sense, head, strerror(st), present ? "a sink" : "no sink",
+		!present ? "-" : !changed ? "the same" : sHpdHash[l] == 0 ? "new" : "ANOTHER",
+		(long long)(system_time() - t0), seq, trace_seq(), gHost.writes_dropped - refused);
+	if (st != B_OK || head < 0)
+		return st;
+	if (head == 1 && present)
+		sHeadConn[1] = l;
+	bool listed = present && rdcn_hp_listed(e, len, sModes, &sMs.head[head].mode);
+	st = rdcn_ms_hotplug(&sMs, head, present, changed, listed);
+	if (st == B_BUSY)
+		return st;
+	struct rdcn_tail* t = RDCN_TAIL(sShared);
+	bool gen = changed || present != (t->sink[head] != 0);
+	if (head == 1 && sHead1Node && present != (t->sink[1] != 0))
+		atomic_set(&sRepublish, 1);	/* decision 9: the node follows its link's sink */
+	report("hotplug: head %d %s -> %s%s\n", head, !present ? "sink gone" : changed ? "a sink"
+		" (another EDID)" : "sink back", strerror(st), sMs.head[head].lost
+		? "; its mode is not in the new list (lost), the head as it is" : "");
+	if (present)
+		sHpdHash[l] = hash;
+	if (gen && head == 1)
+		sModeList[1].version = 0;	/* P3.3a: the head-1 node's RDCN_GET_MODES rebuilds it */
+	if (gen && head == 0) {
+		sModeList[0].version = 0;	/* RDCN_GET_MODES rebuilds it (no sink: the live mode alone) */
+		if (present)
+			modes_build(0);
+		/* shortcut: no EDID decoder in the kernel, so B_GET_EDID_INFO only for the boot EDID's
+		 * sink (product, serial); another sink has none until a decoder (P3.4) */
+		const edid1_info* b = get_boot_item(VESA_EDID_BOOT_INFO, NULL);
+		sShared->has_edid = present && b != NULL && b->vendor.prod_id == (e[10] | e[11] << 8)
+			&& b->vendor.serial == le32(e + 12);
+		if (sShared->has_edid)
+			memcpy(&sShared->edid_info, b, sizeof(*b));
+	}
+	t->sink[head] = present;
+	t->lost[head] = sMs.head[head].lost;
+	t->dpms[head] = kDpmsWord[sMs.head[head].dpms];	/* an ON that waited for the sink ran */
+	if (gen) {
+		t->generation++;
+		sem_id s = atomic_get(&sHotplugSem);
+		if (s >= 0)
+			release_sem_etc(s, 1, B_DO_NOT_RESCHEDULE);
+		report("hotplug: generation %u, head %d sink %u lost %u, list %s\n", t->generation, head,
+			t->sink[head], t->lost[head], head != 0 ? (sHead1Node ? "head 1's at its next"
+				" RDCN_GET_MODES" : "unchanged (head 0's only)")
+				: sModeList[0].version != 0 ? "rebuilt" : "none (the live mode alone)");
+		report_state("hotplug");	/* P3.2c: DC's live allocations per event (leak check) */
+	}
+	head1_sync();
+	return st;
+}
+
+/*
+ * P3.4c, under the command lock: the last head-1 node client gone (its exit or its team's death)
+ * after a node SET. Head 1 lit: off as "stream-off 1" (rdcn_modeset head 1 off); a sink gone
+ * with its relight pending: the relight dropped (head 1 dark already, so no frozen picture when
+ * the sink is back). A reopened node or a dev head-1 command since: head 1 kept. B_BUSY: the
+ * machine busy, retried at the next poll
+ */
+static status_t
+head1_close_off(void)
+{
+	struct rdcn_ms_head* h = &sMs.head[1];
+	status_t st = B_OK;
+	const char* what;
+	if (atomic_get(&sHead1Opens) != 0)
+		what = "the node open again: head 1 kept";
+	else if (!sHead1App)
+		what = "a dev head-1 command since: head 1 kept";
+	else if (h->live && sCloseOffFail) {
+		sCloseOffFail = false;
+		st = B_ERROR;
+		what = "fail_at close-off (driver settings): failed before the stream-off, head 1 lit";
+	} else if (h->live) {
+		st = rdcn_modeset(&sMs, 1, NULL, 0);
+		if (st == B_BUSY)
+			return st;
+		what = h->live ? "stream-off FAILED, head 1 lit" : "stream-off, head 1 dark";
+	} else if (h->relight) {
+		h->relight = false;	/* the hotplug machine's own flag; its callers hold this lock */
+		what = "sink gone: its pending relight dropped, head 1 dark";
+	} else
+		what = h->asleep ? "head 1 asleep (DPMS off): nothing" : "head 1 dark: nothing";
+	head1_sync();
+	report("head 1 close-off: the last node client gone: %s -> %s\n", what, strerror(st));
+	return st;
+}
+
+static int32
+hpd_poller(void* unused)
+{
+	bool planned = false;
+	while (atomic_get(&sHpdStop) == 0) {
+		for (uint32 l = 0; l < HPD_LINKS; l++) {
+			if (!sHpdPolled[l])
+				continue;
+			int head = hpd_head(l);
+			bool asleep = head >= 0 && sMs.head[head].asleep;
+			if (rdcn_hpd_sample(&sHpd[l], hpd_sense(l)))
+				report("hpd: link %u sense %u (%u equal samples)%s\n", l, sHpd[l].stable,
+					RDCN_HPD_SAMPLES, asleep && !sHpd[l].stable ? "; head asleep (DPMS): not acted"
+						" until it wakes (R4)" : "");
+			int due = rdcn_hpd_due(&sHpd[l], asleep);
+			/* head 1's lit checks read head 0: no head-1 call while head 0 sleeps */
+			if (due < 0 || (head == 1 && sMs.head[0].asleep))
+				continue;
+			if (sMs.planned) {	/* DC's state is ahead of the hardware: no rescan */
+				if (!planned)
+					report("hpd: a dry plan ran: no rescans until reboot\n");
+				planned = true;
+				continue;
+			}
+			if (!cmd_lock())
+				continue;	/* a head command or an accelerant call: the next poll */
+			status_t st = hpd_rescan(l, due);
+			cmd_unlock();
+			if (st != B_BUSY)
+				sHpd[l].acted = due;
+		}
+		/* P3.4c: head 1's lit checks read head 0 (run()), so the close-off waits for its wake */
+		if (atomic_get(&sHead1Off) != 0 && !sMs.head[0].asleep && cmd_lock()) {
+			status_t st = head1_close_off();
+			cmd_unlock();
+			if (st != B_BUSY)
+				atomic_set(&sHead1Off, 0);
+		}
+		/* P3.3a, decision 9: outside the command lock; devfs re-runs publish_devices.
+		 * shortcut: uninit_driver waits for this thread under devfs' driver lock, which the rescan
+		 * takes: an unload that starts between this test and the call hangs; a cancellable
+		 * rescan if the driver is ever reloaded with hotplug on */
+		if (atomic_get(&sHpdStop) == 0 && atomic_get_and_set(&sRepublish, 0) != 0) {
+			status_t r = devfs_rescan_driver(DRIVER_NAME);
+			report("head 1 node: /dev/%s %s (%d open): devfs rescan %s\n", sGfx1Name,
+				sDevices[3] == sGfx1Name ? "published" : "not published", (int)atomic_get(&sHead1Opens),
+				strerror(r));
+		}
+		snooze(sHpdPollMs * 1000LL);
+	}
+	return 0;
+}
+
+/* after the bring-up's UP (setting hotplug): the links' state as boot detect left it, the thread */
+static void
+hpd_start(void)
+{
+	static uint8 e[2048];
+	struct rdcn_tail* t = RDCN_TAIL(sShared);
+	uint32 n = kBackends[0]->connector_count(sBackend);
+	for (uint32 l = 0; l < HPD_LINKS && l < n; l++) {
+		size_t len = sizeof(e);
+		uint8 s = hpd_sense(l);
+		sHpdPolled[l] = rdcn_hpd_polled(link_kind(l), sHpdLinks, l);
+		sHpd[l] = (struct rdcn_hpd){ s, RDCN_HPD_SAMPLES, s, s };
+		sHpdHash[l] = kBackends[0]->read_edid(sBackend, l, e, &len) == B_OK
+			? rdcn_edid_hash(e, len) : 0;
+		if (sHpdPolled[l] && hpd_head(l) == 1)
+			t->sink[1] = sHpdHash[l] != 0;
+		if (sHead1Node && t->sink[1])
+			atomic_set(&sRepublish, 1);	/* P3.3a: the poller publishes the head-1 node */
+		report("hpd: link %u %s, sense %u, EDID hash 0x%08x\n", l, sHpdPolled[l] ? "polled"
+			: !(sHpdLinks >> l & 1) ? "not polled (hotplug_links)" : "not polled (not HDMI/DVI)", s,
+			sHpdHash[l]);
+	}
+	thread_id th = spawn_kernel_thread(hpd_poller, DRIVER_NAME " hpd", B_NORMAL_PRIORITY, NULL);
+	status_t st = th < 0 ? th : resume_thread(th);
+	sHpdThread = st == B_OK ? th : -1;
+	report("hpd: poller every %u ms, %u equal samples, links 0x%x: %s\n", sHpdPollMs,
+		RDCN_HPD_SAMPLES, sHpdLinks, strerror(st));
+}
+
+/* RDCN_GET_HOTPLUG_SEM: as retrace_sem, the semaphore for the caller's team when none is alive */
+static status_t
+hotplug_sem(sem_id* out)
+{
+	static int32 busy;
+	int32 count;
+	thread_info ti;
+	status_t st = B_OK;
+	if (atomic_test_and_set(&busy, 1, 0) != 0)
+		return B_BUSY;
+	sem_id sem = atomic_get(&sHotplugSem);
+	if (get_sem_count(sem, &count) != B_OK) {
+		sem = create_sem(0, DRIVER_NAME " hotplug");
+		st = sem < 0 ? sem : get_thread_info(find_thread(NULL), &ti);
+		if (st == B_OK)
+			st = set_sem_owner(sem, ti.team);
+		if (st != B_OK && sem >= 0)
+			delete_sem(sem);
+		atomic_set(&sHotplugSem, st == B_OK ? sem : -1);
+	}
+	*out = atomic_get(&sHotplugSem);
+	atomic_set(&busy, 0);
+	return st;
+}
+
+/*
+ * hpd force <0|1> on|off|auto: the link's HPD sense as DC and the poller read it (no write);
+ * plan-detect <0|1> (P3.2b): one detect of the link under GATE_PLAN (every write dropped and
+ * recorded), classified as GATE_DDC would; the boot is planned after it (DC's link state)
+ */
+static status_t
+cmd_hpd(const char* cmd)
+{
+	static const char* const kHow[] = { "off", "on", "auto" };
+	bool plan = cmd[0] == 'p';
+	const char* a = plan ? cmd + 12 : strncmp(cmd, "hpd force ", 10) == 0 ? cmd + 10 : "?";
+	uint32 l = a[0] - '0';
+	int how = 0;
+	while (!plan && how < 3 && (a[1] != ' ' || strcmp(a + 2, kHow[how]) != 0))
+		how++;
+	if (l >= HPD_LINKS || (plan ? a[1] != '\0' : how == 3)) {
+		report("%s: usage: hpd force <0|1> on|off|auto | plan-detect <0|1>\n", cmd);
+		return B_BAD_VALUE;
+	}
+	if (!plan) {
+		trace_hpd_force(l, how == 2 ? -1 : how);
+		report("hpd: link %u sense %s for DC's and the poller's reads (no write)\n", l,
+			how == 2 ? "from the wire" : how ? "forced on" : "forced off");
+		return B_OK;
+	}
+	if (!sReady) {
+		report("%s: refused: load-time checks failed\n", cmd);
+		return B_NOT_ALLOWED;
+	}
+	if (atomic_get(&sMs.state) == RDCN_MS_DOWN)
+		rdcn_bringup(&sBu);
+	if (atomic_get(&sMs.state) == RDCN_MS_DOWN) {
+		report("%s: refused: the bring-up is not UP\n", cmd);
+		return B_NO_INIT;
+	}
+	if (!cmd_lock())
+		return B_BUSY;
+	if (__atomic_exchange_n(&sMs.busy, 1, __ATOMIC_ACQUIRE) != 0) {
+		cmd_unlock();
+		return B_BUSY;
+	}
+	dcn_connection c;
+	memset(&c, 0, sizeof(c));
+	uint32 seq = trace_seq();
+	report("--- plan-detect link %u from write seq %u: gate %d (every write dropped)\n", l, seq,
+		GATE_PLAN);
+	gHost.gate = GATE_PLAN;
+	status_t st = kBackends[0]->detect(sBackend, l, &c);
+	gHost.gate = GATE_CLOSED;
+	sMs.planned = true;
+	__atomic_store_n(&sMs.busy, 0, __ATOMIC_RELEASE);
+	uint32 end = trace_seq(), out = trace_ddc_report(seq, end, "plan-detect");
+	report("plan-detect: link %u: detect %s, connected %u, %u writes dropped, outside GATE_DDC %u:"
+		" %s; DC's link state may be ahead of the hardware: real modesets refused until reboot\n",
+		l, strerror(st), c.connected, end - seq, out, st == B_OK && out == 0 ? "PASS" : "FAIL");
+	cmd_unlock();
+	report_state("plan-detect");
+	return st == B_OK && out == 0 ? B_OK : B_ERROR;
 }
 
 EXPORT void
 uninit_driver(void)
 {
+	if (sHpdThread >= 0) {	/* the poller's code is in this add-on */
+		status_t r;
+		atomic_set(&sHpdStop, 1);
+		wait_for_thread(sHpdThread, &r);
+	}
 	if (sWatchThread >= 0) {	/* the head-1 watch's code is in this add-on */
 		status_t r;
 		atomic_set(&sWatchStop, 1);
@@ -3990,6 +4623,11 @@ uninit_driver(void)
 		status_t r;
 		atomic_set(&sCurStop, 1);
 		wait_for_thread(sCurThread, &r);
+	}
+	if (sVblank1Thread >= 0) {	/* head 1's poller (P3.3a); head 0's stops with it */
+		status_t r;
+		atomic_set(&sVblankStop, 1);
+		wait_for_thread(sVblank1Thread, &r);
 	}
 	if (sVblankThread >= 0) {	/* the poller's code is in this add-on */
 		status_t r;
@@ -4017,7 +4655,10 @@ static status_t
 rdcn_open(const char* name, uint32 flags, void** cookie)
 {
 	*cookie = strcmp(name, TRACE_DEVICE) == 0 ? TRACE_COOKIE
-		: strcmp(name, sGfxName) == 0 ? GFX_COOKIE : NULL;
+		: strcmp(name, sGfxName) == 0 ? GFX_COOKIE : strcmp(name, sGfx1Name) == 0 ? GFX1_COOKIE
+		: NULL;
+	if (*cookie == GFX1_COOKIE)
+		atomic_add(&sHead1Opens, 1);
 	return B_OK;
 }
 
@@ -4030,19 +4671,32 @@ rdcn_close(void* cookie)
 static status_t
 rdcn_free(void* cookie)
 {
+	/* decision 22: the last client gone without a sink: the poller unpublishes the node (never
+	 * devfs_rescan_driver from here, inside devfs). P3.4c: and after a node SET the poller's
+	 * close-off (the free hook runs on a team's death too; no DC work inside devfs's close) */
+	if (cookie == GFX1_COOKIE && atomic_add(&sHead1Opens, -1) == 1 && sShared != NULL) {
+		if (sHead1App)
+			atomic_set(&sHead1Off, 1);
+		if (RDCN_TAIL(sShared)->sink[1] == 0)
+			atomic_set(&sRepublish, 1);
+	}
 	return B_OK;
 }
 
 /*
  * The graphics node: the EFI framebuffer driver's ioctls (framebuffer/
  * device.cpp device_ioctl), so framebuffer.accelerant works unchanged. Only
- * VESA_GET_PRIVATE_DATA writes to the GPU (the bring-up, once).
+ * VESA_GET_PRIVATE_DATA writes to the GPU (the bring-up, once). P3.3a: every op
+ * acts on the node's head (the cookie, decision 8).
  */
 static status_t
 rdcn_control(void* cookie, uint32 op, void* arg, size_t len)
 {
-	if (cookie != GFX_COOKIE)
+	int head = rdcn_cookie_head(cookie);
+	if (head < 0)
 		return B_DEV_INVALID_IOCTL;
+	if (head == 1 && (op == RDCN_CURSOR_SET || op == RDCN_CURSOR_MOVE || op == RDCN_CURSOR_RESET))
+		return B_UNSUPPORTED;	/* decision 10: app_server's software cursor on head 1 */
 	switch (op) {
 		case B_GET_ACCELERANT_SIGNATURE:
 			dprintf(DRIVER_NAME ": acc: %s\n", sAccelerant);
@@ -4051,38 +4705,52 @@ rdcn_control(void* cookie, uint32 op, void* arg, size_t len)
 		case VESA_GET_PRIVATE_DATA:
 		{
 			status_t st = rdcn_bringup(&sBu);
-			return st != B_OK ? st : user_memcpy(arg, &sSharedArea, sizeof(area_id));
+			if (st == B_OK && head == 1)
+				st = head1_areas();
+			return st != B_OK ? st : user_memcpy(arg, head == 1 ? &sShared1Area : &sSharedArea,
+				sizeof(area_id));
 		}
 		case VESA_CLONE_FRAME_BUFFER:
 		{
-			if (atomic_get(&sBu.state) != BU_UP)
+			if (atomic_get(&sBu.state) != BU_UP || (head == 1 && sFb1Area < 0))
 				return B_NO_INIT;
 			void* dummy;
 			area_id a = vm_clone_area(B_CURRENT_TEAM, "cloned framebuffer", &dummy, B_ANY_ADDRESS,
-				B_READ_AREA | B_WRITE_AREA, 0, sFbArea, true);
+				B_READ_AREA | B_WRITE_AREA, 0, head == 1 ? sFb1Area : sFbArea, true);
 			return a < 0 ? a : _user_get_area_info(a, arg);
 		}
 		case VESA_GET_DEVICE_NAME:
-			return user_strlcpy(arg, sGfxName, B_PATH_NAME_LENGTH) < B_OK ? B_BAD_ADDRESS : B_OK;
+			return user_strlcpy(arg, head == 1 ? sGfx1Name : sGfxName, B_PATH_NAME_LENGTH) < B_OK
+				? B_BAD_ADDRESS : B_OK;
 		case RDCN_GET_RETRACE_SEM:
 		{
 			sem_id sem;
 			if (atomic_get(&sBu.state) != BU_UP)
 				return B_NO_INIT;
-			status_t st = retrace_sem(&sem);
+			status_t st = retrace_sem(head, &sem);
+			return st != B_OK ? st : user_memcpy(arg, &sem, sizeof(sem));
+		}
+		case RDCN_GET_HOTPLUG_SEM:	/* P3.2a, decision 7 */
+		{
+			sem_id sem;
+			if (!sHotplug)
+				return B_UNSUPPORTED;
+			if (atomic_get(&sBu.state) != BU_UP)
+				return B_NO_INIT;
+			status_t st = hotplug_sem(&sem);
 			return st != B_OK ? st : user_memcpy(arg, &sem, sizeof(sem));
 		}
 		case RDCN_GET_MODES:
 		{
 			if (atomic_get(&sBu.state) != BU_UP)
 				return B_NO_INIT;
-			if (len < sizeof(sModeList))
+			if (len < sizeof(sModeList[0]))
 				return B_BAD_VALUE;
 			if (!cmd_lock())
 				return B_BUSY;
-			status_t st = modes_build();
+			status_t st = modes_build(head);
 			cmd_unlock();
-			return st != B_OK ? st : user_memcpy(arg, &sModeList, sizeof(sModeList));
+			return st != B_OK ? st : user_memcpy(arg, &sModeList[head], sizeof(sModeList[0]));
 		}
 		case RDCN_SET_MODE:
 		{
@@ -4095,13 +4763,44 @@ rdcn_control(void* cookie, uint32 op, void* arg, size_t len)
 				return B_BAD_ADDRESS;
 			if (!cmd_lock())
 				return B_BUSY;
-			status_t st = modes_build();
+			/* P3.3a: a dev head-1 run with its dead-man owns head 1 (stream-off 1 first) */
+			const struct rdcn_modes* l = &sModeList[head];
+			status_t st = head == 1 && atomic_get(&sWatchRunning) != 0 ? B_BUSY : modes_build(head);
+			sFillBlack = head == 1;
 			if (st == B_OK)
-				st = rdcn_ms_set(&sMs, &sModeList.sink, sModeList.modes, sModeList.count, &m);
+				st = rdcn_ms_set(&sMs, head, &l->sink, l->modes, l->count, &m);
+			sFillBlack = false;
+			sHead1App = sHead1App || (head == 1 && st == B_OK);
+			head1_sync();
 			cmd_unlock();
-			report("set-mode: head 0 %ux%u@%u.%03u %u kHz total %ux%u -> %s\n", m.hdisplay,
+			report("set-mode: head %d %ux%u@%u.%03u %u kHz total %ux%u -> %s\n", head, m.hdisplay,
 				m.vdisplay, rdcn_mhz(&m) / 1000, rdcn_mhz(&m) % 1000, m.clock_khz, m.htotal, m.vtotal,
 				strerror(st));
+			return st;
+		}
+		/* P3.1a: the node's head (P3.3a: the cookie's); the command lock as SET */
+		case VESA_GET_DPMS_MODE:
+		case VESA_SET_DPMS_MODE:
+		{
+			uint32 w, d = 0;
+			if (!sDpms)
+				return B_UNSUPPORTED;
+			if (atomic_get(&sBu.state) != BU_UP)
+				return B_NO_INIT;
+			if (op == VESA_GET_DPMS_MODE)
+				return user_memcpy(arg, &RDCN_TAIL(sShared)->dpms[head], sizeof(w));
+			if (len < sizeof(w))
+				return B_BAD_VALUE;
+			if (user_memcpy(&w, arg, sizeof(w)) != B_OK)
+				return B_BAD_ADDRESS;
+			while (d < 4 && kDpmsWord[d] != w)
+				d++;
+			if (d == 4)
+				return B_BAD_VALUE;	/* not one state (B_DPMS_REDUCED_ON is not offered) */
+			if (!cmd_lock())
+				return B_BUSY;
+			status_t st = dpms_call(head, d, 0, "set-dpms");
+			cmd_unlock();
 			return st;
 		}
 		/* P2c 2.5: the command lock, B_BUSY to the loser (app_server holds its own write lock) */
@@ -4161,7 +4860,7 @@ rdcn_control(void* cookie, uint32 op, void* arg, size_t len)
 static status_t
 rdcn_read(void* cookie, off_t pos, void* buf, size_t* len)
 {
-	if (cookie == GFX_COOKIE) {
+	if (cookie == GFX_COOKIE || cookie == GFX1_COOKIE) {
 		*len = 0;
 		return B_NOT_ALLOWED;
 	}
@@ -4274,6 +4973,12 @@ rdcn_write(void* cookie, off_t pos, const void* buf, size_t* len)
 			*len = 0;
 		return st;
 	}
+	if (strncmp(cmd, "hpd ", 4) == 0 || strncmp(cmd, "plan-detect ", 12) == 0) {	/* P3.2a */
+		status_t st = cmd_hpd(cmd);
+		if (st != B_OK)
+			*len = 0;
+		return st;
+	}
 	if (strncmp(cmd, "cursor-plan ", 12) == 0) {
 		status_t st = cmd_cursor_plan(cmd, false);
 		if (st != B_OK)
@@ -4281,7 +4986,8 @@ rdcn_write(void* cookie, off_t pos, const void* buf, size_t* len)
 		return st;
 	}
 	if (strncmp(cmd, "validate ", 9) == 0 || strncmp(cmd, "plan-modeset ", 13) == 0
-		|| strncmp(cmd, "modeset ", 8) == 0 || strncmp(cmd, "stream-off ", 11) == 0) {
+		|| strncmp(cmd, "modeset ", 8) == 0 || strncmp(cmd, "stream-off ", 11) == 0
+		|| strncmp(cmd, "dpms ", 5) == 0 || strncmp(cmd, "plan-dpms ", 10) == 0) {
 		status_t st = cmd_head(cmd);
 		if (st != B_OK)
 			*len = 0;
@@ -4345,7 +5051,11 @@ static device_hooks sHooks = {
 EXPORT const char**
 publish_devices(void)
 {
-	sDevices[3] = sDevices[2] != NULL ? gpu3d_node() : NULL;	/* 3D needs the bring-up, so sReady */
+	/* P3.3a, decision 9: the head-1 node while head 1's link has a sink (devfs_rescan_driver
+	 * re-asks); decision 22: or while a client holds it open (the head absent: tail sink 0) */
+	bool head1 = rdcn_head1_node(sHead1Node, sDevices[2] != NULL,
+		sShared != NULL && RDCN_TAIL(sShared)->sink[1] != 0, atomic_get(&sHead1Opens));
+	rdcn_node_slots(&sDevices[2], head1 ? sGfx1Name : NULL, gpu3d_node());
 	return sDevices;
 }
 
@@ -4353,5 +5063,6 @@ EXPORT device_hooks*
 find_device(const char* name)
 {
 	return strcmp(name, DEVICE_NAME) == 0 || strcmp(name, TRACE_DEVICE) == 0
-		|| (sDevices[2] != NULL && strcmp(name, sGfxName) == 0) ? &sHooks : gpu3d_find(name);
+		|| (sDevices[2] != NULL && strcmp(name, sGfxName) == 0)
+		|| (sDevices[3] == sGfx1Name && strcmp(name, sGfx1Name) == 0) ? &sHooks : gpu3d_find(name);
 }

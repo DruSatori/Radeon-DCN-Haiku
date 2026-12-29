@@ -13,13 +13,12 @@
 
 enum { RDCN_HEADS = 2 };
 
-/* VRAM: the GOP surface at 0 (head 0, every mode: P2b.9 D1); slots [8, 56) MiB; reserve [56, 64)
- * (P2c cursor) */
-#define RDCN_SLOT_A		(8ull << 20)	/* reserved (was head 0 ping) */
-#define RDCN_SLOT_B		(24ull << 20)	/* reserved (was head 0 pong) */
-#define RDCN_SLOT_HEAD1		(40ull << 20)
+/* VRAM: the GOP surface at 0 (head 0, every mode: P2b.9 D1); the slot [24, 56) MiB (the wide
+ * desktop's surface, or a dev head-1 mode's, never both; not with a GOP surface that reaches into it:
+ * slot_map); reserve [56, 64) (P2c cursor) */
+#define RDCN_SLOT		(24ull << 20)
+#define RDCN_SLOT_BYTES		(32ull << 20)
 #define RDCN_SLOT_RESERVE	(56ull << 20)
-#define RDCN_SLOT_BYTES		(16ull << 20)
 
 enum { RDCN_MS_DOWN, RDCN_MS_UP, RDCN_MS_DEGRADED, RDCN_MS_DEAD };
 /* rdcn_modeset flags */
@@ -66,8 +65,6 @@ struct rdcn_ms_head {
 	 * turned it off, its mode is relit when a sink lists it again; the head's mode is not in the
 	 * current sink's list */
 	bool gone, relight, lost;
-	dcn_mode filled;	/* head 1: the mode its slot was last filled for (P3.3d decision 21: a
-				 * hotplug relight of that mode keeps the slot, no refill) */
 };
 
 struct rdcn_ms {
@@ -78,20 +75,23 @@ struct rdcn_ms {
 	uint32 real;		/* bit n: real (non-dry) modesets of head n allowed (GATE_MODESET);
 				 * head 0 the native geometry only unless RDCN_REAL_HEAD0_ANY */
 	bool planned;		/* a dry commit ran: DC's state and DMUB pointer are ahead of the hardware */
-	bool node1;		/* P3.3a: the head-1 node is on (setting head1_node): rdcn_ms_set refuses a
-				 * head-0 change while head 1 is live (decision 12, until P3.3c) */
+	bool wide;		/* both heads scan one surface, head 0 its left half, head 1 the right one, each
+				 * at its own list's timing (rdcn_ms_set); stays set while head 1 is unplugged or asleep */
 	bool lit_changed;	/* set by the steps: a head-1 call disturbed the lit head; stuck */
 	uint32 fail[RDCN_HEADS];	/* RDCN_FAIL_* */
 	uint32 fail_dpms;	/* RDCN_FAIL_DPMS_*, once */
 	dcn_mode native;	/* head 0's adopted mode, scanned from the GOP surface */
 	dcn_surface gop;
+	const dcn_mode* l1;	/* head 1's list, for its timing in a wide SET; n1 0: none, head 0's */
+	uint32 n1;
 	struct rdcn_ms_head head[RDCN_HEADS];
 };
 
 /* the surface for m on head (2.2): head 0 -> the GOP surface at the GOP pitch with m's size
- * (P2b.9 D1); head 1 -> its slot. false: m does not fit */
+ * (P2b.9 D1); head 1 -> the slot; wide: each head its half of the slot. false: m does not fit */
 bool rdcn_slot_pick(const struct rdcn_ms* ms, int head, const dcn_mode* m, dcn_surface* s);
-/* 2.3 steps 1-9; m NULL: stream-off (head 1 only). B_BUSY for a second caller */
+/* 2.3 steps 1-9; m NULL: stream-off (head 1 only). A real call is refused while wide. B_BUSY for a
+ * second caller */
 status_t rdcn_modeset(struct rdcn_ms* ms, int head, const dcn_mode* m, uint32 flags);
 /* P2b.9 the accelerant's head-0 list: l[0..*n) (the sink's) cut to the modes a real head-0 call
  * may run now (the geometry lock, sane, a surface, DC validate), native first (inserted if
@@ -105,17 +105,25 @@ status_t rdcn_ms_list(struct rdcn_ms* ms, int head, dcn_mode* l, uint32* n, uint
  * for a head that is off already, changes only the word. A failed ON: head 1 stream-off and stuck;
  * head 0 one retry at native, stuck after it, DEAD (head 1 stuck) if it fails too. While head 0
  * sleeps head 1 takes no real call; a sleeping head no modeset. RDCN_MS_DRY: the step's dry
- * plan (OFF or ON only), the state unchanged. B_BUSY for a second caller
+ * plan (OFF or ON only), the state unchanged. Wide: a real call is head 0's and acts on both heads,
+ * off head 1 first, on head 0 first; the result is head 0's. B_BUSY for a second caller
  */
 status_t rdcn_ms_dpms(struct rdcn_ms* ms, int head, uint32 dpms, uint32 flags);
 struct rdcn_sink;
-/* RDCN_SET_MODE (P2b.9 D2, D5, 9a LIST-MATCH; P3.3a per head, the head's list and sink): m not in
- * l[0..n) (n 0: no list, m itself) or outside the sink's range B_BAD_VALUE (no step, head not
- * stuck); with node1 a head-0 mode other than the live one while head 1 is live B_NOT_ALLOWED (no
- * step, not stuck); else rdcn_modeset(head, the listed entry, 0): the live mode is a no-op. P3.3b:
- * head 1 lit at another timing: validate, then stream-off and the modeset from dark (one lock) */
-status_t rdcn_ms_set(struct rdcn_ms* ms, int head, const struct rdcn_sink* k, const dcn_mode* l,
-	uint32 n, const dcn_mode* m);
+/* RDCN_SET_MODE (P2b.9 D2, D5, 9a LIST-MATCH), head 0's list and sink: m not in l[0..n) (n 0: no
+ * list, m itself) or outside the sink's range B_BAD_VALUE (no step, head not stuck); else
+ * rdcn_modeset(0, the listed entry, 0): the live mode is a no-op. An entry with DCN_MODE_WIDE: head 1
+ * runs its own list's pair of it (ms->l1; none: B_BAD_VALUE); both heads validated, head 1 off if
+ * lit, the slot cleared, head 1 from dark, then head 0. A failure leaves head 0 on its
+ * previous mode and surface (run()'s revert) and head 1 off. Leaving wide: head 0 to the GOP surface, then head 1 off */
+status_t rdcn_ms_set(struct rdcn_ms* ms, const struct rdcn_sink* k, const dcn_mode* l, uint32 n,
+	const dcn_mode* m);
+/* the mode of l1[0..n1) head 1 runs beside head 0's m: m itself if listed, else the first with its
+ * active size, clock, totals and interlace, whatever the sync position and polarity; NULL: none */
+const dcn_mode* rdcn_wide_pair(const dcn_mode* l1, uint32 n1, const dcn_mode* m);
+/* appends to l[0..*n) (head 0's list, capacity max) a DCN_MODE_WIDE copy of each mode with an
+ * rdcn_wide_pair in l1[0..n1) (head 1's) whose wide surface fits, once; the order before is kept */
+void rdcn_wide_list(dcn_mode* l, uint32* n, uint32 max, const dcn_mode* l1, uint32 n1);
 /* P2b.9b fix B: the bring-up's head-0 surface for the GOP's scanout gop (offset, pitch, format
  * read from HUBP0, size from the timing m) and Haiku's boot frame buffer fbw x fbh at fbpitch.
  * ADOPT: plane on gop as before (*out = *gop). REBUILD: the GOP buffer is smaller than the
@@ -163,8 +171,9 @@ rdcn_hpd_polled(uint32 kind, uint32 mask, uint32 l)
 	return l < 32 && (mask >> l & 1) != 0 && rdcn_tmds_link(kind);
 }
 uint32 rdcn_edid_hash(const uint8* e, size_t len);	/* 0: no EDID */
-/* m is in the list (policy) of EDID e and in its range */
-bool rdcn_hp_listed(const uint8* e, size_t len, int policy, const dcn_mode* m);
+/* head's mode is in the list (policy) of EDID e and in its range. Head 1 while wide: the list pairs
+ * with head 0's mode, and a dark head 1 takes that entry as its mode */
+bool rdcn_hp_listed(struct rdcn_ms* ms, int head, const uint8* e, size_t len, int policy);
 /*
  * a rescanned change of head's sink (decision 6). Gone: head 1 live -> stream-off, relit later;
  * head 0 untouched (keeps scanning). Back (or a changed EDID, changed): the head's mode listed by
@@ -174,22 +183,6 @@ bool rdcn_hp_listed(const uint8* e, size_t len, int policy, const dcn_mode* m);
  * head 0 asleep for a head-1 action)
  */
 status_t rdcn_ms_hotplug(struct rdcn_ms* ms, int head, bool present, bool changed, bool listed);
-/* P3.3a (docs/AMDGPU-P3-PLAN.md 2.3, decisions 8-9): a graphics node's open cookie carries its
- * head; rdcn_cookie_head: -1 for any other cookie (the misc node NULL, the trace node 1) */
-#define RDCN_GFX_COOKIE(head)	((void*)(uintptr_t)(2 + (head)))
-static inline int
-rdcn_cookie_head(const void* c)
-{
-	uintptr_t v = (uintptr_t)c;
-	return v == 2 || v == 3 ? (int)(v - 2) : -1;
-}
-/* decision 9: the head-1 node is published only with the setting, the head-0 node published
- * (the load-time checks) and a sink on head 1's link; decision 22 (R8): or while a client holds it open */
-static inline bool
-rdcn_head1_node(bool setting, bool node0, bool sink1, int32 opens)
-{
-	return setting && node0 && (sink1 || opens > 0);
-}
 /* the real calls after the bring-up; lit: the links (bits) whose DIG the firmware left on, conn: head
  * 0's. Another lit link is a clone of head 0: head 1 would reprogram a live link, and a head-0 off or
  * relight fails its "other DIG off" assertion after the writes, so none of them runs */
@@ -198,19 +191,6 @@ rdcn_ms_real(uint32 lit, uint32 conn)
 {
 	return (lit & ~(1u << conn)) != 0 ? 1 | RDCN_REAL_HEAD0_ANY
 		: 3 | RDCN_REAL_HEAD0_ANY | RDCN_REAL_HEAD0_OFF;
-}
-/* the device list from the graphics node on: s[0] it (NULL: not published, then none of them),
- * s[1..3] the head-1 node, the 3D node (NULL: absent) and the end; devfs stops at the first NULL,
- * so no gap; the head-1 node is always s[1] */
-static inline void
-rdcn_node_slots(const char** s, const char* head1, const char* gpu3d)
-{
-	int n = 1;
-	s[1] = s[2] = s[3] = NULL;
-	if (s[0] != NULL && head1 != NULL)
-		s[n++] = head1;
-	if (s[0] != NULL && gpu3d != NULL)
-		s[n] = gpu3d;
 }
 /* the machine with fake steps and the slot allocator (no GPU access); true: pass */
 bool rdcn_ms_selftest(void (*log)(const char* fmt, ...));

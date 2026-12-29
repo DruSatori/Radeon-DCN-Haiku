@@ -25,9 +25,8 @@
  * P3.2a (docs/AMDGPU-P3-PLAN.md 2.2, decision 7): B_ACCELERANT_MODE_COUNT refetches the list when
  * the tail's hotplug generation moved; the private hook RDCN_HOOK_HOTPLUG_SEM returns the
  * driver's hotplug semaphore (RDCN_GET_HOTPLUG_SEM; NULL with the setting hotplug false).
- * P3.3a (docs/AMDGPU-P3-PLAN.md 2.3, decision 8): one image per node; the driver routes every
- * ioctl by the node's head, so the head-1 node's shared info, frame buffer (its slot) and list are
- * head 1's; B_DPMS_MODE reads the tail's word for the area's head; no cursor hooks on head 1.
+ * The wide desktop (setting wide_desktop): a listed mode with virtual_width twice its h_display is
+ * scanned by both heads, from a second frame buffer mapped when it is first needed.
  */
 #include <Accelerant.h>
 #include <OS.h>
@@ -49,16 +48,16 @@ typedef enum bios_type_enum bios_type_enum;
 static struct {
 	int device;
 	bool is_clone;
-	area_id shared_area, fb_area;
+	area_id shared_area, fb_area[2];	/* [1]: the wide modes' surface */
 	const struct vesa_shared_info* shared;
-	void* fb;
+	void* fb[2];
 	sem_id retrace, hotplug;
 	uint32 generation;	/* the tail's when the list was fetched */
 	struct rdcn_modes modes;	/* count 0: the live mode alone */
 	display_mode mode;	/* what SET_DISPLAY_MODE accepted (app_server compares it) */
 	bool cursor;		/* the driver offers the hardware cursor (primary only) */
 	struct rdcn_cursor_move pos;	/* the last position, kept across failed moves */
-} sInfo = { -1, false, -1, -1, NULL, NULL, -1, -1, ~0u };	/* ~0u: no list fetched yet */
+} sInfo = { -1, false, -1, { -1, -1 }, NULL, { NULL, NULL }, -1, -1, ~0u };	/* ~0u: no list fetched yet */
 
 _Static_assert((int)B_RGB32 == RDCN_SPACE_RGB32 && (int)B_RGBA32 == RDCN_SPACE_RGBA32, "color spaces");
 
@@ -76,6 +75,21 @@ get_modes(void)
 		sInfo.generation = g;
 }
 
+/* the frame buffer of the normal (0) or the wide (1) modes, mapped once */
+static status_t
+map_fb(bool wide)
+{
+	area_info info;
+	if (sInfo.fb_area[wide] >= 0)
+		return B_OK;
+	if (ioctl(sInfo.device, wide ? RDCN_CLONE_WIDE_BUFFER : VESA_CLONE_FRAME_BUFFER, &info,
+			sizeof(info)) != 0)
+		return B_ERROR;
+	sInfo.fb_area[wide] = info.area;
+	sInfo.fb[wide] = info.address;
+	return B_OK;
+}
+
 /* the primary and every clone */
 static status_t
 init_common(int device, bool isClone)
@@ -83,7 +97,7 @@ init_common(int device, bool isClone)
 	area_id shared;
 	sInfo.device = device;
 	sInfo.is_clone = isClone;
-	sInfo.fb_area = -1;
+	sInfo.fb_area[0] = sInfo.fb_area[1] = -1;
 	if (ioctl(device, VESA_GET_PRIVATE_DATA, &shared, sizeof(shared)) != 0)
 		return B_ERROR;
 	sInfo.shared_area = clone_area("radeon_dcn shared info", (void**)&sInfo.shared, B_ANY_ADDRESS,
@@ -103,12 +117,14 @@ init_common(int device, bool isClone)
 static void
 uninit_common(void)
 {
-	if (sInfo.fb_area >= 0)
-		delete_area(sInfo.fb_area);
+	for (int i = 0; i < 2; i++) {
+		if (sInfo.fb_area[i] >= 0)
+			delete_area(sInfo.fb_area[i]);
+		sInfo.fb_area[i] = -1;
+	}
 	delete_area(sInfo.shared_area);
-	sInfo.fb_area = sInfo.shared_area = -1;
+	sInfo.shared_area = -1;
 	sInfo.shared = NULL;
-	sInfo.fb = NULL;
 	if (sInfo.is_clone)	/* the primary's fd belongs to app_server */
 		close(sInfo.device);
 }
@@ -116,16 +132,13 @@ uninit_common(void)
 static status_t
 rdcn_init_accelerant(int device)
 {
-	area_info info;
 	status_t st = init_common(device, false);
 	if (st != B_OK)
 		return st;
-	if (ioctl(device, VESA_CLONE_FRAME_BUFFER, &info, sizeof(info)) != 0) {
+	if (map_fb(false) != B_OK) {
 		uninit_common();
 		return B_ERROR;
 	}
-	sInfo.fb_area = info.area;
-	sInfo.fb = info.address;
 	/* a crashed app_server's cursor is replaced, not inherited (2.1); B_OK only when offered */
 	sInfo.cursor = ioctl(device, RDCN_CURSOR_RESET, NULL, 0) == 0;
 	return B_OK;
@@ -221,11 +234,13 @@ rdcn_get_mode_list(display_mode* modes)
 	return B_OK;
 }
 
-/* F3: the head runs exactly m's timing (clock, totals, sync and polarity), not only its size */
+/* F3: the head runs exactly m's timing (clock, totals, sync and polarity), not only its size, and
+ * is wide or not as m */
 static bool
 is_live(const dcn_mode* m)
 {
-	dcn_mode c = rdcn_from_timing(&sInfo.shared->current_mode.timing);
+	dcn_mode c;
+	rdcn_from_display(&sInfo.shared->current_mode, &c);
 	return memcmp(m, &c, sizeof(c)) == 0;
 }
 
@@ -242,6 +257,9 @@ rdcn_set_display_mode(display_mode* mode)
 		m = *e;
 		mode->timing = rdcn_timing(e);
 	}
+	/* before the change: app_server cannot go back when its frame buffer is missing after it */
+	if ((m.flags & DCN_MODE_WIDE) && map_fb(true) != B_OK)
+		return B_ERROR;
 	/* the live timing needs no call (also while head 0 is stuck: app_server's fallback) */
 	if (!is_live(&m) && ioctl(sInfo.device, RDCN_SET_MODE, &m, sizeof(m)) != 0)
 		return errno;	/* the driver's status (Haiku's errno is the status_t) */
@@ -262,7 +280,11 @@ rdcn_get_display_mode(display_mode* mode)
 static status_t
 rdcn_get_frame_buffer_config(frame_buffer_config* config)
 {
-	config->frame_buffer = sInfo.fb;
+	const display_mode* c = &sInfo.shared->current_mode;
+	bool wide = c->virtual_width == 2 * c->timing.h_display;
+	if (map_fb(wide) != B_OK)
+		return B_ERROR;
+	config->frame_buffer = sInfo.fb[wide];
 	config->frame_buffer_dma = NULL;
 	config->bytes_per_row = sInfo.shared->bytes_per_row;
 	return B_OK;
@@ -339,8 +361,7 @@ rdcn_dpms_capabilities(void)
 static uint32
 rdcn_dpms_mode(void)
 {
-	const struct rdcn_tail* t = RDCN_TAIL(sInfo.shared);
-	return t->dpms[t->head & 1];	/* P3.3a: the node's head */
+	return RDCN_TAIL(sInfo.shared)->dpms[0];
 }
 
 static status_t

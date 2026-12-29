@@ -90,7 +90,7 @@ Works (tested on the one machine above):
 Known limitations (from the 0.3.0-1 release notes; 0.3.0-3 has the same features):
 
 * No 3D acceleration, no page flipping.
-* No DPMS (the monitor does not go to sleep), no hotplug (connect the monitor before booting), no multi-monitor, no HDMI audio, no 16-bit or 8-bit colour modes. This describes the released package: the source also has DPMS, hotplug and a second graphics node for a second monitor behind driver settings, all off by default ([DEVELOPER.md](DEVELOPER.md)); an extended desktop over both monitors also needs app_server patches that are not in this branch.
+* No DPMS (the monitor does not go to sleep), no hotplug (connect the monitor before booting), no multi-monitor, no HDMI audio, no 16-bit or 8-bit colour modes. This describes the released package: the source also has DPMS, hotplug and an extended desktop over two monitors behind driver settings, all off by default ([DEVELOPER.md](DEVELOPER.md)). The extended desktop (`wide_desktop true`) works with the stock `app_server` as one wide screen: both monitors run the same mode and the first monitor is the left half.
 * Under load, a rare hardware-cursor move can take longer than 2 ms (a single late pointer frame). The cause is not confirmed.
 * Video playing under the hardware cursor has not been tested.
 * With the hardware cursor, drag images do not appear unless `app_server` is patched (see above).

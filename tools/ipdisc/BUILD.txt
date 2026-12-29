@@ -1,1 +1,18 @@
 Build/run on Haiku: gcc -O2 -Wall -I/boot/system/develop/headers/private -o amdgpu_ipdisc amdgpu_ipdisc.c && ./amdgpu_ipdisc -o discovery.bin [-p <carve-out phys base> | -m]   (-m = opt-in MM_INDEX/MM_DATA read; writes MM_INDEX/MM_INDEX_HI only)
+
+For testers: what would your AMD card need?
+
+1. Copy amdgpu_ipdisc.c to the Haiku computer with the card, open Terminal in that folder and build it:
+   gcc -O2 -Wall -I/boot/system/develop/headers/private -o amdgpu_ipdisc amdgpu_ipdisc.c
+2. Run it with the output going to a file:
+   ./amdgpu_ipdisc -r > report.txt 2>&1
+3. Send report.txt. It is one plain text file; the last lines have the verdict or say what went wrong.
+
+With more than one AMD GPU (for example a processor with graphics plus a card) the first lines of report.txt list them all, and only the first is examined. For the second run: ./amdgpu_ipdisc -r -g 2 > report2.txt 2>&1
+
+The report holds the card's PCI IDs, memory sizes and the versions of its hardware blocks. It holds no computer name, no serial number and nothing about your monitor. The tool only reads, with one exception: on most cards it has to set two index registers (MM_INDEX, MM_INDEX_HI) to reach the table, and it puts them back. Save your work first all the same: it has been run on real hardware on a 780M only.
+
+For developers
+
+Read a tester's report again, on a system with xxd (Haiku has none; elsewhere: cc -o amdgpu_ipdisc amdgpu_ipdisc.c): sed -n 's/^hex: //p' report.txt | xxd -r -p > discovery.bin && ./amdgpu_ipdisc -r -f discovery.bin
+Self-test, from the repository root: cc -g -Wall -Wextra -fsanitize=address,undefined -o /tmp/ipdisc-test tools/ipdisc/test_ipdisc.c && /tmp/ipdisc-test

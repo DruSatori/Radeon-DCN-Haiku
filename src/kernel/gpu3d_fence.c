@@ -12,44 +12,53 @@
 
 int32 g3_live, g3_orphans;
 void (*g3_fence_freed)(struct g3_fence* f);
-/* fences with a completion their waiters have not seen, in order, one reference each. A callback that completes an sp
- * (a transfer) only adds to it, the outermost g3_sp_complete drains it: a chain of transfers must not recurse on the
- * 16 KiB kernel stack */
-static struct g3_fence *sWork, *sWorkTail;
+uint64 g3_visits;
+/* ready waiters whose callback has not run, in order. A callback that completes an sp (a transfer) only adds to it, the
+ * outermost g3_sp_complete drains it: a chain of transfers must not recurse on the 16 KiB kernel stack */
+static struct g3_list sDue;
 static bool sDraining;
 
-static bool
-eval(struct g3_node* n)
+/* n off its list, if any */
+static void
+node_unlink(struct g3_node* n)
 {
-	struct g3_fence* f = n->f;
-	if (f->timeline)
-		return f->signaled >= n->point;
-	if (n->cap == NULL) {	/* WAIT_FOR_SUBMIT: the first payload queued after registration */
-		if (f->payload == NULL)
-			return false;
-		n->cap = f->payload;
-		n->cap->ref++;
-	}
-	return n->cap->done;
+	struct g3_list* l = n->list;
+	if (l == NULL)
+		return;
+	*(n->prev != NULL ? &n->prev->next : &l->head) = n->next;
+	*(n->next != NULL ? &n->next->prev : &l->tail) = n->prev;
+	n->list = NULL;
 }
 
-/* every node that became ready runs its callback; a callback may unregister nodes (g3_node_del keeps f->cur valid),
- * complete other sps (their fences, f included, go on the work list) or drop references */
+/* n, on no list, onto l behind p (NULL: first) */
 static void
-notify(struct g3_fence* f)
+node_link(struct g3_node* n, struct g3_list* l, struct g3_node* p)
 {
-	f->ref++;
-	f->cur = f->nodes;
-	while (f->cur != NULL) {
-		struct g3_node* n = f->cur;
-		f->cur = n->next;
-		if (n->ready || !eval(n))
-			continue;
-		n->ready = true;
-		if (n->fn != NULL)
-			n->fn(n);
-	}
-	g3_fence_put(f);
+	g3_visits++;
+	n->list = l;
+	n->prev = p;
+	n->next = p != NULL ? p->next : l->head;
+	*(p != NULL ? &p->next : &l->head) = n;
+	*(n->next != NULL ? &n->next->prev : &l->tail) = n;
+}
+
+static void
+node_due(struct g3_node* n)
+{
+	node_unlink(n);
+	n->ready = true;
+	node_link(n, &sDue, sDue.tail);
+}
+
+/* n captures the binary payload sp */
+static void
+node_capture(struct g3_node* n, struct g3_sp* sp)
+{
+	n->cap = sp;
+	sp->ref++;
+	n->ready = sp->done;
+	if (!n->ready)
+		node_link(n, &sp->nodes, sp->nodes.tail);
 }
 
 struct g3_fence*
@@ -123,7 +132,10 @@ g3_sp_queue(struct g3_fence* f, uint64 point, struct g3_sp** out)
 	f->payload = sp;
 	if (old != NULL)
 		g3_sp_put(old);
-	notify(f);	/* WAIT_FOR_SUBMIT nodes capture it */
+	for (struct g3_node* n; (n = f->nodes.head) != NULL; ) {	/* WAIT_FOR_SUBMIT nodes capture it */
+		node_unlink(n);
+		node_capture(n, sp);
+	}
 	return B_OK;
 }
 
@@ -143,25 +155,19 @@ g3_sp_complete(struct g3_sp* sp)
 		f->signaled = h->point;
 		g3_sp_put(h);
 	}
-	if (f->listed)
-		g3_fence_put(f);	/* the list holds its own */
-	else {			/* sp's reference goes to the list */
-		f->listed = true;
-		f->work = NULL;
-		if (sWork != NULL)
-			sWorkTail->work = f;
-		else
-			sWork = f;
-		sWorkTail = f;
-	}
+	struct g3_node* n;
+	while ((n = sp->nodes.head) != NULL)
+		node_due(n);
+	while (f->timeline && (n = f->nodes.head) != NULL && n->point <= f->signaled)
+		node_due(n);
+	g3_fence_put(f);
 	if (sDraining)
 		return;
 	sDraining = true;
-	while ((f = sWork) != NULL) {
-		sWork = f->work;
-		f->listed = false;	/* a completion from here on lists it again */
-		notify(f);
-		g3_fence_put(f);
+	while ((n = sDue.head) != NULL) {	/* a callback may unregister any node, one still due too */
+		node_unlink(n);
+		if (n->fn != NULL)
+			n->fn(n);
 	}
 	sDraining = false;
 }
@@ -270,13 +276,19 @@ g3_node_add(struct g3_node* n, struct g3_fence* f, uint64 point, bool wait_submi
 	n->cap = NULL;
 	n->fn = fn;
 	n->arg = arg;
-	n->prev = NULL;
-	n->next = f->nodes;
-	if (f->nodes != NULL)
-		f->nodes->prev = n;
-	f->nodes = n;
+	n->list = NULL;
 	f->ref++;
-	n->ready = eval(n);	/* binary: captures the payload present now */
+	if (f->payload != NULL) {
+		node_capture(n, f->payload);
+		return B_OK;
+	}
+	n->ready = f->timeline && f->signaled >= point;
+	if (!n->ready) {
+		struct g3_node* p = f->nodes.tail;
+		for (; p != NULL && p->point > point; p = p->prev)	/* binary: every point is 0 */
+			g3_visits++;
+		node_link(n, &f->nodes, p);
+	}
 	return B_OK;
 }
 
@@ -284,14 +296,7 @@ void
 g3_node_del(struct g3_node* n)
 {
 	struct g3_fence* f = n->f;
-	if (f->cur == n)
-		f->cur = n->next;
-	if (n->prev != NULL)
-		n->prev->next = n->next;
-	else
-		f->nodes = n->next;
-	if (n->next != NULL)
-		n->next->prev = n->prev;
+	node_unlink(n);
 	if (n->cap != NULL)
 		g3_sp_put(n->cap);
 	n->f = NULL;

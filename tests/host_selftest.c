@@ -2458,13 +2458,13 @@ gpu3d_fence_chain_cases(void)
 	struct deep_w w[5] = { 0 };
 	bool ok = g3_sp_queue(a, 1, &p) == B_OK && g3_transfer(NULL, b, 1, a, 1) == B_OK
 		&& g3_transfer(NULL, a, 2, b, 1) == B_OK;	/* a 1 -> b 1 -> a 2 */
-	for (int i = 0; i < 5; i++)	/* the newest is looked at first: 4, 3, .. 0; 1 waits for a 2 */
+	for (int i = 0; i < 5; i++)	/* called in this order, but 1 waits for a 2 */
 		ok &= g3_node_add(&w[i].n, a, i == 1 ? 2 : 1, false, deep_fn, NULL) == B_OK;
-	w[4].also = &w[3].n;	/* the next one */
+	w[2].also = &w[3].n;	/* the next one */
 	g3_sp_complete(p);
 	g3_sp_put(p);
 	ok &= w[4].calls == 1 && w[3].calls == 0 && w[2].calls == 1 && w[1].calls == 1 && w[0].calls == 1
-		&& g3_query(a, false) == 2 && a->nodes == NULL;
+		&& g3_query(a, false) == 2 && a->ref == 1;
 	/* the last reference of a pending point (a binary payload no wait captured, reset): it completes and is freed */
 	struct g3_fence* c = g3_fence_new(false, false, 0);
 	ok &= g3_sp_queue(c, 0, &p) == B_OK && g3_reset(c) == B_OK && c->ref == 2;
@@ -2475,6 +2475,172 @@ gpu3d_fence_chain_cases(void)
 	g3_fence_put(c);
 	check(ok && g3_live == live0, "gpu3d fence notify: a callback may unregister itself and the next node; a transfer chain"
 		" back into the same fence wakes its later point too; a dropped pending point completes");
+}
+
+/* a waiter that stays registered (a job's wait), notes when it was called and unregisters the nodes in kill */
+struct stay_w {
+	struct g3_node n;
+	struct g3_node* kill[3];
+	int calls, at;
+};
+static int sStayCalls;
+
+static void
+stay_fn(struct g3_node* n)
+{
+	struct stay_w* w = (struct stay_w*)n;
+	w->calls++;
+	w->at = ++sStayCalls;
+	for (int i = 0; i < 3; i++)
+		if (w->kill[i] != NULL)
+			g3_node_del(w->kill[i]);
+}
+
+/* the shapes of waiters and points whose completion must cost their number, not its square */
+enum { W_ONE, W_TWO, W_SELF, W_HOSTILE, W_STAY, W_PAYLOADS, W_N };
+
+/* builds shape k from one pending source, completes it, tears it down. True: all signalled, each waiter called once, no
+ * leak; *items: the points completed and waiters woken, *visits: what completing them took (g3_visits) */
+static bool
+fence_work(int k, uint64* items, uint64* visits)
+{
+	enum { L = G3_CLIENT_POINTS / 4, J = 16384 };	/* J: 64 jobs x 256 waits */
+	int32 live0 = g3_live;
+	struct g3_fence* s = g3_fence_new(true, false, 0);
+	struct g3_fence* t = g3_fence_new(k != W_SELF && k != W_PAYLOADS, false, 0);
+	struct g3_fence* u = g3_fence_new(true, false, 0);
+	struct stay_w* w = calloc(J, sizeof(*w));
+	struct g3_sp *p = NULL, *q = NULL;
+	uint32 links = k == W_HOSTILE || k == W_STAY || k == W_PAYLOADS ? L : G3_CLIENT_POINTS - 1, nw = 0;
+	bool ok = w != NULL && g3_sp_queue(s, 1, &p) == B_OK;
+	if (k == W_ONE || k == W_STAY || k == W_SELF) {	/* t 1 <- s 1, t i + 1 <- t i; or a binary t <- t */
+		ok &= g3_transfer(NULL, t, k == W_SELF ? 0 : 1, s, 1) == B_OK;
+		for (uint32 i = 1; ok && i < links; i++)
+			ok &= g3_transfer(NULL, t, k == W_SELF ? 0 : i + 1, t, k == W_SELF ? 0 : i) == B_OK;
+		*items = 2 * (uint64)links;
+	} else if (k == W_TWO) {	/* t 1 <- s 1, u 1 <- t 1, t 2 <- u 1, .. */
+		ok &= g3_transfer(NULL, t, 1, s, 1) == B_OK;
+		for (uint32 i = 1; ok && i < links; i++)
+			ok &= g3_transfer(NULL, i % 2 ? u : t, i / 2 + 1, i % 2 ? t : u, (i + 1) / 2) == B_OK;
+		*items = 2 * (uint64)links;
+	} else if (k == W_HOSTILE) {	/* a chain of fences, each also signalling t's next point; the rest waits for t's last */
+		struct g3_fence* f = s;
+		g3_fence_get(f);
+		for (uint32 i = 0; ok && i < links; i++) {
+			struct g3_fence* d = g3_fence_new(true, false, 0);
+			ok &= g3_transfer(NULL, d, 1, f, 1) == B_OK && g3_transfer(NULL, t, i + 1, d, 1) == B_OK;
+			g3_fence_put(f);
+			f = d;
+		}
+		g3_fence_put(f);
+		ok &= g3_sp_queue(t, links + 1, &q) == B_OK;
+		for (uint32 i = 0; ok && i < G3_CLIENT_POINTS - 2 * L; i++)
+			ok &= g3_transfer(NULL, u, i + 1, t, links + 1) == B_OK;
+		*items = 4 * (uint64)links;	/* completing p wakes none of them */
+	} else {	/* payloads of one binary fence, each replaced while a waiter has it and transferred on from s */
+		for (uint32 i = 0; ok && i < links; i++)
+			ok &= g3_transfer(NULL, t, 0, s, 1) == B_OK
+				&& g3_node_add(&w[nw++].n, t, 0, false, stay_fn, NULL) == B_OK;
+		*items = 3 * (uint64)links;
+	}
+	for (uint32 i = 0; ok && i < J && (k == W_HOSTILE || k == W_STAY); i++)	/* W_STAY: ready at the first link, and stay */
+		ok &= g3_node_add(&w[nw++].n, t, k == W_STAY ? 1 : links + 1, false, stay_fn, NULL) == B_OK;
+	*items += k == W_STAY ? nw : 0;
+	uint64 v = g3_visits;
+	g3_sp_complete(p);
+	*visits = g3_visits - v;
+	for (uint32 i = 0; i < nw; i++)
+		ok &= w[i].calls == (k == W_HOSTILE ? 0 : 1);
+	if (q != NULL) {
+		g3_sp_complete(q);
+		g3_sp_put(q);
+		ok &= g3_query(u, false) == G3_CLIENT_POINTS - 2 * L;
+	}
+	for (uint32 i = 0; i < nw; i++) {
+		ok &= w[i].calls == 1;
+		g3_node_del(&w[i].n);
+	}
+	ok &= g3_query(t, false) == (!t->timeline ? 1 : k == W_TWO ? (links + 1) / 2 : k == W_HOSTILE ? links + 1 : links);
+	ok &= t->ref == 1;
+	g3_sp_put(p);
+	g3_fence_put(s);
+	g3_fence_put(t);
+	g3_fence_put(u);
+	free(w);
+	return ok && g3_live == live0;
+}
+
+static void
+gpu3d_fence_work_cases(void)
+{
+	static const char* const kShape[W_N] = {
+		"G3_CLIENT_POINTS - 1 transfers in a row on one timeline",
+		"the same between two timelines in turn",
+		"the same on one binary fence (self-transfers)",
+		"8192 links, each signalling a timeline 32768 others wait on",
+		"8192 links on a timeline with 16384 ready job waits still on it",
+		"8192 replaced payloads of one binary fence, a waiter on each"
+	};
+	bool linear = true;
+	for (int k = 0; k < W_N; k++) {
+		uint64 items = 0, visits = 0;
+		bool ok = fence_work(k, &items, &visits) && visits <= 2 * items;
+		say("     %s: %llu nodes looked at for %llu points and waiters%s\n", kShape[k], (unsigned long long)visits,
+			(unsigned long long)items, ok ? "" : " (WRONG)");
+		linear &= ok;
+	}
+	check(linear, "gpu3d fence work: completing points costs what is completed and woken, not times what still waits; every"
+		" waiter called once, nothing left");
+
+	/* registered out of order, woken in point order; callbacks unregister ready and unready nodes, themselves too */
+	int32 live0 = g3_live;
+	static const uint64 kPt[8] = { 5, 1, 3, 9, 3, 2, 4, 7 };	/* w[i] waits for kPt[i] */
+	struct stay_w w[8] = { 0 }, x[5] = { 0 };
+	struct g3_fence* t = g3_fence_new(true, false, 0);
+	struct g3_sp *p = NULL, *q = NULL, *r = NULL;
+	bool ok = true;
+	for (int i = 0; i < 8; i++)
+		ok &= g3_node_add(&w[i].n, t, kPt[i], true, stay_fn, NULL) == B_OK && !w[i].n.ready;
+	sStayCalls = 0;
+	ok &= g3_signal(t, 2) == B_OK && w[1].at == 1 && w[5].at == 2 && sStayCalls == 2;
+	w[2].kill[0] = &w[1].n;	/* called at 2 */
+	w[2].kill[1] = &w[6].n;	/* due, not called yet */
+	w[2].kill[2] = &w[7].n;	/* not ready: 7 */
+	w[4].kill[0] = &w[4].n;	/* itself */
+	ok &= g3_signal(t, 6) == B_OK && w[2].at == 3 && w[4].at == 4 && w[0].at == 5 && sStayCalls == 5 && w[6].calls == 0;
+	ok &= g3_signal(t, 9) == B_OK && w[3].at == 6 && sStayCalls == 6 && w[7].calls == 0;
+	g3_node_del(&w[0].n);
+	g3_node_del(&w[2].n);
+	g3_node_del(&w[3].n);
+	g3_node_del(&w[5].n);
+	ok &= t->ref == 1;
+	g3_fence_put(t);
+	/* binary: 0, 1 and 2 wait for the first payload, 3 for the second, 4 (WAIT_FOR_SUBMIT after a reset) for the third */
+	struct g3_fence* b = g3_fence_new(false, false, 0);
+	ok &= g3_sp_queue(b, 0, &p) == B_OK;
+	for (int i = 0; i < 3; i++)
+		ok &= g3_node_add(&x[i].n, b, 0, false, stay_fn, NULL) == B_OK;
+	ok &= g3_sp_queue(b, 0, &q) == B_OK && g3_node_add(&x[3].n, b, 0, false, stay_fn, NULL) == B_OK && g3_reset(b) == B_OK
+		&& g3_node_add(&x[4].n, b, 0, true, stay_fn, NULL) == B_OK && g3_node_add(&w[0].n, b, 0, true, stay_fn, NULL) == B_OK;
+	x[0].kill[0] = &x[1].n;	/* due */
+	x[0].kill[1] = &x[3].n;	/* not ready: its payload is pending */
+	x[0].kill[2] = &x[4].n;	/* no payload yet */
+	g3_sp_complete(p);
+	ok &= x[0].calls == 1 && x[1].calls == 0 && x[2].calls == 1 && x[3].calls == 0;
+	g3_sp_complete(q);
+	ok &= g3_sp_queue(b, 0, &r) == B_OK && w[0].n.cap == r;
+	g3_sp_complete(r);
+	ok &= x[3].calls == 0 && x[4].calls == 0 && w[0].calls == 2;
+	g3_node_del(&x[0].n);
+	g3_node_del(&x[2].n);
+	g3_node_del(&w[0].n);
+	g3_sp_put(p);
+	g3_sp_put(q);
+	g3_sp_put(r);
+	ok &= b->ref == 1;
+	g3_fence_put(b);
+	check(ok && g3_live == live0, "gpu3d fence order: waiters registered out of point order wake in point order, each at its"
+		" point; a callback may unregister called, due and unready nodes and itself, on a timeline and on a binary");
 }
 
 /* the brute-force first fit: the lowest page index, a multiple of align, starting n free pages */
@@ -3746,6 +3912,7 @@ main(int argc, char** argv)
 	gpu3d_fence_cases();
 	gpu3d_fence_limit_cases();
 	gpu3d_fence_chain_cases();
+	gpu3d_fence_work_cases();
 	gpu3d_heap_cases();
 	gpu3d_vm_cases();
 	gpu3d_submit_cases();

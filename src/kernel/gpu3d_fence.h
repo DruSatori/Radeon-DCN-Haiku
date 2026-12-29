@@ -20,6 +20,10 @@
 #include "dcn_backend.h"
 
 struct g3_fence;
+struct g3_node;
+struct g3_list {
+	struct g3_node *head, *tail;
+};
 
 /*
  * A client's sync points alive, pending or done (a done one stays behind a pending predecessor of its timeline, or
@@ -43,12 +47,13 @@ struct g3_sp {
 	uint64 point;
 	struct g3_fence* f;	/* while pending: the fence it signals (a reference) */
 	struct g3_sp* next;	/* timeline: the next queued point */
+	struct g3_list nodes;	/* binary, while pending: the waiters that captured it */
 };
 
-struct g3_node;
 typedef void (*g3_fn)(struct g3_node* n);
 struct g3_node {
 	struct g3_node *prev, *next;
+	struct g3_list* list;	/* the one it is on; NULL: ready, nothing left to call */
 	struct g3_fence* f;	/* a reference while registered */
 	uint64 point;		/* timeline */
 	struct g3_sp* cap;	/* binary: the captured payload (a reference); NULL until one is queued */
@@ -63,10 +68,7 @@ struct g3_fence {
 	uint64 signaled, last_queued;	/* timeline */
 	struct g3_sp *head, *tail;	/* timeline: queued points not yet in signaled, ascending */
 	struct g3_sp* payload;		/* binary: NULL = none */
-	struct g3_node* nodes;
-	struct g3_node* cur;		/* the node notify() looks at next; g3_node_del moves it on */
-	struct g3_fence* work;		/* the next fence on the work list (gpu3d_fence.c), while listed */
-	bool listed;
+	struct g3_list nodes;		/* not ready: timeline: ascending by point; binary: no payload captured yet */
 	uint64 share_id;		/* 0: never exported */
 };
 
@@ -74,6 +76,8 @@ struct g3_fence {
 extern int32 g3_live;
 /* accounts of closed clients whose points are not all freed yet */
 extern int32 g3_orphans;
+/* waiter nodes moved or looked at since boot: what the self-test bounds the work under the lock with */
+extern uint64 g3_visits;
 /* called (lock held) right before an exported fence (share_id != 0) is freed: the token dies with it */
 extern void (*g3_fence_freed)(struct g3_fence* f);
 
@@ -87,7 +91,8 @@ void g3_fence_put(struct g3_fence* f);
  * one reference to the caller; B_NO_MEMORY */
 status_t g3_sp_queue(struct g3_fence* f, uint64 point, struct g3_sp** out);
 /* completes a pending sp (no-op when done) and wakes the waiters it satisfies, through any chain of transfers, before
- * it returns; called from a waiter's callback: before the outermost call returns. The stack depth is constant */
+ * it returns; called from a waiter's callback: before the outermost call returns. The stack depth is constant, the time
+ * linear in the points completed and the waiters woken */
 void g3_sp_complete(struct g3_sp* sp);
 /* drops a reference (a pending sp is completed first: a dropped job still signals) */
 void g3_sp_put(struct g3_sp* sp);
@@ -107,7 +112,8 @@ status_t g3_reset(struct g3_fence* f);
 uint64 g3_query(const struct g3_fence* f, bool last_queued);
 /* a waiter node on f at point (binary: point 0); wait_submit as GPU3D_WAIT_FOR_SUBMIT; B_BAD_VALUE
  * for a point not queued yet (or a binary without payload) without it. n->ready says whether it is
- * already satisfied (fn is not called for that). */
+ * already satisfied (fn is not called for that).
+ * shortcut: a timeline node walks past the waiters on later points, use a tree if clients wait out of order a lot */
 status_t g3_node_add(struct g3_node* n, struct g3_fence* f, uint64 point, bool wait_submit, g3_fn fn,
 	void* arg);
 void g3_node_del(struct g3_node* n);

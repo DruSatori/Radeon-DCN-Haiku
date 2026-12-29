@@ -1,5 +1,6 @@
 /*
  * Copyright 2026 Druware. Distributed under the terms of the MIT License.
+ * Copyright Advanced Micro Devices, Inc. (header layouts and firmware parts follow Linux's amdgpu_ucode.h and amdgpu_ucode.c)
  *
  * The GFX firmware parts (gfx_fw.h; docs/3D-BRINGUP-SEQUENCE.md 7.2, 7.3).
  * Header layouts (byte offsets) re-expressed from the struct definitions in

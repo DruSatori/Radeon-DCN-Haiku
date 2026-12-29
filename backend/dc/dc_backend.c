@@ -1,5 +1,6 @@
 /*
  * Copyright 2026 Druware. Distributed under the terms of the MIT License.
+ * Copyright Advanced Micro Devices, Inc. (the DC init sequence follows amdgpu_dm_init in Linux's amdgpu_dm.c)
  *
  * Backend #1 (plan P1c 1.2): dcn_backend_ops on top of Linux DC. Every DC
  * call runs on the host's DC worker (run_big_stack), never on the caller's

@@ -1,5 +1,6 @@
 /*
  * Copyright 2026 Druware. Distributed under the terms of the MIT License.
+ * Copyright Advanced Micro Devices, Inc. (packets, fields and the clear state follow Linux's nvd.h, sdma_v6_0_0_pkt_open.h and clearstate_gfx11.h)
  *
  * gfx_ring.h. Register offsets from gc_11_0_0_offset.h, packet layouts and field shifts from
  * Linux nvd.h, sdma_v6_0_0_pkt_open.h and gc_11_0_0_sh_mask.h (65e4fd94, AMD MIT notice),

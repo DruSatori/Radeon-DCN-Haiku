@@ -1,5 +1,6 @@
 /*
  * Copyright 2026 Druware. Distributed under the terms of the MIT License.
+ * Copyright 2014 Advanced Micro Devices, Inc. (the VA_OP and IB flag values follow Linux's amdgpu_drm.h)
  *
  * gpu3d_amdgpu.h -- extension of gpu3d.h for the radeon_dcn kernel driver
  * (docs/3D-KERNEL-INTERFACE.md 4.1).

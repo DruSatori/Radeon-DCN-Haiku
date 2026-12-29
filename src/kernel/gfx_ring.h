@@ -1,5 +1,6 @@
 /*
  * Copyright 2026 Druware. Distributed under the terms of the MIT License.
+ * Copyright Advanced Micro Devices, Inc. (register offsets and values follow Linux's gc_11_0_0_offset.h, osssys_6_0_0_offset.h and gfx_v11_0.c)
  *
  * 3D stages S5-S8 (docs/3D-BRINGUP-SEQUENCE.md 5.4, 9.3, 9.6, 10, 12): the GFX window layout and
  * its placement check, the CP (PM4) and SDMA packets of the ring and IB tests, the ring-buffer

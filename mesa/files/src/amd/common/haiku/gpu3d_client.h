@@ -1,5 +1,6 @@
 /*
  * Copyright 2026 Druware
+ * Copyright 2014 Advanced Micro Devices, Inc. (struct ac_haiku_vamgr follows libdrm's amdgpu_vamgr.c)
  * SPDX-License-Identifier: MIT
  *
  * Private header of the Haiku ac_drm_* backend (docs/3D-MESA-BACKEND-PLAN.md 2.1): the gpu3d client

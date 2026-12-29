@@ -10,6 +10,10 @@ How deqp-vk is built natively on the box and run against RADV over the gpu3d int
 | `run_deqp.py` | runs one case list, one deqp-vk process at a time; a crash or a hang (no status within the timeout: the process is killed) is recorded and the run resumes with the next case; a lost device ends the process (`--deqp-terminate-on-device-lost`) so the next case gets a fresh device; an interrupted run resumes from `results.txt` |
 | `run_subsets.sh` | `run_deqp.py` over several lists, and the kernel's side of each: the syslog lines the run added and the driver's `gpu3d` report before and after |
 
+## Licence
+
+The patches in `patches/` are changes to Apache-2.0 projects (0001 to the Khronos VK-GL-CTS, 0002 to Google's amber) and are under Apache-2.0, not this repository's MIT licence. They are test-only and are not in any package.
+
 ## Version
 
 VK-GL-CTS `vulkan-cts-1.4.7.1` (commit `0d18b347943e5e843529a05c95220e27fe30c538`), the latest 1.4 tag when

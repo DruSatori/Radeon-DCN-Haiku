@@ -1,5 +1,6 @@
 /*
  * Copyright 2026 Druware. Distributed under the terms of the MIT License.
+ * Copyright Advanced Micro Devices, Inc. (dmub_host_sw_init and dmub_host_hw_init follow Linux's amdgpu_dm_dmub.c)
  *
  * DC owns dmub_srv (plan P1c 7): the Haiku counterpart of Linux's
  * dm_dmub_sw_init and dm_dmub_hw_init (amdgpu_dm/amdgpu_dm_dmub.c:162-340,

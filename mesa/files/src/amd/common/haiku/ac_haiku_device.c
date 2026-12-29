@@ -1,5 +1,6 @@
 /*
  * Copyright 2026 Druware
+ * Copyright Advanced Micro Devices, Inc. (the marketing-name table follows libdrm's amdgpu.ids)
  * SPDX-License-Identifier: MIT
  *
  * ac_drm_device on the gpu3d interface: one gpu3d client per /dev/gpu node per process, shared by

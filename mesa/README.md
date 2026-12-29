@@ -18,6 +18,10 @@ This directory is the source of truth; a Mesa tree is always rebuilt from it wit
 `gpu3d.h` and `gpu3d_amdgpu.h` are not copied into `files/`: `apply.sh` takes them from this repository's
 `include/`, so the kernel interface and its Mesa consumer cannot drift apart.
 
+## Licence of the patches
+
+Each patch in `patches/` follows the licence of the Mesa files it changes (MIT). The new files they add carry their own notice: `vulkan_renku.h` (0001) is "Apache-2.0 OR MIT", `wsi_common_renku.cpp` (0002) is MIT.
+
 ## Build (natively on Haiku)
 
 Needs gcc/g++ 13, meson, ninja, `expat_devel` (without it meson downloads expat 2.5.0 as a subproject), python3 with mako, pyyaml and packaging, glslang (for RADV's BVH shaders) and

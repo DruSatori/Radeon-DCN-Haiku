@@ -1,5 +1,6 @@
 /*
  * Copyright 2026 Druware
+ * Copyright Advanced Micro Devices, Inc. (the types, enums and constants follow libdrm's amdgpu.h)
  * SPDX-License-Identifier: MIT
  *
  * Haiku stand-in for libdrm's <amdgpu.h>: the types, enums and constants Mesa's amd code uses from

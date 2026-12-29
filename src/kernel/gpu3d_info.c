@@ -1,5 +1,6 @@
 /*
  * Copyright 2026 Druware. Distributed under the terms of the MIT License.
+ * Copyright Advanced Micro Devices, Inc. (the answers and table parsers follow Linux's amdgpu_kms.c, amdgpu_discovery.c and amdgpu_atomfirmware.c)
  *
  * GPU3D_AMDGPU_INFO answers (gpu3d_info.h). Linux citations: 65e4fd94, drivers/gpu/drm/amd/amdgpu/ unless
  * noted; discovery layouts from amd/include/discovery.h, VBIOS layouts from amd/include/atomfirmware.h.

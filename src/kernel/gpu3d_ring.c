@@ -1,5 +1,6 @@
 /*
  * Copyright 2026 Druware. Distributed under the terms of the MIT License.
+ * Copyright Advanced Micro Devices, Inc. (the job frames follow Linux's gfx_v11_0.c, sdma_v6_0.c and nvd.h)
  *
  * gpu3d_ring.h. Packet fields from Linux nvd.h (PACKET3_RELEASE_MEM_DATA_SEL) and the frames of
  * gfx_v11_0_ring_emit_fence / sdma_v6_0_ring_emit_fence (65e4fd94, AMD MIT notice), re-expressed.

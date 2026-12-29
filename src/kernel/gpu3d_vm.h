@@ -1,5 +1,6 @@
 /*
  * Copyright 2026 Druware. Distributed under the terms of the MIT License.
+ * Copyright Advanced Micro Devices, Inc. (PTE layout and VM geometry follow Linux's gmc_v11_0.c and amdgpu_vm.h)
  *
  * Phase 3.4 step 6 (docs/3D-KERNEL-INTERFACE.md 4.1 VA_OP, 6.3, D3, D12): the per-client GPU VM,
  * portable C (gpu3d_dev.c under the client's bo_lock; the host self-test). Linux's GC 11 geometry

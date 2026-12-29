@@ -1,5 +1,6 @@
 /*
  * Copyright 2026 Druware. Distributed under the terms of the MIT License.
+ * Copyright Advanced Micro Devices, Inc. (the bring-up sequences follow Linux's gfx_v11_0.c, gfxhub_v3_0.c, gmc_v11_0.c, sdma_v6_0.c and ih_v6_0.c)
  *
  * 3D stages S5-S9 (docs/3D-BRINGUP-SEQUENCE.md 3), run by psp.c right after S4 passed, only with
  * the setting gfx_bringup: the GFXHUB (S5, GATE_GC_HUB), the golden registers and constants (S6,

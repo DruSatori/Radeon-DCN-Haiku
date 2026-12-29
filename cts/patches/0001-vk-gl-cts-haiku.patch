@@ -1,3 +1,6 @@
+SPDX-License-Identifier: Apache-2.0
+Changes to the Khronos VK-GL-CTS, under that project's licence; test-only, not packaged.
+
 diff --git a/external/vulkancts/modules/vulkan/memory/vktMemoryMapPlacedTests.cpp b/external/vulkancts/modules/vulkan/memory/vktMemoryMapPlacedTests.cpp
 index 2b3b9e3..2b138eb 100644
 --- a/external/vulkancts/modules/vulkan/memory/vktMemoryMapPlacedTests.cpp

@@ -1,5 +1,6 @@
 /*
  * Copyright 2026 Druware. Distributed under the terms of the MIT License.
+ * Copyright Advanced Micro Devices, Inc. (PTE layout and mapping rules follow Linux's gmc_v11_0.c, amdgpu_vm.h, amdgpu_vm.c and amdgpu_gem.c)
  *
  * Phase 3.4 step 6: the per-client GPU VM (gpu3d_vm.h). Bit layouts from Linux gmc_v11_0.c and
  * amdgpu_vm.h, the mapping rules from amdgpu_vm.c / amdgpu_gem.c (65e4fd94, MIT), re-expressed.

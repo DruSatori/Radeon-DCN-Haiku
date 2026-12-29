@@ -1,5 +1,6 @@
 /*
  * Copyright 2026 Druware
+ * Copyright Advanced Micro Devices, Inc. (ac_drm_query_gpu_info follows libdrm's amdgpu_query_gpu_info)
  * SPDX-License-Identifier: MIT
  *
  * The ac_drm_query_* functions over GPU3D_AMDGPU_INFO (docs/3D-KERNEL-INTERFACE.md 4.3). The kernel

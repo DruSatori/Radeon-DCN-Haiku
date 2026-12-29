@@ -71,6 +71,7 @@ tools/fetch_regs.py ~/rdcn-regs                      # 37 register headers, sha2
 # build
 meson setup ~/build/rdcn --cross-file tools/haiku-x86_64.ini -Dhaiku_sysroot=SYSROOT -Dlinux_regs=$HOME/rdcn-regs
 ninja -C ~/build/rdcn                                # radeon_dcn, radeon_dcn.accelerant, radeon_dcn_p1b
+REGS=$HOME/rdcn-regs tools/check_build.sh ~/build/rdcn SYSROOT   # offline gates, section 3
 ```
 
 `haiku780` in the examples is the ssh name of the developer's test box; use your own. `setup_toolchain.sh` needs the host libraries listed in its header (libisl23, libmpc3, ...) already installed and was tested on arm64 under WSL. Firmware is not in git: `tools/fetch_firmware.sh firmware` downloads it from the linux-firmware GitLab mirror and verifies sha256.
@@ -79,14 +80,14 @@ Kernel add-ons are linked by `tools/link_addon.py`, which makes the Linux-target
 
 ## 3. Offline gates
 
-`tools/check_build.sh BUILDDIR SYSROOT [REF_P1B]` (with `REGS=~/rdcn-regs`) runs the checks that do not need the hardware. From its header:
+`REGS=~/rdcn-regs tools/check_build.sh BUILDDIR SYSROOT [REF_P1B]` runs the checks that do not need the hardware. From its header:
 
 1. ELF shape of the add-on (DYN, only `_KERNEL_` needed, sysv hash, no text relocations, allowed relocation types).
 2. Every undefined symbol is a `_KERNEL_` export; the exports are only the driver API.
 3. DC alone (without dm-lite and the host): the undefined symbol set equals `tools/expected-undefs.txt`. The list contains the DM callbacks DC expects the host to implement (the `dm_*` names), the shim/OS functions (`hdcn_*`), and a few libc names. A new DC file or a new chip changes this set on purpose; update the file in the same change and review the diff.
 4. Static stack depth (`tools/stackdepth.py`) and a register-offset audit (`tools/reg_audit.py`: every register DC can touch on DCN 3.1.4 lies inside BAR5, 0x80000 bytes).
 5. `upstream/` is unmodified (against `MANIFEST.txt`) and `patches/single_asic.diff` regenerates identically.
-6. The licence gate (`tools/license_gate.sh --allow tools/license-allow.txt ...`): every compiled `.c` and `.h` must carry an MIT grant (MIT text or SPDX `MIT` or `GPL-2.0 OR MIT`); a "Software License Agreement" or a GPL-only SPDX id fails. Permissive non-MIT notices (the two HPND DRM headers) are allowed only through `tools/license-allow.txt`, which pins the sha256 of the notice.
+6. The licence gate (`tools/license_gate.sh --allow tools/license-allow.txt ...`) over the directories in `tools/license_dirs.txt` and the fetched register headers (`REGS`; leaving it unset is a failure): every C, C++, assembly, `.inc`, Python and shell file must carry an MIT grant (MIT text or SPDX `MIT` or `GPL-2.0 OR MIT`); a "Software License Agreement", an SPDX id without an MIT option, or GPL text without a `GPL-2.0 OR MIT` SPDX id fails, even next to MIT text. Permissive non-MIT notices (the two HPND DRM headers) are allowed only through `tools/license-allow.txt`, which pins the sha256 of the notice. `tools/test_license_gate.sh` tests the gate itself; `.github/workflows/licence.yml` runs both on every push and pull request.
 7. With `REF_P1B`: the cross-built parity binary has the same ELF shape as one built on the box.
 8. The accelerant's undefined symbols are all `libroot.so` exports, and the host self-test passes.
 
@@ -105,7 +106,7 @@ The default fixture directory is `tests/fixtures`. It holds the EDID dumps and t
 
 ## 4. Packaging
 
-`tools/make_hpkg.sh BUILDDIR FWDIR [HOST]` builds both `.hpkg` files with `package create` on the Haiku box (`package` only exists there), then copies them back to BUILDDIR. It stages `radeon_dcn` and `radeon_dcn.accelerant` under `add-ons/`, adds the `dev/graphics/radeon_dcn` link, writes `data/licenses/radeon_dcn/THIRD-PARTY-NOTICES` (our `LICENSE`, the copyright lines found in the vendored and shim sources, the AMD MIT notice and the HPND notice), and stages the firmware package with `LICENSE.amdgpu` in `data/licenses/`. Package metadata is in `packaging/radeon_dcn.PackageInfo` and `packaging/radeon_dcn_firmware.PackageInfo`; the driver package requires `haiku >= r1~beta6_hrev59866` and `radeon_dcn_firmware`. Bump the version in the PackageInfo file; the output file names are derived from it.
+`REGS=~/rdcn-regs tools/make_hpkg.sh BUILDDIR FWDIR [HOST]` runs the licence gate (it stops if `REGS` is unset or the gate fails), builds both `.hpkg` files with `package create` on the Haiku box (`package` only exists there), then copies them back to BUILDDIR. It stages `radeon_dcn` and `radeon_dcn.accelerant` under `add-ons/`, adds the `dev/graphics/radeon_dcn` link, writes `data/licenses/radeon_dcn/THIRD-PARTY-NOTICES` (our `LICENSE`, the copyright lines found in the vendored and shim sources, the AMD MIT notice and the HPND notice) and `data/licenses/HPND` (the file the `HPND` licence name in the PackageInfo refers to), and stages the firmware package with `LICENSE.amdgpu` in `data/licenses/`. Package metadata is in `packaging/radeon_dcn.PackageInfo` and `packaging/radeon_dcn_firmware.PackageInfo`; the driver package requires `haiku >= r1~beta6_hrev59866` and `radeon_dcn_firmware`. Bump the version in the PackageInfo file; the output file names are derived from it.
 
 Kernel add-ons must come from the system packages hierarchy (`/boot/system/packages`), not `~/config/packages`. For development, loose files in `/boot/system/non-packaged/add-ons/kernel/drivers/` also work, and the driver looks for firmware in `/boot/system/non-packaged/data/firmware/amdgpu/` as well as the package location `/boot/system/data/firmware/amdgpu/`.
 
@@ -137,7 +138,7 @@ Rebasing means re-checking the DM callback list (the DC to host interface change
 
 ## 7. Where licences matter
 
-Do not copy code from GPL-only Linux files into the shim or host; the shim is written from documented semantics ("clean-room", see the header of `shim/include/hdcn_linux.h`). The licence gate enforces MIT on everything compiled. Firmware is never committed (`firmware/amdgpu/*.bin` is git-ignored) and ships only in `radeon_dcn_firmware`.
+Do not copy code from GPL-only Linux files into the shim or host; the shim is written from documented semantics ("clean-room", see the header of `shim/include/hdcn_linux.h`), except the Q4 helpers in `shim/include/drm/drm_fixed.h`, which come from the MIT licensed Linux header of that name (Red Hat). The licence gate enforces MIT on everything compiled. Firmware is never committed (`firmware/amdgpu/*.bin` is git-ignored) and ships only in `radeon_dcn_firmware`.
 
 ## 8. Adding a new DCN chipset
 

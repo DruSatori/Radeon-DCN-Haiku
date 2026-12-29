@@ -1,7 +1,7 @@
 #!/bin/sh
 # Copyright 2026 Druware. Distributed under the terms of the MIT License.
 #
-# [REGS=DIR] check_build.sh BUILDDIR SYSROOT [REF_P1B]
+# REGS=DIR check_build.sh BUILDDIR SYSROOT [REF_P1B]
 # The P1c.0 offline gates (plan 3.3 steps 3-4, 8 row P1c.0). Run in the
 # toolchain environment (. ~/xtools/env.sh) from the repo root.
 #   1 ELF shape: DYN, NEEDED == /boot/system/develop/lib/_KERNEL_ only,
@@ -12,7 +12,8 @@
 #     tools/expected-undefs.txt; the 44 DM callbacks are among them
 #   4 stack (tools/stackdepth.py), register offsets (tools/reg_audit.py)
 #   5 upstream/ unmodified (MANIFEST), patches/ regenerates identically
-#   6 licence gate (with the allowlist)
+#   6 licence gate (with the allowlist) over tools/license_dirs.txt and REGS, the
+#     fetched register headers (tools/fetch_regs.py); REGS unset is a failure
 #   7 with REF_P1B: the cross-built radeon_dcn_p1b has the box build's shape
 #   8 every undefined symbol of radeon_dcn.accelerant is a libroot.so export;
 #     the host selftest (tests/host_selftest.c, native cc or $HOSTCC) passes, its GFX firmware
@@ -124,10 +125,11 @@ python3 -I tools/single_asic.py --src upstream/linux --diff "$T/single.diff"
 cmp -s "$T/single.diff" patches/single_asic.diff && ok "patches/single_asic.diff regenerates identically" \
 	|| bad "patches/single_asic.diff is stale (rerun tools/single_asic.py --diff)"
 echo "== licence"
-sh tools/license_gate.sh --allow tools/license-allow.txt upstream overlay shim src backend include mesa \
-	tools ${REGS:+"$REGS"} > "$T/lic" 2>&1 || fail=1
+# shellcheck disable=SC2046
+sh tools/license_gate.sh --allow tools/license-allow.txt $(cat tools/license_dirs.txt) \
+	${REGS:+"$REGS"} > "$T/lic" 2>&1 || fail=1
 grep -v '^ALLOW' "$T/lic"
-[ -n "${REGS:-}" ] || echo "note: REGS unset; fetched register headers not licence-checked"
+[ -n "${REGS:-}" ] || bad "REGS unset: fetched register headers not licence-checked"
 
 if [ -n "$REF" ]; then
 	echo "== P1b parity (cross build vs box build)"

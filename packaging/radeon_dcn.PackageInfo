@@ -9,9 +9,11 @@ copyrights		{
 	"2026 Druware"
 	"Advanced Micro Devices, Inc."
 	"2008 Keith Packard"
+	"2009 Red Hat Inc."
 }
 licenses		{
 	"MIT"
+	"HPND"
 }
 provides		{
 	radeon_dcn = 0.3.0

@@ -1,0 +1,60 @@
+{
+  "export" : {
+    "preambleMarkdown" : "# Issues\n\nA running log of known issues, bugs, and feature requests.\n\n> **Note:** This file is a markdown export from an I Have Issues document. The source of\n> truth is the `.issues` document, stored as JSON and managed through the I Have Issues\n> app. Edit issues in the app, not in this file.\n\n---\n"
+  },
+  "integrations" : {
+
+  },
+  "issues" : [
+    {
+      "area" : "",
+      "assignees" : [
+
+      ],
+      "comments" : [
+
+      ],
+      "createdAt" : "2026-12-29T01:54:05Z",
+      "description" : "The entire README.md needs to be moved out to read as LLM-Documented-History.md.  README.md needs to be short, descriptive, and intended for consumption by non-technical users. Add an image at the header, description, short summary history, what is left to do and a HowTo get started with it.",
+      "environment" : "",
+      "labels" : [
+
+      ],
+      "notes" : "",
+      "number" : 1,
+      "priority" : "medium",
+      "relations" : [
+
+      ],
+      "remoteLinks" : [
+
+      ],
+      "reported" : "2026-12-29T01:54:05Z",
+      "reportedBy" : "",
+      "resolution" : "",
+      "status" : "open",
+      "stepsToReproduce" : [
+
+      ],
+      "title" : "README.md  reads like AI Pedantic overshare",
+      "type" : "bug",
+      "updatedAt" : "2026-12-29T01:56:22Z",
+      "uuid" : "E9EF2CF1-61C1-4E3A-A681-318D1D3791C1"
+    }
+  ],
+  "labels" : [
+
+  ],
+  "milestones" : [
+
+  ],
+  "people" : [
+
+  ],
+  "project" : {
+    "id" : "BE9A8C49-6210-468A-8BC1-6283B38D0970",
+    "name" : "",
+    "summary" : ""
+  },
+  "schemaVersion" : 1
+}

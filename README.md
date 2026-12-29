@@ -16,7 +16,7 @@ listdev | grep -i -A2 1002
 
 If you see `1900` or `15bf` next to the word `device`, the driver is for you. It has been tested on only one computer so far, so reports are welcome.
 
-Three close relatives, `15c8`, `1901` and `164f`, are not in the download yet. In the next release the driver will check whether the chip matches the 780M, and leave the screen to Haiku if it doesn't. Nobody has tried them yet.
+Three close relatives, `15c8`, `1901` and `164f`, are ready to try. The driver checks whether the chip matches the 780M, and leaves the screen to Haiku if it doesn't. Nobody has tried them yet.
 
 ### Have a different AMD card?
 
@@ -36,24 +36,29 @@ Hold Shift while the computer starts and choose "Use fail-safe video mode". To u
 
 ## What works
 
-In the current download (version 0.3.0-3):
+In the current download (version 0.4.0-1):
 
 * Your desktop at the resolutions your monitor offers, up to about 1920x1080 at 60 Hz. 1440p and 4K are not fully supported yet.
 * Changing resolution in Screen preferences.
 * A mouse pointer drawn by the graphics chip, if you [turn it on](LLM-Documented-History.md#hardware-cursor-optional). With it on, you won't see a picture of files as you drag them.
 
-Not in the download yet, but already in the source code and planned for the next release: monitor sleep, plugging and unplugging monitors, one desktop across two monitors, and early 3D graphics. All are off unless you turn them on.
+These are new and off until you turn them on:
+
+* Letting the monitor sleep: `dpms true`
+* Plugging and unplugging monitors while Haiku runs: `hotplug true`
+* One desktop across two monitors: `wide_desktop true`, then pick the double-width resolution in Screen preferences.
+
+To turn one on, add its line to the text file `/boot/home/config/settings/kernel/drivers/radeon_dcn` (create it if it isn't there) and restart. Early 3D graphics is included too, but it is for developers for now.
 
 ## A short history
 
 * November 20, 2026: work began, building on AMD's own open-source Linux display code.
 * November 23: first preview for testers.
 * November 28: version 0.3.0-3, the first to install on a standard Haiku R1/beta6.
-* December: early 3D graphics, then on December 29 monitor sleep, plugging and two monitors.
+* December: early 3D graphics, then on December 29 version 0.4.0, with monitor sleep, plugging and two monitors.
 
 ## What is left to do
 
-* Publish a new release with the newest features.
 * Show a desktop even when no monitor is connected at startup.
 * Make 3D graphics ready for everyday use.
 * Support higher resolutions.

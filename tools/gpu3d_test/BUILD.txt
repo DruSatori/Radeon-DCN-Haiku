@@ -1,0 +1,25 @@
+Build/run on Haiku from the repo root (talks to the 3D node /dev/gpu/radeon_dcn_<bdf>, published
+only when the setting gfx_bringup is true and the 3D stages S0-S9 passed; fence, bo, vm*, hostile*,
+submit* and hang* also write the dev commands gpu3d, gpu3d-fence, gpu3d-bo, gpu3d-vm, gpu3d-client to
+/dev/misc/radeon_dcn and read its report; gpu3d-fence, gpu3d-bo and gpu3d-vm need the driver setting
+gpu3d_debug true, else the test stops with NOT RUN and exit status 2):
+  gcc -O2 -Wall -Iinclude -o gpu3d_test tools/gpu3d_test/gpu3d_test.c
+  (amdgpu-info decodes with upstream/linux/include/uapi/drm/amdgpu_drm.h; add
+   -DAMDGPU_DRM_H_PATH='"<mesa>/include/drm-uapi/amdgpu_drm.h"' to decode with Mesa's copy instead)
+  ./gpu3d_test info | amdgpu-info | cycles <n> | neg | hold <s> | fence | bo | bo-neg | vm | vm-iso | vm-fault | vm-neg
+               | hostile [N|N+|chain|wait] | hostile-submit [...] | submit | submit-neg | submit-loop <n>
+               | hang-matrix <n> | hang-kill | bank-carry | ctx | wait-idle | cap-map | handles
+               | dma | dma-xeng <n> | dma-neg | dma-hang <n> | dma-inject | dma-hostile [N|N+] [node]
+               | cmp | cmp-xeng <n> | cmp-hang <n>   (step 13: need the driver setting gpu3d_user_compute true)
+               | cmp-hostile [N|N+|N-M] | cmp-hostile-gfx [N|N+|N-M] | cmp-bank-carry | cmp-hang-kill | hang-kill3
+               | hang-kill-gd | cmp-inject   (step 13 C5)
+               | cmp-ib | cmp-ib-time <n> <kib>   (step 13 D19, driver 0.3.0-22: a nested + chained compute IB
+               runs from the kernel's checked copy; the check's SUBMIT cost)
+  ./gpu3d_test soak <seconds> [clients [depth [engines]]]   (step 8 exit test; children are soak-child teams;
+               engines bit 0 (default 1, step 10) adds a DMA copy per batch, bit 1 (step 13) a COMPUTE copy)
+  ./gpu3d_test sched-cpu <seconds>   (the gpu3d scheduler thread's CPU, beside a load)
+hostile* read registers back with gfx_survey -r, which must sit next to gpu3d_test (tools/gfx_survey).
+A job that hangs the ring (a privileged register write stops the CP, an infinite wait) is reset by the
+driver's L1 recovery 2 s later (step 9); only a failed reset (3D DEAD) needs a reboot.
+(bo-child <token> <domain>, hang-child and soak-child are the second teams bo, hang-kill and soak start with load_image.)
+Exit status: 0 = every check passed, 1 = a check failed, 2 = usage, no node or gpu3d_debug not set.

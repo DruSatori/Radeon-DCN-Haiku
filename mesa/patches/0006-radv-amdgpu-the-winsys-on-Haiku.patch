@@ -1,0 +1,156 @@
+From a25f6197e4355819b2a8ff5546da53845dd24123 Mon Sep 17 00:00:00 2001
+From: Drufus <dru@openbcm.com>
+Date: Sat, 5 Dec 2026 10:21:19 -0500
+Subject: [PATCH 4/4] radv/amdgpu: the winsys on Haiku
+
+- buffer map/unmap go through ac_drm_bo_cpu_map/_unmap (the kernel driver maps
+  the BO), as on virtio; no GEM mmap ioctl and no fixed address
+- a submit with no command stream is a dependency job of the radeon_dcn
+  driver (one IB chunk with ib_bytes 0) instead of sync_file merging, so
+  libsync.h is not needed
+- the syncobj sync type comes from the device's sync provider, with the
+  opaque-fd and sync_file import/export taken out
+- vk_drm_syncobj.c, which the runtime builds only with libdrm, is built into
+  RADV, where the amd shim headers are on the include path
+---
+ src/amd/vulkan/meson.build                    |  5 ++++
+ src/amd/vulkan/winsys/amdgpu/radv_amdgpu_bo.c | 11 +++++++++
+ src/amd/vulkan/winsys/amdgpu/radv_amdgpu_cs.c | 23 +++++++++++++++++++
+ .../vulkan/winsys/amdgpu/radv_amdgpu_winsys.c |  9 ++++++++
+ 4 files changed, 48 insertions(+)
+
+diff --git a/src/amd/vulkan/meson.build b/src/amd/vulkan/meson.build
+index 0234b4e6..05cdb4ba 100644
+--- a/src/amd/vulkan/meson.build
++++ b/src/amd/vulkan/meson.build
+@@ -230,6 +230,11 @@ if not with_platform_windows
+   )
+ endif
+ 
++if with_platform_haiku
++  # the runtime builds it only with libdrm; built here it gets the amd shims for xf86drm.h and ioccom.h
++  libradv_files += files('../../vulkan/runtime/vk_drm_syncobj.c')
++endif
++
+ if amd_with_llvm
+   libradv_files += files(
+     'radv_llvm_helper.cpp',
+diff --git a/src/amd/vulkan/winsys/amdgpu/radv_amdgpu_bo.c b/src/amd/vulkan/winsys/amdgpu/radv_amdgpu_bo.c
+index ea782706..ca0e42d7 100644
+--- a/src/amd/vulkan/winsys/amdgpu/radv_amdgpu_bo.c
++++ b/src/amd/vulkan/winsys/amdgpu/radv_amdgpu_bo.c
+@@ -736,6 +736,12 @@ radv_amdgpu_winsys_bo_map(struct radeon_winsys *_ws, struct radeon_winsys_bo *_b
+    }
+ #endif
+ 
++#ifdef __HAIKU__
++   /* No GEM mmap: the kernel driver maps the BO. No fixed address (no VK_EXT_map_memory_placed). */
++   void *data;
++   if (use_fixed_addr || ac_drm_bo_cpu_map(radv_amdgpu_winsys(_ws)->dev, bo->bo, &data))
++      return NULL;
++#else
+    union drm_amdgpu_gem_mmap args;
+    memset(&args, 0, sizeof(args));
+    args.in.handle = bo->bo_handle;
+@@ -748,6 +754,7 @@ radv_amdgpu_winsys_bo_map(struct radeon_winsys *_ws, struct radeon_winsys_bo *_b
+                      radv_amdgpu_winsys(_ws)->fd, args.out.addr_ptr);
+    if (data == MAP_FAILED)
+       return NULL;
++#endif
+ 
+    bo->cpu_map = data;
+    return data;
+@@ -772,7 +779,11 @@ radv_amdgpu_winsys_bo_unmap(struct radeon_winsys *_ws, struct radeon_winsys_bo *
+          ac_drm_bo_cpu_unmap(ws->dev, bo->bo);
+       else
+ #endif
++#ifdef __HAIKU__
++         ac_drm_bo_cpu_unmap(radv_amdgpu_winsys(_ws)->dev, bo->bo);
++#else
+          munmap(bo->cpu_map, bo->base.size);
++#endif
+    }
+    bo->cpu_map = NULL;
+ }
+diff --git a/src/amd/vulkan/winsys/amdgpu/radv_amdgpu_cs.c b/src/amd/vulkan/winsys/amdgpu/radv_amdgpu_cs.c
+index 7c01a41b..e5b3f43a 100644
+--- a/src/amd/vulkan/winsys/amdgpu/radv_amdgpu_cs.c
++++ b/src/amd/vulkan/winsys/amdgpu/radv_amdgpu_cs.c
+@@ -6,7 +6,9 @@
+  */
+ 
+ #include <assert.h>
++#ifndef __HAIKU__
+ #include <libsync.h>
++#endif
+ #include <pthread.h>
+ #include <stdlib.h>
+ #include "drm-uapi/amdgpu_drm.h"
+@@ -1178,6 +1180,24 @@ fail:
+    return result;
+ }
+ 
++#ifdef __HAIKU__
++/* No sync_file on Haiku. An IB chunk with ib_bytes 0 makes the submit a dependency job of the
++ * radeon_dcn kernel driver: it runs on the queue after the waits and then does the signals, which
++ * include the queue syncobj, as any submit. */
++static VkResult
++radv_amdgpu_cs_submit_zero(struct radv_amdgpu_ctx *ctx, enum amd_ip_type ip_type, int queue_idx,
++                           struct radv_winsys_sem_info *sem_info)
++{
++   struct radv_amdgpu_cs_ib_info ib = {.ip_type = ip_type};
++   struct radv_amdgpu_cs_request request = {
++      .ip_type = ip_type,
++      .ring = queue_idx,
++      .number_of_ibs = 1,
++      .ibs = &ib,
++   };
++   return radv_amdgpu_cs_submit(ctx, &request, sem_info);
++}
++#else
+ static VkResult
+ radv_amdgpu_cs_submit_zero(struct radv_amdgpu_ctx *ctx, enum amd_ip_type ip_type, int queue_idx,
+                            struct radv_winsys_sem_info *sem_info)
+@@ -1264,6 +1284,7 @@ radv_amdgpu_cs_submit_zero(struct radv_amdgpu_ctx *ctx, enum amd_ip_type ip_type
+    }
+    return VK_SUCCESS;
+ }
++#endif
+ 
+ static VkResult
+ radv_amdgpu_winsys_cs_submit(struct radeon_winsys_ctx *_ctx, const struct radv_winsys_submit_info *submit,
+@@ -1780,8 +1801,10 @@ radv_amdgpu_cs_submit(struct radv_amdgpu_ctx *ctx, struct radv_amdgpu_cs_request
+       chunks[i].chunk_data = (uint64_t)(uintptr_t)&chunk_data[i];
+ 
+       ib = &request->ibs[i];
++#ifndef __HAIKU__ /* the Haiku zero submit has one empty IB */
+       assert(ib->ib_mc_address && ib->ib_mc_address % ctx->ws->info.ip[ib->ip_type].ib_alignment == 0);
+       assert(ib->size);
++#endif
+ 
+       chunk_data[i].ib_data._pad = 0;
+       chunk_data[i].ib_data.va_start = ib->ib_mc_address;
+diff --git a/src/amd/vulkan/winsys/amdgpu/radv_amdgpu_winsys.c b/src/amd/vulkan/winsys/amdgpu/radv_amdgpu_winsys.c
+index 8d068217..b019c35e 100644
+--- a/src/amd/vulkan/winsys/amdgpu/radv_amdgpu_winsys.c
++++ b/src/amd/vulkan/winsys/amdgpu/radv_amdgpu_winsys.c
+@@ -357,7 +357,16 @@ radv_amdgpu_winsys_query_info(int fd, const BITSET_WORD *debug_flags, bool is_vi
+    info->base.ip[AMD_IP_SDMA].num_queues = MIN2(info->base.ip[AMD_IP_SDMA].num_queues, MAX_RINGS_PER_TYPE);
+    info->base.ip[AMD_IP_COMPUTE].num_queues = MIN2(info->base.ip[AMD_IP_COMPUTE].num_queues, MAX_RINGS_PER_TYPE);
+ 
++#ifdef __HAIKU__
++   info->syncobj_sync_type = vk_drm_syncobj_get_type_from_provider(ac_drm_device_get_sync_provider(dev));
++   /* no opaque fds or sync_files on Haiku: external semaphore and fence queries must not offer them */
++   info->syncobj_sync_type.import_opaque_fd = NULL;
++   info->syncobj_sync_type.export_opaque_fd = NULL;
++   info->syncobj_sync_type.import_sync_file = NULL;
++   info->syncobj_sync_type.export_sync_file = NULL;
++#else
+    info->syncobj_sync_type = vk_drm_syncobj_get_type(fd);
++#endif
+ 
+    /* Determine which context priorities are supported. */
+    for (uint32_t p = RADEON_CTX_PRIORITY_LOW; p <= RADEON_CTX_PRIORITY_REALTIME; p++) {
+-- 
+2.54.0
+

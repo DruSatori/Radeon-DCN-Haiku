@@ -63,7 +63,12 @@
  * set_mode ADOPT with the plane on the GOP surface, no CRC, under
  * GATE_COMMIT; the gate is closed after it); exclusive with the commands
  * above. Settings ~/config/settings/kernel/drivers/radeon_dcn: disabled,
- * fail_at <step>, stop_after <step|none>, framebuffer_accelerant.
+ * fail_at <step>, stop_after <step|none>, framebuffer_accelerant, gpu3d_user_dma (step 10: SUBMIT on engine DMA,
+ * default on, false turns it off; D15), gpu3d_user_compute (step 13: the compute ring and SUBMIT on engine COMPUTE,
+ * default off until the C5 hostile suite, D19), gpu3d_debug (the dev commands of kDebugCmds), gfx_bringup (3D S0-S9, psp.c, gfx.c;
+ * the dev command ih prints the IH counters, read only; after S0-S9 passed the CP gfx ring 0 and
+ * SDMA0 queue 0 stay live, gpu3d-ring <n> runs n WRITE_DATA-IB + fence jobs on each, and the 3D node
+ * /dev/gpu/radeon_dcn_<bus><dev><fn> is published, gpu3d_dev.c).
  * P2a.5: the signature is radeon_dcn.accelerant (framebuffer_accelerant true:
  * framebuffer.accelerant as in P2a.4); RDCN_GET_RETRACE_SEM gives the caller's
  * team a semaphore that a read-only poller thread releases once per frame.
@@ -165,7 +170,7 @@ EXPORT int32 api_version = B_CUR_DRIVER_API_VERSION;
 struct host gHost;
 
 static pci_module_info* sPci;
-static area_id sMmioArea = -1, sCarveArea = -1;
+static area_id sMmioArea = -1, sCarveArea = -1, sGfxArea = -1;
 static uint64 sBar0, sBar0Size;
 static struct dcn_backend* sBackend;
 static int32 sCommandRan;
@@ -175,7 +180,7 @@ static spinlock sReportLock = B_SPINLOCK_INITIALIZER;
 static char sReport[REPORT_SIZE];
 static size_t sReportLen;
 #define TRACE_DEVICE	DEVICE_NAME "_trace"
-static const char* sDevices[] = { DEVICE_NAME, TRACE_DEVICE, NULL, NULL };	/* [2]: graphics */
+static const char* sDevices[] = { DEVICE_NAME, TRACE_DEVICE, NULL, NULL, NULL };	/* [2] graphics, [3] gpu3d */
 #define TRACE_COOKIE	((void*)1)
 #define GFX_COOKIE	((void*)2)
 /* P2a.5; settings framebuffer_accelerant true: the stock one, P2a.4 (plan 3.1 stage 1) */
@@ -253,6 +258,18 @@ static bigtime_t
 now_ns(void)
 {
 	return system_time() * 1000;
+}
+
+/* the backend's read of the PMFW DPM clock table (dc_backend.c do_dpm_clocks), for GPU3D DEV_INFO */
+static void
+dpm_clocks(void* h, uint32 gfxMin, uint32 gfxMax, uint32 memMin, uint32 memMax)
+{
+	struct g3i_hw* g = &gHost.g3;
+	g->gfx_min = gfxMin;
+	g->mem_min = memMin;
+	g->mem_max = memMax;
+	g->gfx_max = gfxMax;	/* last: DEV_INFO switches to the DPM clocks on it */
+	report("smu: PMFW DPM table: GFX %u-%u MHz, memory %u-%u MHz\n", gfxMin, gfxMax, memMin, memMax);
 }
 
 static uint32
@@ -335,7 +352,7 @@ map_carve_out(void)
 	gHost.carve_phys = phys + CARVE_OFFSET;
 	gHost.carve_vram_off = CARVE_OFFSET;
 	gHost.carve_size = CARVE_MAP;
-	sVramSize = vram;
+	gHost.vram_size = sVramSize = vram;
 	/* same mapping as P1b: carve-out system-physical alias, uncached */
 	sCarveArea = map_physical_memory(DRIVER_NAME " carve-out", gHost.carve_phys, CARVE_MAP,
 		B_ANY_KERNEL_ADDRESS | B_UNCACHED_MEMORY, B_KERNEL_READ_AREA | B_KERNEL_WRITE_AREA,
@@ -350,6 +367,19 @@ map_carve_out(void)
 		(unsigned long long)CARVE_OFFSET, (unsigned long long)vram,
 		sCarveArea >= 0 ? "mapped" : strerror(sCarveArea),
 		(unsigned long long)(CARVE_OFFSET + DC_CARVE_OFF), DC_CARVE_SIZE);
+	if (!gHost.gfx)
+		return;
+	/* 3D S1: the GFX staging window, same alias and attributes (psp.c checks its placement) */
+	if (GFX_CARVE_OFFSET + GFX_CARVE_MAP <= vram)
+		sGfxArea = map_physical_memory(DRIVER_NAME " gfx staging", phys + GFX_CARVE_OFFSET,
+			GFX_CARVE_MAP, B_ANY_KERNEL_ADDRESS | B_UNCACHED_MEMORY,
+			B_KERNEL_READ_AREA | B_KERNEL_WRITE_AREA, &virt);
+	if (sGfxArea >= 0)
+		gHost.gfx_carve = virt;
+	report("carve-out: GFX staging window VRAM 0x%llx + 0x%llx %s\n",
+		(unsigned long long)GFX_CARVE_OFFSET, (unsigned long long)GFX_CARVE_MAP,
+		sGfxArea >= 0 ? "mapped" : "NOT mapped (3D path off)");
+	gHost.gfx = sGfxArea >= 0;
 }
 
 static void
@@ -363,10 +393,12 @@ free_all(void)
 	worker_stop();
 	if (sCarveArea >= 0)
 		delete_area(sCarveArea);
+	if (sGfxArea >= 0)
+		delete_area(sGfxArea);
 	if (sMmioArea >= 0)
 		delete_area(sMmioArea);
-	sCarveArea = sMmioArea = -1;
-	gHost.carve = NULL;
+	sCarveArea = sMmioArea = sGfxArea = -1;
+	gHost.carve = gHost.gfx_carve = NULL;
 	gHost.mmio = NULL;
 	psp_free();
 	free(gHost.vbios);
@@ -712,6 +744,20 @@ init_driver(void)
 	}
 	gHost.mmio = virt;
 	gHost.mmio_size = bar5Size;
+	/* 3D S0-S8 (docs/3D-BRINGUP-SEQUENCE.md 3): off by default; off, nothing of it runs */
+	void* set = load_driver_settings(DRIVER_NAME);
+	gHost.gfx = get_driver_boolean_parameter(set, "gfx_bringup", false, true);
+	gHost.user_dma = get_driver_boolean_parameter(set, "gpu3d_user_dma", true, true);
+	gHost.user_compute = get_driver_boolean_parameter(set, "gpu3d_user_compute", false, true);
+	gHost.debug3d = get_driver_boolean_parameter(set, "gpu3d_debug", false, true);
+	if (gHost.user_compute)
+		report("settings: gpu3d_user_compute true: the compute ring (MEC ME1 pipe 0 queue 0) after S8, SUBMIT on"
+			" engine COMPUTE (step 13)\n");
+	if (set != NULL)
+		unload_driver_settings(set);
+	if (gHost.gfx)
+		report("settings: gfx_bringup true: GFX firmware, EnableGfxImu and the RLC bootload poll"
+			" after the PSP's DMCUB load, then the GFXHUB, CP and SDMA ring tests (3D S0-S8)\n");
 	map_carve_out();
 
 	uint32 strap = rd(NBIO_STRAP0);
@@ -754,6 +800,7 @@ init_driver(void)
 		.fb_mc_base = gHost.fb_mc_base,
 		.fb_phys_base = gHost.carve_phys - gHost.carve_vram_off,
 		.dmub_cmd = host_dmub_cmd,
+		.dpm_clocks = gHost.gfx ? dpm_clocks : NULL,	/* 3D off: no SMU message of ours */
 	};
 	adopt_at_load();
 	/* DIG stride 0x400, HPD 0x20 (dcn_3_1_4_offset.h); shortcut: HPD instance = DIG, true on
@@ -3954,6 +4001,9 @@ uninit_driver(void)
 		atomic_set(&sAdoptStop, 1);
 		wait_for_thread(sAdoptThread, &r);
 	}
+	gfx_engines_stop("unload");	/* the CP and SDMA0 rings stay live after the bring-up (3D step 3) */
+	gpu3d_free();
+	gfx_ih_stop("unload");	/* the handler's code is in this add-on */
 	/* do not leave the PSP pointing at our ring (as P1b) */
 	if (gHost.mmio != NULL) {
 		gHost.gate = GATE_DMUB;
@@ -4139,6 +4189,10 @@ rdcn_read(void* cookie, off_t pos, void* buf, size_t* len)
 	return B_OK;
 }
 
+/* refused without the setting gpu3d_debug: they reach any client's objects, or run the compute HQD experiment (the
+ * reports gpu3d, gpu3d-client, gpu3d-banks, cmp-survey and ih stay) */
+static const char* const kDebugCmds[] = { "gpu3d-vm", "gpu3d-bo", "gpu3d-fence", "cmp-ring", "cmp-reset" };
+
 static status_t
 rdcn_write(void* cookie, off_t pos, const void* buf, size_t* len)
 {
@@ -4163,6 +4217,47 @@ rdcn_write(void* cookie, off_t pos, const void* buf, size_t* len)
 		restore_interrupts(cs);
 		report("report: cleared\n");
 		return B_OK;
+	}
+	for (size_t i = 0; !gHost.debug3d && i < sizeof(kDebugCmds) / sizeof(kDebugCmds[0]); i++)
+		if (strncmp(cmd, kDebugCmds[i], strlen(kDebugCmds[i])) == 0) {
+			report("%s: refused: needs the driver setting gpu3d_debug true\n", kDebugCmds[i]);
+			*len = 0;
+			return B_NOT_ALLOWED;
+		}
+	if (strcmp(cmd, "ih") == 0) {	/* 3.2: the IH counters (read only) */
+		gfx_ih_report();
+		return B_OK;
+	}
+	if (strncmp(cmd, "gpu3d-ring ", 11) == 0) {	/* 3D step 3: n jobs on each live ring */
+		const char* p = cmd + 11;
+		uint32 n = parse_num(&p);
+		if (*p != '\0' || n < 1 || n > 1000000) {
+			*len = 0;
+			return B_BAD_VALUE;
+		}
+		int32 missed = atomic_get(&sPollMissed);
+		status_t st = gfx_run_test(n);
+		report("gpu3d-ring: retrace poller missed %d frames during the run\n",
+			atomic_get(&sPollMissed) - missed);
+		if (st != B_OK)
+			*len = 0;
+		return st;
+	}
+	if (strncmp(cmd, "cmp-", 4) == 0) {	/* 3D step 13 C0/C1: the MEC compute HQD experiment (gfx.c) */
+		status_t st = gfx_cmp_command(cmd);
+		if (st != B_OK)
+			*len = 0;
+		return st;
+	}
+	if (strncmp(cmd, "gpu3d", 5) == 0) {	/* 3D steps 4-5: counters and kernel jobs (gpu3d_dev.c) */
+		status_t st = gpu3d_command(cmd);
+		if (st == B_OK && strcmp(cmd, "gpu3d") == 0)	/* step 9: the hang matrix's display check */
+			report("gpu3d: retrace poller missed %d frames since it started\n", atomic_get(&sPollMissed));
+		if (st != B_DEV_INVALID_IOCTL) {
+			if (st != B_OK)
+				*len = 0;
+			return st;
+		}
 	}
 	if (strcmp(cmd, "selftest") == 0) {
 		worker_selftest();
@@ -4250,6 +4345,7 @@ static device_hooks sHooks = {
 EXPORT const char**
 publish_devices(void)
 {
+	sDevices[3] = sDevices[2] != NULL ? gpu3d_node() : NULL;	/* 3D needs the bring-up, so sReady */
 	return sDevices;
 }
 
@@ -4257,5 +4353,5 @@ EXPORT device_hooks*
 find_device(const char* name)
 {
 	return strcmp(name, DEVICE_NAME) == 0 || strcmp(name, TRACE_DEVICE) == 0
-		|| (sDevices[2] != NULL && strcmp(name, sGfxName) == 0) ? &sHooks : NULL;
+		|| (sDevices[2] != NULL && strcmp(name, sGfxName) == 0) ? &sHooks : gpu3d_find(name);
 }

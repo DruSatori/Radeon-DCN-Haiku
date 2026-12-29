@@ -4,7 +4,7 @@
 |---|---|
 | Tree | Linux, `torvalds/linux.git` |
 | Commit | `65e4fd942f72a9dba0e4e257290c4fa1aa756854` (post 7.4-rc3, 2026-11-19), the measured tree |
-| Vendored | `upstream/linux/` (636 files, unmodified, `upstream/MANIFEST.txt` sha256 per file) |
+| Vendored | `upstream/linux/` (637 files, unmodified, `upstream/MANIFEST.txt` sha256 per file) |
 | Not vendored | `upstream/EXCLUDED.txt` (licence) |
 | Fetched at configure time | 37 generated register headers, `tools/MANIFEST.regs.sha256` |
 | Local changes | none in `upstream/`; the single-ASIC transform (`tools/single_asic.py`, diff in `patches/single_asic.diff`) is applied to build-directory copies |

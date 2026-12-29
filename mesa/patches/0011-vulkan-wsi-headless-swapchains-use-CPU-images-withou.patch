@@ -1,0 +1,37 @@
+From b03cc7202a5542a20d644cc3d741dad7b14150bf Mon Sep 17 00:00:00 2001
+From: Drufus <dru@openbcm.com>
+Date: Sat, 5 Dec 2026 20:41:16 -0500
+Subject: [PATCH] vulkan/wsi: headless swapchains use CPU images without libdrm
+
+wsi_headless_surface_create_swapchain asks for WSI_IMAGE_TYPE_DRM images
+for every driver that is not a software rasterizer, but the DRM image
+type only exists with HAVE_LIBDRM. On Haiku (no libdrm) RADV reached
+UNREACHABLE("Invalid image type") in get_blit_type on the first headless
+swapchain (VK-GL-CTS
+dEQP-VK.synchronization2.internally_synchronized_queues.headless_debug_utils_wsi).
+A headless swapchain never presents, so linear images in host-visible
+memory, as for a software driver, are enough.
+---
+ src/vulkan/wsi/wsi_common_headless.c | 6 +++++-
+ 1 file changed, 5 insertions(+), 1 deletion(-)
+
+diff --git a/src/vulkan/wsi/wsi_common_headless.c b/src/vulkan/wsi/wsi_common_headless.c
+index 05906d4..8dc0a76 100644
+--- a/src/vulkan/wsi/wsi_common_headless.c
++++ b/src/vulkan/wsi/wsi_common_headless.c
+@@ -522,7 +522,11 @@ wsi_headless_surface_create_swapchain(VkIcdSurfaceBase *icd_surface,
+    struct wsi_base_image_params *image_params = NULL;
+    struct wsi_cpu_image_params cpu_params;
+    struct wsi_drm_image_params drm_params;
+-   if (wsi_device->sw) {
++   bool cpu = wsi_device->sw;
++#ifndef HAVE_LIBDRM
++   cpu = true; /* WSI_IMAGE_TYPE_DRM needs libdrm: linear CPU images, as for a software driver */
++#endif
++   if (cpu) {
+       cpu_params = (struct wsi_cpu_image_params) {
+          .base.image_type = WSI_IMAGE_TYPE_CPU,
+       };
+-- 
+2.54.0
+

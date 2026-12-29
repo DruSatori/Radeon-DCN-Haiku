@@ -1,0 +1,45 @@
+From 48f58ec45ec15e24d269c70c8cfe0cdaa6fe74c8 Mon Sep 17 00:00:00 2001
+From: Drufus <dru@openbcm.com>
+Date: Sat, 5 Dec 2026 10:46:12 -0500
+Subject: [PATCH] radv: Offer the RenkuOS surface on Haiku.
+
+With VK_USE_PLATFORM_RENKU (-Dplatforms=haiku, RenkuOS patch 6), RADV counts as having a window
+system (RADV_USE_WSI_PLATFORM): VK_KHR_surface, VK_KHR_swapchain and the rest of the WSI
+extensions, and it offers VK_RENKU_surface, as RenkuOS patch 8 does for lavapipe. The swapchain
+takes the renku back end's CPU image path (RenkuOS patch 7): RADV renders, blits into a host
+buffer, and the present copies that into the view's BBitmap.
+---
+ src/amd/vulkan/radv_instance.c | 3 +++
+ src/amd/vulkan/radv_wsi.h      | 2 +-
+ 2 files changed, 4 insertions(+), 1 deletion(-)
+
+diff --git a/src/amd/vulkan/radv_instance.c b/src/amd/vulkan/radv_instance.c
+index 8933c67..4b93bec 100644
+--- a/src/amd/vulkan/radv_instance.c
++++ b/src/amd/vulkan/radv_instance.c
+@@ -219,6 +219,9 @@ static const struct vk_instance_extension_table radv_instance_extensions_support
+ #ifdef VK_USE_PLATFORM_XLIB_XRANDR_EXT
+    .EXT_acquire_xlib_display = true,
+ #endif
++#ifdef VK_USE_PLATFORM_RENKU
++   .RENKU_surface = true,
++#endif
+ #ifdef VK_USE_PLATFORM_DISPLAY_KHR
+    .KHR_display = true,
+    .KHR_get_display_properties2 = true,
+diff --git a/src/amd/vulkan/radv_wsi.h b/src/amd/vulkan/radv_wsi.h
+index 2ab3107..5202322 100644
+--- a/src/amd/vulkan/radv_wsi.h
++++ b/src/amd/vulkan/radv_wsi.h
+@@ -14,7 +14,7 @@
+ #include "radv_physical_device.h"
+ 
+ #if defined(VK_USE_PLATFORM_WAYLAND_KHR) || defined(VK_USE_PLATFORM_XCB_KHR) || defined(VK_USE_PLATFORM_XLIB_KHR) ||   \
+-   defined(VK_USE_PLATFORM_DISPLAY_KHR)
++   defined(VK_USE_PLATFORM_DISPLAY_KHR) || defined(VK_USE_PLATFORM_RENKU)
+ #define RADV_USE_WSI_PLATFORM
+ #endif
+ 
+-- 
+2.54.0
+

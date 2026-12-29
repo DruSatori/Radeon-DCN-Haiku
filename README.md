@@ -4,7 +4,7 @@
 
 ## Status
 
-As of November 28, 2026 the 2D work is complete and a release for x86_64 is available on the [Releases page](https://github.com/DruSatori/Radeon-DCN-Haiku/releases). The current package is `radeon_dcn` 0.3.0-3 (features as 0.3.0-1: 2D desktop, any mode in the monitor's EDID list up to a 165 MHz pixel clock, optional hardware cursor, firmware package `radeon_dcn_firmware-20261019-1`). 3D acceleration is in progress on the branch `3d-phase-3.0` and is not in any release, see [3D-PROJECT.md](3D-PROJECT.md).
+As of November 28, 2026 the 2D work is complete and a release for x86_64 is available on the [Releases page](https://github.com/DruSatori/Radeon-DCN-Haiku/releases). The current package is `radeon_dcn` 0.3.0-3 (features as 0.3.0-1: 2D desktop, any mode in the monitor's EDID list up to a 165 MHz pixel clock, optional hardware cursor, firmware package `radeon_dcn_firmware-20261019-1`). The source also contains experimental 3D support, off by default (driver setting `gfx_bringup`) and not in any release, see [3D-PROJECT.md](3D-PROJECT.md).
 
 This project is kept out of the Haiku source tree and is installed as a package. The reason is not that the code is under the GPL: the code taken from Linux `amdgpu` is MIT (and a few files HPND) licensed, and the driver's own code is MIT. The reasons are the size of the port (a vendored subset of about 640 files from the Linux tree, plus a Linux API shim) which is too large to merge into Haiku in pieces, and that the AMD firmware is not open source (see Licence). Whether to propose it for Haiku is a separate decision for later, once the driver is stable.
 
@@ -114,5 +114,5 @@ The firmware is AMD's, taken unmodified from `linux-firmware`, and is covered by
 ## More
 
 * [DEVELOPER.md](DEVELOPER.md): building the driver, architecture, packaging, and how to add another DCN chipset.
-* [3D-PROJECT.md](3D-PROJECT.md): the planned 3D work.
+* [3D-PROJECT.md](3D-PROJECT.md): the 3D work, its status and the original plan.
 * Plans of the earlier development phases are retired from the tree; they are available at the tag `v0.3.0-1`.

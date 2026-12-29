@@ -1,0 +1,131 @@
+From 57c277cdd700cf40a659a7b2052d00eaf255a0cf Mon Sep 17 00:00:00 2001
+From: Drufus <dru@openbcm.com>
+Date: Sat, 5 Dec 2026 22:05:27 -0500
+Subject: [PATCH] radv: no transform feedback, GDS OA or performance queries on
+ Haiku
+
+The Haiku kernel (radeon_dcn gpu3d) has no GDS, GWS or OA. GFX11 NGG
+streamout needs GDS ordered append, so VK_EXT_transform_feedback
+(transformFeedback, geometryStreams, transformFeedbackPreservesProvokingVertex)
+is not offered, nor VK_EXT_primitives_generated_query, which depends on
+it. A shader that only has the streamout SGPRs because it was compiled
+separately (shader objects, DGC with tessellation or a geometry shader)
+no longer asks the queue for an OA buffer, whose allocation failed and
+lost the device.
+
+VK_KHR_performance_query needs the stable power state, which the kernel
+cannot set (ac_drm_cs_ctx_stable_pstate).
+
+A kernel client has 4096 BO handles (G3_SLOTS), RADV's own included:
+maxMemoryAllocationCount is 4096, the Vulkan minimum, not UINT32_MAX.
+---
+ src/amd/vulkan/radv_cmd_buffer.c      |  8 ++++++--
+ src/amd/vulkan/radv_physical_device.c | 24 +++++++++++++++---------
+ 2 files changed, 21 insertions(+), 11 deletions(-)
+
+diff --git a/src/amd/vulkan/radv_cmd_buffer.c b/src/amd/vulkan/radv_cmd_buffer.c
+index 55d3168..1d0a67e 100644
+--- a/src/amd/vulkan/radv_cmd_buffer.c
++++ b/src/amd/vulkan/radv_cmd_buffer.c
+@@ -45,6 +45,7 @@
+ #include "aco_interface.h"
+ 
+ #include "util/compiler.h"
++#include "util/detect_os.h"
+ #include "util/fast_idiv_by_const.h"
+ #include "util/perf/u_trace.h"
+ 
+@@ -9233,8 +9234,11 @@ radv_bind_pre_rast_shader(struct radv_cmd_buffer *cmd_buffer, const struct radv_
+       cmd_buffer->state.dirty |= RADV_CMD_DIRTY_STREAMOUT_BUFFER;
+ 
+       if (pdev->info.gfx_level >= GFX11 && pdev->info.gfx_level < GFX12) {
+-         /* GFX11-11.7 need GDS OA for streamout. */
+-         cmd_buffer->queue_state.gds_oa_needed = true;
++         /* GFX11-11.7 need GDS OA for streamout. Haiku has no OA (and no transform feedback): there only a shader
++          * that writes streamout needs it, not one that has the streamout SGPRs because it was compiled separately
++          * (shader objects with tessellation or a geometry shader). */
++         if (!DETECT_OS_HAIKU || shader->info.so.enabled_stream_buffers_mask)
++            cmd_buffer->queue_state.gds_oa_needed = true;
+       }
+    }
+ 
+diff --git a/src/amd/vulkan/radv_physical_device.c b/src/amd/vulkan/radv_physical_device.c
+index 533e130..c876cc0 100644
+--- a/src/amd/vulkan/radv_physical_device.c
++++ b/src/amd/vulkan/radv_physical_device.c
+@@ -62,6 +62,10 @@ radv_perf_query_supported(const struct radv_physical_device *pdev)
+ {
+    const struct radv_instance *instance = radv_physical_device_instance(pdev);
+ 
++   /* On Haiku the kernel cannot set the stable power state the counters need (ac_drm_cs_ctx_stable_pstate). */
++   if (DETECT_OS_HAIKU)
++      return false;
++
+    /* SQTT / SPM interfere with the register states for perf counters. */
+    return pdev->info.gfx_level >= GFX10_3 && pdev->info.gfx_level <= GFX12 &&
+           !(instance->vk.trace_mode & RADV_TRACE_MODE_RGP);
+@@ -922,7 +926,7 @@ radv_physical_device_get_supported_extensions(const struct radv_physical_device
+ #endif
+       .EXT_primitive_restart_index = true,
+       .EXT_primitive_topology_list_restart = true,
+-      .EXT_primitives_generated_query = true,
++      .EXT_primitives_generated_query = !DETECT_OS_HAIKU, /* needs VK_EXT_transform_feedback */
+       .EXT_private_data = true,
+       .EXT_provoking_vertex = true,
+       .EXT_queue_family_foreign = true,
+@@ -951,7 +955,8 @@ radv_physical_device_get_supported_extensions(const struct radv_physical_device
+ #endif
+       .EXT_texel_buffer_alignment = true,
+       .EXT_tooling_info = true,
+-      .EXT_transform_feedback = true,
++      /* GFX11 streamout needs GDS ordered append, which the Haiku kernel does not offer. */
++      .EXT_transform_feedback = !DETECT_OS_HAIKU,
+       .EXT_vertex_attribute_divisor = true,
+       .EXT_vertex_input_dynamic_state = !pdev->use_llvm,
+       .EXT_ycbcr_2plane_444_formats = true,
+@@ -1181,8 +1186,8 @@ radv_physical_device_get_features(const struct radv_physical_device *pdev, struc
+       .vertexAttributeInstanceRateZeroDivisor = true,
+ 
+       /* VK_EXT_transform_feedback */
+-      .transformFeedback = true,
+-      .geometryStreams = true,
++      .transformFeedback = !DETECT_OS_HAIKU,
++      .geometryStreams = !DETECT_OS_HAIKU,
+ 
+       /* VK_EXT_memory_priority */
+       .memoryPriority = true,
+@@ -1271,7 +1276,7 @@ radv_physical_device_get_features(const struct radv_physical_device *pdev, struc
+ 
+       /* VK_EXT_provoking_vertex */
+       .provokingVertexLast = true,
+-      .transformFeedbackPreservesProvokingVertex = true,
++      .transformFeedbackPreservesProvokingVertex = !DETECT_OS_HAIKU,
+ 
+       /* VK_EXT_extended_dynamic_state2 */
+       .extendedDynamicState2 = true,
+@@ -1375,9 +1380,9 @@ radv_physical_device_get_features(const struct radv_physical_device *pdev, struc
+       .shaderIntegerFunctions2 = true,
+ 
+       /* VK_EXT_primitives_generated_query */
+-      .primitivesGeneratedQuery = true,
+-      .primitivesGeneratedQueryWithRasterizerDiscard = true,
+-      .primitivesGeneratedQueryWithNonZeroStreams = true,
++      .primitivesGeneratedQuery = !DETECT_OS_HAIKU,
++      .primitivesGeneratedQueryWithRasterizerDiscard = !DETECT_OS_HAIKU,
++      .primitivesGeneratedQueryWithNonZeroStreams = !DETECT_OS_HAIKU,
+ 
+       /* VK_EXT_non_seamless_cube_map */
+       .nonSeamlessCubeMap = true,
+@@ -1843,7 +1848,8 @@ radv_get_physical_device_properties(struct radv_physical_device *pdev)
+       .maxUniformBufferRange = UINT32_MAX,
+       .maxStorageBufferRange = UINT32_MAX,
+       .maxPushConstantsSize = MAX_PUSH_CONSTANTS_SIZE,
+-      .maxMemoryAllocationCount = UINT32_MAX,
++      /* Haiku: a kernel client has G3_SLOTS (4096) BO handles, RADV's own BOs included; 4096 is the Vulkan minimum. */
++      .maxMemoryAllocationCount = DETECT_OS_HAIKU ? 4096 : UINT32_MAX,
+       .maxSamplerAllocationCount = 64 * 1024,
+       .bufferImageGranularity = 1,
+       .sparseAddressSpaceSize = enable_sparse ? pdev->info.virtual_address_max : 0,
+-- 
+2.54.0
+

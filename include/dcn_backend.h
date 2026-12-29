@@ -138,6 +138,8 @@ typedef struct dcn_host_ops {		/* host -> backend */
 	/* each DMUB inbox1 command (64 bytes) before it is published; the host's gate then
 	 * decides the publishing register write; may be NULL */
 	void (*dmub_cmd)(void* h, const uint32* cmd);
+	/* after dc_create: the PMFW DPM clock table's GFX and memory min/max, MHz; may be NULL */
+	void (*dpm_clocks)(void* h, uint32 gfx_min, uint32 gfx_max, uint32 mem_min, uint32 mem_max);
 } dcn_host_ops;
 
 typedef struct dcn_backend_ops {	/* core -> backend; 21 ops */

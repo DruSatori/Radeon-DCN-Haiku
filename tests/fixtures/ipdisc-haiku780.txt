@@ -1,0 +1,86 @@
+# tools/ipdisc/amdgpu_ipdisc -o discovery.bin -m on haiku780 (2026-12-04; -m writes MM_INDEX/MM_INDEX_HI, saved and restored)
+GPU 1002:1900 rev c4 at 101:0:0
+BAR0 FB   0x7c00000000 size 0x10000000
+BAR5 MMIO 0xdc600000 size 0x80000
+IP_DISCOVERY_VERSION=0x00000002
+RCC_CONFIG_MEMSIZE=0x00001000 (4096 MiB) MP0_C2PMSG_33=0x80000000 DRIVER_SCRATCH_2=0x00000000
+saved MM_INDEX=0xffe03114 MM_INDEX_HI=0x00000001; reading VRAM+0xffff0000 via MM_DATA
+restored MM_INDEX=0xffe03114 MM_INDEX_HI=0x00000001 (readback 0xffe03114 0x00000001)
+binary header v1.1 size 1212 checksum 0x5778 calc 0x5778
+saved 1212 bytes to discovery.bin
+IP discovery table v3 size 884 dies 1 (checksum ok)
+
+IP           hw_id inst  version   sub var  base addresses
+-- die 0: 39 IPs
+ACP             14    0    6.3.0     0   0  0x480000 0x2403800
+ATHUB           35    0    3.0.1     0   0  0xc00 0x13300 0x2408c00
+CLKA             6    0   13.0.3     0   0  0x16c00 0x2401800
+CLKA             6    1   13.0.3     0   0  0x16e00 0x2401c00
+CLKA             6    2   13.0.3     0   0  0x17000 0x2402000
+CLKA             6    3   13.0.3     0   0  0x17200 0x2402400
+CLKA             6    4   13.0.3     0   0  0x1b000 0x242d800
+CLKA             6    5   13.0.3     0   0  0x1b200 0x242dc00
+CLKA             6    6   13.0.3     0   0  0x1b400 0x242e000
+DBGU_IO         45    0    2.0.2     0   0  0x1e0 0x240b400
+DBGU_IO         45    1    2.0.2     0   0  0x260 0x2413c00
+DBGU_IO         45    2    2.0.2     0   0  0x280 0x2416000
+DMU(DCN)       271    0    3.1.4     0   0  0x12 0xc0 0x34c0 0x9000 0x2403c00
+DF              46    0    4.0.0     0   0  0x7000 0xc00000 0x240b800 0x7c00000 0x12400000
+FCH             48    0    8.1.0     0   0  0x2c0 0xb40000 0x240c000 0x11000000
+FUSE             5    0   13.0.3     0   0  0x17400 0x2401400
+GC              11    0   11.0.1     0   0  0x1260 0xa000 0x2402c00
+HDP             41    0    5.2.1     0   0  0xf20 0x240a400
+IOHC            24    0    7.0.1     0   0  0x10000 0x2406000 0x4ec0000
+LSDMA           91    0    6.0.1     0   0  0x11400
+ISP             44    0    3.0.1     0   0  0x18000 0x240b000
+MMHUB           34    0    3.0.1     0   0  0x13200 0x1a000 0x2408800
+MP0(PSP)       255    0   13.0.4     0   0  0x4000 0x16000 0xdc0000 0xe00000 0xe40000 0x243fc00
+MP1(SMU)         1    0   13.0.4     0   0  0x4000 0x16000 0xdc0000 0xe00000 0xe40000 0x243fc00
+MP2              2    0   13.0.4     0   0  0x4000 0x16000 0xdc0000 0xe00000 0xe40000 0x243fc00
+NBIF(NBIO)     108    0    7.7.0     0   0  0x0 0x14 0xd20 0x10400 0x241b000 0x4040000
+OSSSYS(IH)      40    0    6.0.1     0   0  0x10a0 0x240a000
+PCIE            70    0    6.0.0     0   0  0x0 0x14 0xd20 0x10400 0x241b000 0x4040000
+PCIE            70    1    6.0.0     0   0  0x0 0x14 0xd20 0x10400 0x241b000 0x4040000
+SDMA0           42    0    6.0.1     0   0  0x1260 0xa000 0x2402c00
+SATA           168    0    0.0.0     0   0 
+?              282    0   13.0.1     0   0  0xbc0000
+SMUIO            4    0   13.0.7     0   0  0x16800 0x16a00 0x440000 0x2401000
+THM              3    0   13.0.3     0   0  0x16600 0x2400c00
+UMC            150    0   11.5.0     0   0  0x14000 0x54000 0x2425800 0x2425c00 0x2447c00 0x2448000 0x3680000 0x36c0000
+UMC            150    1   11.5.0     0   0  0x94000 0xd4000 0x2426000 0x2426400 0x2448400 0x2448800 0x3700000 0x3740000
+VCN/UVD         12    0    4.0.2     0   2  0x7800 0x7e00
+?              286    0    4.0.1     0   0  0x2403000
+XGBE           216    0    0.0.0     0   0 
+
+GC info table v1.2 size 132 (checksum ok)
+  num_se                             1
+  num_wgp0_per_sa                    3
+  num_wgp1_per_sa                    0
+  num_rb_per_se                      4
+  num_gl2c                           4
+  num_gprs                           1024
+  num_max_gs_thds                    32
+  gs_table_depth                     32
+  gsprim_buff_depth                  1792
+  parameter_cache_depth              256
+  double_offchip_lds_buffer          0
+  wave_size                          32
+  max_waves_per_simd                 16
+  max_scratch_slots_per_cu           32
+  lds_size                           64
+  num_sc_per_se                      1
+  num_sa_per_se                      2
+  num_packer_per_sc                  4
+  num_gl2a                           4
+  num_tcp_per_sa                     6
+  num_sdp_interface                  4
+  num_tcps                           12
+  num_tcp_per_wpg                    2
+  tcp_l1_size                        32
+  num_sqc_per_wgp                    1
+  l1_instruction_cache_size_per_sqc  32
+  l1_data_cache_size_per_sqc         16
+  gl1c_per_sa                        4
+  gl1c_size_per_instance             64
+  gl2c_per_gpu                       2048
+exit status 0

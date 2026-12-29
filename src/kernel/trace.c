@@ -10,6 +10,7 @@
 #include "host.h"
 #include "gate_modeset.h"
 #include "gate_cursor.h"
+#include "gfx_ring.h"
 #include "rdcn_cursor.h"
 
 #include <stdio.h>
@@ -25,6 +26,15 @@
 #define DMCUB_LAST	(0x0db00 / 4)	/* DMCUB_CNTL2 */
 #define MMHUBBUB_SOFT_RESET	(0x0e008 / 4)
 #define MP0_C2PMSG(n)	((0x58200 + ((n) - 64) * 4) / 4)
+/* GATE_SMU_GFX (docs/3D-BRINGUP-SEQUENCE.md 8): the 13.0.4 driver mailbox C2PMSG_66/82/90
+ * (smu_v13_0_4_ppt.c:1134-1136), never 67/83/91; BIF_BX0_PCIE_INDEX2 (nbio_7_7_0_offset.h, dword
+ * 0xe, seg0 0) with the MP1 firmware flags' SMN address (smu_v13_0.h:33,38) */
+#define C2PMSG_66	(0x58a08 / 4)
+#define C2PMSG_82	(0x58a48 / 4)
+#define C2PMSG_90	(0x58a68 / 4)
+#define PCIE_INDEX2	(0x38 / 4)
+#define SMN_MP1_FW_FLAGS	0x3b10028u
+#define PPSMC_ENABLE_GFX_IMU	0x16	/* smu_v13_0_4_ppsmc.h */
 
 /*
  * SMU messages dc_create may send (dcn314_clk_mgr_construct ->
@@ -535,6 +545,22 @@ allowed(struct host* h, uint32 dword, uint32 v)
 				|| dword == MMHUBBUB_SOFT_RESET || dword == MP0_C2PMSG(64)
 				|| dword == MP0_C2PMSG(67) || dword == MP0_C2PMSG(69)
 				|| dword == MP0_C2PMSG(70) || dword == MP0_C2PMSG(71);
+		case GATE_PSP_FW:	/* 3D S2: the ring is up; a submission writes the wptr only */
+			return dword == MP0_C2PMSG(67);
+		case GATE_SMU_GFX:	/* 3D S3, exact values: no other message (AllowGfxOff ...) */
+			return (dword == PCIE_INDEX2 && v == SMN_MP1_FW_FLAGS)
+				|| (dword == C2PMSG_66 && v == PPSMC_ENABLE_GFX_IMU)
+				|| (dword == C2PMSG_82 && v == 1) || (dword == C2PMSG_90 && v == 0);
+		case GATE_GC_HUB:
+		case GATE_GC:
+		case GATE_GC_RING:
+		case GATE_SDMA:	/* 3D S5-S8: the stage's exact register list, any value */
+		case GATE_IH:	/* 3.2: IH ring 0, and NBIO ih_control through the SMN index pair */
+			return gfx_gate_allows(h->gate - GATE_GC_HUB + GFX_GATE_HUB, dword * 4)
+				|| (h->gate == GATE_IH
+					&& gfx_ih_nbio_allows(dword * 4, v, h->mmio[PCIE_INDEX2]));
+		case GATE_VRAM_IDX:	/* amdgpu_device_mm_access: mmMM_INDEX 0, mmMM_INDEX_HI 6 (MM_DATA only read) */
+			return dword == 0 || dword == 6;
 		case GATE_SMU:
 			if (dword == C2PMSG_67)
 				return smu_allowed(v);
@@ -684,6 +710,74 @@ host_revert_wr32(uint32 dword, uint32 v)
 		return;
 	record(&gHost, dword, v, gHost.mmio[dword], true, false, "revert");
 	gHost.mmio[dword] = v;
+}
+
+/*
+ * Run-time writes (D11; 3.2 IH halves, step 3 ring kicks): from a thread or the interrupt handler,
+ * whatever gate the display code holds, never through gHost.gate. Not recorded in the trace ring
+ * and not counted in writes_done: those entries would land inside the seq ranges the commit,
+ * modeset and cursor reports classify, and gfx.c's w() reads writes_done to detect a refusal. The
+ * callers count them. One spinlock, interrupts off, for every class: a read-modify-write here is
+ * atomic against the IH top half on another CPU.
+ */
+static spinlock sRunLock = B_SPINLOCK_INITIALIZER;
+
+bool
+host_run_wr32(int cls, uint32 dword, uint32 mask, uint32 v)
+{
+	bool ok = cls == RUN_IH ? gfx_ih_runtime_allows(dword * 4) : cls == RUN_GFX ? gfx_run_allows(dword * 4)
+		: cls == RUN_VM ? gfx_vm_runtime_allows(dword * 4) && mask == 1
+		: cls == RUN_RESET ? gfx_reset_runtime_allows(dword * 4, v) && mask == ~0u
+		: cls == RUN_SDMA_RESET && gfx_sdma_reset_runtime_allows(dword * 4, v) && mask == ~0u;
+	if (gHost.mmio == NULL || !ok)
+		return false;
+	cpu_status cs = disable_interrupts();
+	acquire_spinlock(&sRunLock);
+	gHost.mmio[dword] = mask == ~0u ? v : (gHost.mmio[dword] & ~mask) | (v & mask);
+	release_spinlock(&sRunLock);
+	restore_interrupts(cs);
+	return true;
+}
+
+bool
+host_run_banked_rd32(uint32 vmid, const uint32* dwords, int n, uint32* out)
+{
+	uint32 sel = GRBM_GFX_CNTL / 4;
+	if (gHost.mmio == NULL || vmid > 15 || !gfx_bank_runtime_allows(GRBM_GFX_CNTL, vmid << 4))
+		return false;
+	cpu_status cs = disable_interrupts();
+	acquire_spinlock(&sRunLock);
+	gHost.mmio[sel] = vmid << 4;
+	for (int i = 0; i < n; i++)
+		out[i] = gHost.mmio[dwords[i]];
+	gHost.mmio[sel] = 0;	/* soc21_grbm_select(0, 0, 0, 0), as the bring-up left it */
+	release_spinlock(&sRunLock);
+	restore_interrupts(cs);
+	return true;
+}
+
+bool
+host_run_hqd(uint32 sel, struct host_bank_op* op, int n)
+{
+	uint32 bank = GRBM_GFX_CNTL / 4;
+	if (gHost.mmio == NULL || !gfx_hqd_runtime_allows(sel, 0, 0, false))
+		return false;
+	for (int i = 0; i < n; i++)
+		if (!gfx_hqd_runtime_allows(sel, op[i].dword * 4, op[i].v, op[i].wr))
+			return false;
+	cpu_status cs = disable_interrupts();
+	acquire_spinlock(&sRunLock);
+	gHost.mmio[bank] = sel;
+	for (int i = 0; i < n; i++) {
+		if (op[i].wr)
+			gHost.mmio[op[i].dword] = op[i].v;
+		else
+			op[i].v = gHost.mmio[op[i].dword];
+	}
+	gHost.mmio[bank] = 0;
+	release_spinlock(&sRunLock);
+	restore_interrupts(cs);
+	return true;
 }
 
 void

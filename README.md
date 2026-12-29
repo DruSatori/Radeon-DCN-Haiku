@@ -16,6 +16,12 @@ listdev | grep -i -A2 1002
 
 If you see `1900` or `15bf` next to the word `device`, the driver is for you. It has been tested on only one computer so far, so reports are welcome.
 
+Three close relatives, `15c8`, `1901` and `164f`, are not in the download yet. In the next release the driver will check whether the chip matches the 780M, and leave the screen to Haiku if it doesn't. Nobody has tried them yet.
+
+### Have a different AMD card?
+
+It won't work with this driver yet, but you can help. A small tool reads your card and writes a report of what the driver would need to support it. Follow the [steps for testers](tools/ipdisc/BUILD.txt), then [open an issue](https://github.com/DruSatori/Radeon-DCN-Haiku/issues) and attach `report.txt`. The report has no personal details, and the tool installs nothing.
+
 ## Get started
 
 1. Make sure you are running 64-bit Haiku R1/beta6 or later.

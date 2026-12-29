@@ -51,6 +51,46 @@ g3i_disc_size(const uint8* b, uint32 len)
 	return n >= 12 + 6 * 8 && n <= G3I_DISC_MAX ? n : 0;
 }
 
+/* the header, checksum, IP table and single-die checks of g3i_disc_parse (below): the offset of the first
+ * of *ips entries in the binary of *size bytes; 0: refused, with *why */
+static uint32
+disc_ip_list(const uint8* b, uint32 len, uint32* size, uint32* ips, const char** why)
+{
+	uint32 n = g3i_disc_size(b, len);
+	if (n == 0 || n > len) {
+		*why = "not an IP discovery binary";
+		return 0;
+	}
+	if (le16(b + 4) != 1 || bytesum(b + 10, n - 10) != le16(b + 8)) {
+		*why = "binary header not v1, or its checksum does not match";
+		return 0;
+	}
+	uint32 ip = le16(b + 12), ipSize = ip + 18 <= n ? le16(b + ip + 6) : 0;
+	if (ip + 18 > n || le32(b + ip) != 0x53445049 || le16(b + ip + 4) == 0 || le16(b + ip + 4) > 3
+		|| ipSize < 18 || ip + ipSize > n || bytesum(b + ip, ipSize) != le16(b + 14)) {
+		*why = "IP discovery table: signature, version (1-3), size or checksum";
+		return 0;
+	}
+	uint32 die = le16(b + ip + 16);	/* die_info[0].die_offset, from the binary's start */
+	if (le16(b + ip + 12) != 1 || die + 4 > n) {
+		*why = "IP discovery table: not exactly one die";
+		return 0;
+	}
+	*size = n;
+	*ips = le16(b + die + 2);
+	return die + 4;
+}
+
+/* the size of the IP entry at p; 0, with *why: it does not fit in the binary */
+static uint32
+disc_entry(const uint8* b, uint32 n, uint32 p, const char** why)
+{
+	if (p + 8 <= n && p + 8 + 4 * b[p + 3] <= n)
+		return 8 + 4 * b[p + 3];
+	*why = "IP discovery table: an entry outside the binary";
+	return 0;
+}
+
 /*
  * amdgpu_discovery_init (amdgpu_discovery.c:748-800): binary_header v1 (signature, version, checksum of
  * bytes [10, binary_size), table_list[6] of { offset, checksum, size, pad } at 12: IP_DISCOVERY, GC,
@@ -63,38 +103,18 @@ g3i_disc_size(const uint8* b, uint32 len)
 bool
 g3i_disc_parse(const uint8* b, uint32 len, struct g3i_hw* hw, const char** why)
 {
-	uint32 n = g3i_disc_size(b, len);
+	uint32 n, ips, p = disc_ip_list(b, len, &n, &ips, why);
 	hw->disc = false;
-	if (n == 0 || n > len) {
-		*why = "not an IP discovery binary";
+	if (p == 0)
 		return false;
-	}
-	if (le16(b + 4) != 1 || bytesum(b + 10, n - 10) != le16(b + 8)) {
-		*why = "binary header not v1, or its checksum does not match";
-		return false;
-	}
 	const uint8* t = b + 12;
-	uint32 ip = le16(t), gc = le16(t + 8), mall = le16(t + 32);
-	uint32 ipSize = ip + 18 <= n ? le16(b + ip + 6) : 0;
-	if (ip + 18 > n || le32(b + ip) != 0x53445049 || le16(b + ip + 4) == 0 || le16(b + ip + 4) > 3
-		|| ipSize < 18 || ip + ipSize > n || bytesum(b + ip, ipSize) != le16(t + 2)) {
-		*why = "IP discovery table: signature, version (1-3), size or checksum";
-		return false;
-	}
-	uint32 die = le16(b + ip + 16);	/* die_info[0].die_offset, from the binary's start */
-	if (le16(b + ip + 12) != 1 || die + 4 > n) {
-		*why = "IP discovery table: not exactly one die";
-		return false;
-	}
+	uint32 gc = le16(t + 8), mall = le16(t + 32);
 	hw->gc_ip = hw->sdma_ip = hw->gc_base0 = hw->smuio_base1 = 0;
-	uint32 p = die + 4;
-	for (uint32 i = 0, ips = le16(b + die + 2); i < ips; i++) {
-		uint32 nb = p + 8 <= n ? b[p + 3] : 0;
-		if (p + 8 > n || p + 8 + 4 * nb > n) {
-			*why = "IP discovery table: an entry outside the binary";
+	for (uint32 i = 0; i < ips; i++) {
+		uint32 size = disc_entry(b, n, p, why);
+		if (size == 0)
 			return false;
-		}
-		uint32 id = le16(b + p), v = IP(b[p + 4], b[p + 5], b[p + 6]);
+		uint32 nb = b[p + 3], id = le16(b + p), v = IP(b[p + 4], b[p + 5], b[p + 6]);
 		if (b[p + 2] == 0 && id == 11 && nb >= 1) {
 			hw->gc_ip = v;
 			hw->gc_base0 = le32(b + p + 8);
@@ -102,7 +122,7 @@ g3i_disc_parse(const uint8* b, uint32 len, struct g3i_hw* hw, const char** why)
 			hw->sdma_ip = v;
 		else if (b[p + 2] == 0 && id == 4 && nb >= 2)
 			hw->smuio_base1 = le32(b + p + 12);
-		p += 8 + 4 * nb;
+		p += size;
 	}
 	if (hw->gc_ip != IP(11, 0, 1) || hw->sdma_ip == 0 || hw->gc_base0 == 0 || hw->smuio_base1 == 0) {
 		*why = "IP list: no GC 11.0.1, SDMA0 or SMUIO instance 0";
@@ -136,6 +156,84 @@ g3i_disc_parse(const uint8* b, uint32 len, struct g3i_hw* hw, const char** why)
 	}
 	hw->disc = true;
 	return true;
+}
+
+int
+g3i_gpu(uint32 device)
+{
+	switch (device) {
+		case 0x1900:	/* Hawk Point (the 780M of haiku780) */
+		case 0x15bf:	/* Phoenix */
+			return G3I_GPU_780M;
+		case 0x15c8:	/* Phoenix2 */
+		case 0x1901:	/* Hawk Point 2 */
+		case 0x164f:	/* Phoenix */
+			return G3I_GPU_RELATIVE;
+	}
+	return G3I_GPU_NONE;
+}
+
+/* the blocks whose registers this driver addresses, from tests/fixtures/ipdisc-haiku780.txt: every offset
+ * and firmware name in it is for these versions at these segment bases (dwords) */
+static const struct {
+	const char* name;
+	uint16 id;
+	uint8 inst, bases;
+	uint32 version, base[6];
+} k780M[] = {
+	{ "DMU (display)", 271, 0, 5, IP(3, 1, 4), { 0x12, 0xc0, 0x34c0, 0x9000, 0x2403c00 } },
+	{ "MMHUB", 34, 0, 3, IP(3, 0, 1), { 0x13200, 0x1a000, 0x2408800 } },
+	{ "MP0 (PSP)", 255, 0, 6, IP(13, 0, 4), { 0x4000, 0x16000, 0xdc0000, 0xe00000, 0xe40000, 0x243fc00 } },
+	{ "MP1 (SMU)", 1, 0, 6, IP(13, 0, 4), { 0x4000, 0x16000, 0xdc0000, 0xe00000, 0xe40000, 0x243fc00 } },
+	{ "NBIF", 108, 0, 6, IP(7, 7, 0), { 0, 0x14, 0xd20, 0x10400, 0x241b000, 0x4040000 } },
+	/* dcn314_clk_mgr.c: CLK1 is instance 0; its CLK6 offset 0x464b from there lands in instance 5 */
+	{ "CLKA 0", 6, 0, 2, IP(13, 0, 3), { 0x16c00, 0x2401800 } },
+	{ "CLKA 5", 6, 5, 2, IP(13, 0, 3), { 0x1b200, 0x242dc00 } },
+	{ "GC", 11, 0, 3, IP(11, 0, 1), { 0x1260, 0xa000, 0x2402c00 } },
+	{ "SDMA0", 42, 0, 3, IP(6, 0, 1), { 0x1260, 0xa000, 0x2402c00 } },
+	{ "OSSSYS (IH)", 40, 0, 2, IP(6, 0, 1), { 0x10a0, 0x240a000 } },
+	{ "SMUIO", 4, 0, 4, IP(13, 0, 7), { 0x16800, 0x16a00, 0x440000, 0x2401000 } },
+};
+
+bool
+g3i_disc_same_chip(const uint8* b, uint32 len, void (*log)(const char* fmt, ...))
+{
+	const char* why = "";
+	uint32 n, ips, first = disc_ip_list(b, len, &n, &ips, &why);
+	bool same = true;
+	if (first == 0) {
+		log("IP discovery: %s\n", why);
+		return false;
+	}
+	for (uint32 k = 0; k < sizeof(k780M) / sizeof(k780M[0]); k++) {
+		uint32 want = k780M[k].version, p = first, size;
+		bool found = false;
+		for (uint32 i = 0; i < ips; i++, p += size) {
+			size = disc_entry(b, n, p, &why);
+			if (size == 0) {
+				log("IP discovery: %s\n", why);
+				return false;
+			}
+			const uint8* e = b + p;
+			if (le16(e) != k780M[k].id || e[2] != k780M[k].inst)
+				continue;
+			found = true;
+			bool version = IP(e[4], e[5], e[6]) == want, bases = e[3] == k780M[k].bases;
+			for (uint32 j = 0; bases && j < e[3]; j++)
+				bases = le32(e + 8 + 4 * j) == k780M[k].base[j];
+			if (!version)
+				log("IP discovery: %s: found %u.%u.%u, needs %u.%u.%u\n", k780M[k].name, e[4], e[5], e[6],
+					want >> 16, want >> 8 & 0xff, want & 0xff);
+			else if (!bases)
+				log("IP discovery: %s: same version, different addresses\n", k780M[k].name);
+			same = same && version && bases;
+		}
+		if (!found) {
+			log("IP discovery: %s: missing\n", k780M[k].name);
+			same = false;
+		}
+	}
+	return same;
 }
 
 /* amdgpu_atomfirmware_get_clock_info (amdgpu_atomfirmware.c:825-922): master data table (ROM header

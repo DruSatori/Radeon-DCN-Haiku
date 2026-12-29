@@ -56,7 +56,7 @@ enum {
 	GATE_GC_RING,	/* S7 CP gfx ring 0, CP_ME_CNTL, SCRATCH_REG0 */
 	GATE_SDMA,	/* S8 SDMA0 queue 0 and F32 */
 	GATE_IH,	/* 3.2 IH ring 0 (gfx_ring.c), NBIO ih_control via PCIE_INDEX2/DATA2 */
-	GATE_VRAM_IDX,	/* 3.4 step 11 (gfx.c S6): MM_INDEX / MM_INDEX_HI only, the IP discovery read */
+	GATE_VRAM_IDX,	/* gfx.c, the IP discovery read (S6; at load on a 780M relative): MM_INDEX / MM_INDEX_HI only */
 };
 /* P2c.0b: 0 = no cursor call reaches the backend and GATE_CURSOR refuses every write; P2c.2
  * (the first real cursor, a U stage) sets 1; the setting hw_cursor still gates every call */
@@ -125,6 +125,8 @@ void trace_hpd_force(uint32 inst, int how);
 uint32 trace_ddc_report(uint32 from, uint32 to, const char* s);
 
 uint32 trace_seq(void);
+/* a load refused after gated writes: the trace ring freed */
+void trace_free(void);
 /* reports the writes since seq: totals, refused per register (with caller), SMU messages */
 void trace_report(uint32 since, bool list);
 /* the trace device: fixed-width lines of every kept write (user buffer) */
@@ -185,6 +187,9 @@ bool psp_checks(struct p1a_gate* g);
 /* with gHost.gfx also 3D S2-S4 in the same PSP session (GFX parts, AUTOLOAD_RLC, then the
  * DMCUB; EnableGfxImu; the bootload poll); a 3D failure only clears gHost.gfx */
 status_t psp_load_dmcub(void);
+/* gfx.c, at load on a 780M relative: the chip's IP discovery table is the 780M's (g3i_disc_same_chip);
+ * false: the reasons reported */
+bool gfx_same_chip(void);
 /* gfx.c: 3D S5-S8 after S4 passed; false with *why: psp.c stops the 3D path */
 bool gfx_rings(const char** why);
 /* gfx.c 3.2: the IH ring and its interrupt stay up after S8 passed; stop disables the ring and

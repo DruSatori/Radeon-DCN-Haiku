@@ -894,6 +894,13 @@ trace_seq(void)
 	return sSeq;
 }
 
+void
+trace_free(void)
+{
+	free(sTrace);
+	sTrace = NULL;
+}
+
 /*
  * The writes since `since`: totals; with list, every entry (the P1c.1a
  * parity list vs P1b); always the refused writes grouped by register.

@@ -3602,6 +3602,132 @@ info_rd(uint32 dword)
 	return dword == 0x263e ? 0x242 : dword == 0x16a2d ? 0x14 : dword == 0x16a2e ? 0x89abcdef : 0xdead0000 | dword;
 }
 
+static char sChipLog[2048];
+static void
+chip_log(const char* fmt, ...)
+{
+	size_t n = strlen(sChipLog);
+	va_list ap;
+	va_start(ap, fmt);
+	vsnprintf(sChipLog + n, sizeof(sChipLog) - n, fmt, ap);
+	va_end(ap);
+}
+
+/* g3i_disc_same_chip on a copy of exactly len bytes, so ASan sees any read past it; fix: the IP table's
+ * and the binary's checksums made right first (their 1212 byte layout), so the comparison decides */
+static bool
+same_chip(const uint8* bin, uint32 len, bool fix)
+{
+	uint8* b = malloc(len + !len);
+	memcpy(b, bin, len);
+	if (fix) {
+		uint32 sum = 0;
+		for (uint32 i = 0x3c; i < 0x3c + 884; i++)
+			sum += b[i];
+		b[14] = sum;
+		b[15] = sum >> 8;
+		sum = 0;
+		for (uint32 i = 10; i < len; i++)
+			sum += b[i];
+		b[8] = sum;
+		b[9] = sum >> 8;
+	}
+	sChipLog[0] = '\0';
+	bool same = g3i_disc_same_chip(b, len, chip_log);
+	free(b);
+	return same;
+}
+
+/* a refusal whose log is exactly this line */
+static bool
+refused(const uint8* bin, const char* line)
+{
+	char want[160];
+	snprintf(want, sizeof(want), "IP discovery: %s\n", line);
+	if (!same_chip(bin, 1212, true) && strcmp(sChipLog, want) == 0)
+		return true;
+	printf("     want %s     got  %s", want, sChipLog);
+	return false;
+}
+
+/* the 780M relatives' load check (host.c init_driver) on haiku780's binary (1212 bytes) and mutations */
+static void
+same_chip_cases(const uint8* bin)
+{
+	static const struct { uint16 id; uint8 inst; const char* name; const char* version; } kBlock[] = {
+		{ 271, 0, "DMU (display)", "3.1.4" }, { 34, 0, "MMHUB", "3.0.1" }, { 255, 0, "MP0 (PSP)", "13.0.4" },
+		{ 1, 0, "MP1 (SMU)", "13.0.4" }, { 108, 0, "NBIF", "7.7.0" }, { 6, 0, "CLKA 0", "13.0.3" },
+		{ 6, 5, "CLKA 5", "13.0.3" }, { 11, 0, "GC", "11.0.1" }, { 42, 0, "SDMA0", "6.0.1" },
+		{ 40, 0, "OSSSYS (IH)", "6.0.1" }, { 4, 0, "SMUIO", "13.0.7" },
+	};
+	const uint32 ipEnd = 0x3c + 884;
+	uint8 m[1212];
+	char line[128];
+	uint32 bad = 0;
+	check(same_chip(bin, 1212, false) && sChipLog[0] == '\0' && same_chip(bin, 1212, true),
+		"780M relatives: haiku780's own discovery binary matches, nothing logged");
+	for (size_t k = 0; k < sizeof(kBlock) / sizeof(kBlock[0]); k++) {
+		uint32 p = (bin[0x3c + 16] | bin[0x3c + 17] << 8) + 4;
+		while (p < ipEnd && ((bin[p] | bin[p + 1] << 8) != kBlock[k].id || bin[p + 2] != kBlock[k].inst))
+			p += 8 + 4 * bin[p + 3];
+		if (p >= ipEnd) {
+			printf("     %s: not in the fixture\n", kBlock[k].name);
+			bad++;
+			continue;
+		}
+		const char* name = kBlock[k].name;
+		uint32 nb = bin[p + 3], end = p + 8 + 4 * nb;
+		for (uint32 i = 4; i < 7; i++) {	/* major, minor, revision */
+			memcpy(m, bin, sizeof(m));
+			m[p + i] += 7;
+			snprintf(line, sizeof(line), "%s: found %u.%u.%u, needs %s", name, m[p + 4], m[p + 5], m[p + 6],
+				kBlock[k].version);
+			bad += !refused(m, line);
+		}
+		snprintf(line, sizeof(line), "%s: same version, different addresses", name);
+		for (uint32 i = p + 8; i < end; i++) {	/* each byte of each base */
+			memcpy(m, bin, sizeof(m));
+			m[i] ^= 1;
+			bad += !refused(m, line);
+		}
+		memcpy(m, bin, sizeof(m));	/* one base fewer */
+		m[p + 3]--;
+		memmove(m + end - 4, m + end, ipEnd - end);
+		bad += !refused(m, line);
+		memcpy(m, bin, sizeof(m));
+		m[p + 1] = 0x7f;	/* an unknown hw_id */
+		snprintf(line, sizeof(line), "%s: missing", name);
+		bad += !refused(m, line);
+		if (kBlock[k].id == 255 || kBlock[k].id == 11) {	/* Linux's other Phoenix: PSP 13.0.11, GC 11.0.4 */
+			memcpy(m, bin, sizeof(m));
+			m[p + 6] = kBlock[k].id == 255 ? 11 : 4;
+			bad += !refused(m, kBlock[k].id == 255 ? "MP0 (PSP): found 13.0.11, needs 13.0.4"
+				: "GC: found 11.0.4, needs 11.0.1");
+		}
+	}
+	check(bad == 0, "780M relatives: each of 11 blocks with another version, another base, a base fewer, or"
+		" missing is refused and named; PSP 13.0.11 and GC 11.0.4 too");
+	bad = 0;
+	for (uint32 len = 0; len < 1212; len++)
+		bad += same_chip(bin, len, false) || sChipLog[0] == '\0';
+	for (uint32 i = 0; i < 1212; i++) {
+		memcpy(m, bin, sizeof(m));
+		m[i] ^= 0xff;
+		if (i != 6 && i != 7)	/* the minor version: neither checked nor in the checksum */
+			bad += same_chip(m, 1212, false) || sChipLog[0] == '\0';
+		same_chip(m, 1212, true);	/* past the checksums: only for ASan */
+	}
+	memcpy(m, bin, sizeof(m));
+	m[(bin[0x3c + 16] | bin[0x3c + 17] << 8) + 3] = 0xff;	/* more entries than the binary holds */
+	bad += !refused(m, "IP discovery table: an entry outside the binary");
+	check(bad == 0, "780M relatives: every truncation, every corrupted byte and an entry past the end refused");
+	bad = 0;
+	for (uint32 id = 0; id < 0x10000; id++)
+		bad += g3i_gpu(id) != (id == 0x1900 || id == 0x15bf ? G3I_GPU_780M
+			: id == 0x15c8 || id == 0x1901 || id == 0x164f ? G3I_GPU_RELATIVE : G3I_GPU_NONE);
+	check(bad == 0, "780M relatives: ids 1900 and 15bf as before, 15c8 1901 164f with the check, no other");
+}
+
 static void
 gpu3d_info_cases(const char* dir)
 {
@@ -3631,6 +3757,7 @@ gpu3d_info_cases(const char* dir)
 		printf("     %s: %u bytes\n", path, n);
 		return;
 	}
+	same_chip_cases(bin);
 	static const struct { uint32 off; uint8 x; const char* what; } kMut[] = {
 		{ 0, 1, "signature" }, { 4, 1, "header version 2" }, { 8, 1, "binary checksum" },
 		{ 0x200, 1, "a byte of the IP table (its checksum)" }, { 0x3f0, 1, "a byte of the GC table" },

@@ -65,6 +65,14 @@ uint32 g3i_disc_size(const uint8* bin, uint32 len);
  * 11.0.1, at most G3I_MAX_SE SEs of 2 SAs, no MALL_INFO table) and fills hw's discovery fields and
  * hw->disc; false with *why */
 bool g3i_disc_parse(const uint8* bin, uint32 len, struct g3i_hw* hw, const char** why);
+/* a PCI device id of vendor 1002: the 780M's own, or a relative that loads only when g3i_disc_same_chip
+ * says so */
+enum { G3I_GPU_NONE, G3I_GPU_780M, G3I_GPU_RELATIVE };
+int g3i_gpu(uint32 device);
+/* the binary (untrusted) passes g3i_disc_parse's header, checksum and IP list checks and lists every block
+ * the driver addresses with the 780M's version and segment bases; false: each difference logged, a line
+ * each */
+bool g3i_disc_same_chip(const uint8* bin, uint32 len, void (*log)(const char* fmt, ...));
 /* hw->sclk, mclk, refclk, vram_type, vram_width from the VBIOS image (0 for a table that is absent or out
  * of bounds) */
 void g3i_vbios(const uint8* rom, uint32 len, struct g3i_hw* hw);

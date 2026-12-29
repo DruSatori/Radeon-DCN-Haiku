@@ -5,7 +5,9 @@
  * find the GPU, map BAR5 and the carve-out alias, read the NBIO revision
  * strap, copy the VBIOS out of the ACPI VFCT table, read the DMUB firmware
  * and PSP TOC, run the P1a scanout gate and the read-only connector probe,
- * and report. It writes no register and no VRAM and starts no thread.
+ * and report. It writes no register and no VRAM and starts no thread; only on
+ * a 780M relative (g3i_gpu) it first writes MM_INDEX/MM_INDEX_HI, put back
+ * after, to read the IP discovery table, and does not load on another chip's.
  * Publishes /dev/misc/radeon_dcn; read() returns the report; write() takes
  * one command (each writes to the GPU except selftest; at most one of
  * dmub/create per boot, no retry, reboot to start over):
@@ -430,16 +432,30 @@ free_all(void)
 	sPci = NULL;
 }
 
+/* a 780M before a relative */
 static bool
 find_gpu(pci_info* info)
 {
-	for (int32 i = 0; sPci->get_nth_pci_info(i, info) == B_OK; i++) {
-		if (info->vendor_id == 0x1002
-			&& (info->device_id == 0x1900 || info->device_id == 0x15bf)
-			&& info->class_base == PCI_display)
-			return true;
+	for (int kind = G3I_GPU_780M; kind <= G3I_GPU_RELATIVE; kind++) {
+		for (int32 i = 0; sPci->get_nth_pci_info(i, info) == B_OK; i++) {
+			if (info->vendor_id == 0x1002 && g3i_gpu(info->device_id) == kind
+				&& info->class_base == PCI_display)
+				return true;
+		}
 	}
 	return false;
+}
+
+/* a relative that is not known to be the 780M's hardware: unload, Haiku's framebuffer driver keeps the
+ * screen */
+static status_t
+refuse_relative(void)
+{
+	report("1002:%04x is not confirmed to be the same hardware as the Radeon 780M; not loaded, please send"
+		" these lines\n", gHost.pci.device_id);
+	trace_free();
+	free_all();
+	return B_ERROR;
 }
 
 /*
@@ -771,9 +787,11 @@ init_driver(void)
 		return B_ERROR;
 	}
 	gHost.gate = GATE_CLOSED;
-	report("P1c.1 GPU %04x:%04x rev %02x at %u:%u:%u (load is read-only; write gate"
+	bool relative = g3i_gpu(gHost.pci.device_id) == G3I_GPU_RELATIVE;
+	report("P1c.1 GPU %04x:%04x rev %02x at %u:%u:%u (load is read-only%s; write gate"
 		" closed)\n", gHost.pci.vendor_id, gHost.pci.device_id, gHost.pci.revision,
-		gHost.pci.bus, gHost.pci.device, gHost.pci.function);
+		gHost.pci.bus, gHost.pci.device, gHost.pci.function,
+		relative ? " after the IP discovery check, which writes MM_INDEX and puts it back" : "");
 	for (size_t i = 0; i < sizeof(kBackends) / sizeof(kBackends[0]); i++)
 		report("backend %zu: %s (abi %u)\n", i, kBackends[i]->name, kBackends[i]->abi);
 
@@ -787,17 +805,23 @@ init_driver(void)
 		(unsigned long long)sBar0Size, bar5, bar5Size);
 	if (bar5 == 0 || bar5Size < P1A_MMIO_NEEDED) {
 		report("BAR5 unusable\n");
-		return B_OK;
+		return relative ? refuse_relative() : B_OK;
 	}
 	void* virt;
 	sMmioArea = map_physical_memory(DRIVER_NAME " mmio", bar5, bar5Size,
 		B_ANY_KERNEL_ADDRESS, B_KERNEL_READ_AREA | B_KERNEL_WRITE_AREA, &virt);
 	if (sMmioArea < 0) {
 		report("map BAR5: %s\n", strerror(sMmioArea));
-		return B_OK;
+		return relative ? refuse_relative() : B_OK;
 	}
 	gHost.mmio = virt;
 	gHost.mmio_size = bar5Size;
+	if (relative) {
+		if (!gfx_same_chip())
+			return refuse_relative();
+		report("1002:%04x matches the Radeon 780M's hardware; untested on this chip, please report how it"
+			" works\n", gHost.pci.device_id);
+	}
 	/* 3D S0-S8 (docs/3D-BRINGUP-SEQUENCE.md 3): off by default; off, nothing of it runs */
 	void* set = load_driver_settings(DRIVER_NAME);
 	gHost.gfx = get_driver_boolean_parameter(set, "gfx_bringup", false, true);

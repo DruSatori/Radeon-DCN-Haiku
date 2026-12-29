@@ -410,11 +410,55 @@ mm_read(uint64 pos, uint32* out, uint32 n, uint32* hi)
 	return true;
 }
 
+/* the IP discovery binary at VRAM pos into bin (G3I_DISC_MAX bytes), *n its size (0: none); the caller
+ * holds GATE_VRAM_IDX */
+static bool
+disc_read(uint64 pos, uint32* bin, uint32* n, const char** why)
+{
+	uint32 hi = ~0u;
+	*n = 0;
+	*why = "the MM_INDEX writes were refused";
+	if (bin == NULL || !mm_read(pos, bin, 3, &hi))
+		return false;
+	*n = g3i_disc_size((const uint8*)bin, 12);
+	if (*n == 0) {
+		*why = "no IP discovery binary signature";
+		return false;
+	}
+	return mm_read(pos + 12, bin + 3, (*n - 12 + 3) / 4, &hi);
+}
+
+/* at load (host.c init_driver), before any register whose address depends on the chip: MM_INDEX,
+ * MM_INDEX_HI, MM_DATA and RCC_CONFIG_MEMSIZE are where Linux reads them before it knows the chip */
+bool
+gfx_same_chip(void)
+{
+	uint32 mib = rd(RCC_CONFIG_MEMSIZE), n = 0;
+	uint32* bin = malloc(G3I_DISC_MAX);
+	const char* why = "no memory";
+	bool ok = false;
+	if (mib == 0 || mib == 0xffffffff)
+		why = "RCC_CONFIG_MEMSIZE is not a VRAM size";
+	else if (bin != NULL) {
+		uint32 index = host_rd32(&gHost, MM_INDEX_DW), indexHi = host_rd32(&gHost, MM_INDEX_HI_DW);
+		gHost.gate = GATE_VRAM_IDX;
+		ok = disc_read(((uint64)mib << 20) - G3I_DISC_OFFSET, bin, &n, &why);
+		host_wr32(&gHost, MM_INDEX_DW, index, "gfx disc");
+		host_wr32(&gHost, MM_INDEX_HI_DW, indexHi, "gfx disc");
+		gHost.gate = GATE_CLOSED;
+	}
+	if (!ok)
+		report("IP discovery: not read: %s (RCC_CONFIG_MEMSIZE 0x%08x)\n", why, mib);
+	ok = ok && g3i_disc_same_chip((const uint8*)bin, n, report);
+	free(bin);
+	return ok;
+}
+
 static void
 gfx_config(const char* s)
 {
 	struct g3i_hw* h = &gHost.g3;
-	const char* why = "the MM_INDEX writes were refused";
+	const char* why;
 	h->device_id = gHost.pci.device_id;
 	h->pci_rev = gHost.pci.revision;
 	h->rev_id = gHost.hw_rev_id;
@@ -422,13 +466,9 @@ gfx_config(const char* s)
 	g3i_vbios(gHost.vbios, gHost.vbios != NULL ? gHost.vbios_size : 0, h);
 	uint64 pos = ((uint64)rd(RCC_CONFIG_MEMSIZE) << 20) - G3I_DISC_OFFSET;
 	uint32* bin = malloc(G3I_DISC_MAX);
-	uint32 hi = ~0u, n = 0;
+	uint32 n;
 	gHost.gate = GATE_VRAM_IDX;
-	bool ok = bin != NULL && mm_read(pos, bin, 3, &hi);
-	if (ok && (n = g3i_disc_size((const uint8*)bin, 12)) == 0)
-		why = "no IP discovery binary signature";
-	ok = ok && n != 0 && mm_read(pos + 12, bin + 3, (n - 12 + 3) / 4, &hi)
-		&& g3i_disc_parse((const uint8*)bin, n, h, &why);
+	bool ok = disc_read(pos, bin, &n, &why) && g3i_disc_parse((const uint8*)bin, n, h, &why);
 	gHost.gate = GATE_GC;
 	free(bin);
 	report("%s: IP discovery at VRAM 0x%llx, %u bytes: %s; GC %u.%u.%u (seg0 0x%x), SDMA0 %u.%u.%u, SMUIO"

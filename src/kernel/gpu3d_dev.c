@@ -577,6 +577,13 @@ wake(struct g3_node* n)
 	release_sem_etc((sem_id)(addr_t)n->arg, 1, B_DO_NOT_RESCHEDULE);
 }
 
+/* an absolute ns time of a request in us, rounded up (ns + 999 would overflow near INT64_MAX) */
+static bigtime_t
+abs_us(int64 ns)
+{
+	return ns == INT64_MAX ? B_INFINITE_TIMEOUT : ns <= 0 ? 0 : ns / 1000 + (ns % 1000 != 0);
+}
+
 /* waits until any (or, GPU3D_WAIT_ALL, every) node is ready; abs_ns as gpu3d_fence_wait (spec 3.1
  * "Time"); the caller holds a reference on each fence, not sLock */
 static status_t
@@ -590,7 +597,7 @@ fence_wait(struct g3_fence** f, const uint64* pt, uint32 n, uint32 flags, int64 
 			delete_sem(sem);
 		return B_NO_MEMORY;
 	}
-	bigtime_t abs = abs_ns == INT64_MAX ? B_INFINITE_TIMEOUT : abs_ns <= 0 ? 0 : (abs_ns + 999) / 1000;
+	bigtime_t abs = abs_us(abs_ns);
 	status_t st = B_OK, ended = B_OK;
 	uint32 added = 0;
 	lock();
@@ -659,6 +666,19 @@ struct pts {
 	struct g3_fence* f[MAX_POINTS];
 };
 
+/* the reply with f's new handle h could not be copied out: h goes, unless another thread of the client guessed it and
+ * destroyed the fence meanwhile (h may be another one's by now) */
+static void
+fence_undo(struct client* c, int32 h, struct g3_fence* f)
+{
+	lock();
+	if (h_get(c->fences, c->nfences, h) == f) {
+		h_del(c->fences, &c->fences_s, h);
+		g3_fence_put(f);
+	}
+	unlock();
+}
+
 static status_t
 fence_create(struct client* c, void* arg, size_t len)
 {
@@ -677,12 +697,8 @@ fence_create(struct client* c, void* arg, size_t len)
 	if (a.handle == 0)
 		return B_NO_MEMORY;
 	status_t st = COUT(a);
-	if (st != B_OK) {	/* the caller never learned the handle */
-		lock();
-		h_del(c->fences, &c->fences_s, a.handle);
-		g3_fence_put(f);
-		unlock();
-	}
+	if (st != B_OK)
+		fence_undo(c, a.handle, f);
 	return st;
 }
 
@@ -852,12 +868,8 @@ fence_import(struct client* c, void* arg, size_t len)
 	if (a.handle == 0)
 		return B_NO_MEMORY;
 	status_t st = COUT(a);
-	if (st != B_OK) {
-		lock();
-		h_del(c->fences, &c->fences_s, a.handle);
-		g3_fence_put(f);
-		unlock();
-	}
+	if (st != B_OK)
+		fence_undo(c, a.handle, f);
 	return st;
 }
 
@@ -2413,18 +2425,17 @@ context_create(struct client* c, void* arg, size_t len)
 	int32 h = 1;	/* a free slot: never created, or destroyed and its jobs finished */
 	while (h < MAX_CONTEXTS && (c->cx[h].live || c->cx[h].njobs != 0))
 		h++;
-	if (h < MAX_CONTEXTS)
-		c->cx[h] = (struct g3ctx){ .live = true, .prio = a.priority };
+	if (h < MAX_CONTEXTS)	/* taken (njobs), but no other thread can use it before the caller has the handle */
+		c->cx[h] = (struct g3ctx){ .njobs = 1, .prio = a.priority };
 	unlock();
 	if (h == MAX_CONTEXTS)
 		return B_NO_MEMORY;
 	a.handle = h;
 	status_t st = COUT(a);
-	if (st != B_OK) {	/* the caller never learned the handle */
-		lock();
-		c->cx[h].live = false;
-		unlock();
-	}
+	lock();
+	c->cx[h].live = st == B_OK;
+	c->cx[h].njobs = 0;
+	unlock();
 	return st;
 }
 
@@ -2521,8 +2532,7 @@ bo_wait_idle(struct client* c, void* arg, size_t len)
 	release_sem(c->bo_lock);
 	if (b == NULL)
 		return B_BAD_VALUE;
-	int64 ns = a.abs_timeout_ns;
-	bigtime_t abs = ns == INT64_MAX ? B_INFINITE_TIMEOUT : ns <= 0 ? 0 : (ns + 999) / 1000;
+	bigtime_t abs = abs_us(a.abs_timeout_ns);
 	status_t st = B_OK;
 	lock();
 	while (st == B_OK && bo_busy(b, c)) {
@@ -3043,6 +3053,8 @@ g3_open(const char* name, uint32 flags, void** cookie)
 		return B_NO_MEMORY;
 	}
 	c->vm.max = MAX_MAPS;
+	/* not in CLIENT_INIT: one that failed to copy out runs again, and another thread may have used it meanwhile */
+	c->cx[0] = (struct g3ctx){ .live = true, .prio = GPU3D_PRIORITY_NORMAL };
 	c->team = team_get_current_team_id();
 	lock();
 	c->next = sClientList;
@@ -3189,9 +3201,6 @@ client_init(struct client* c, void* arg, size_t len)
 	if (atomic_test_and_set(&c->init, 1, 0) != 0)
 		return B_NOT_ALLOWED;
 	c->id = (uint32)atomic_add(&sNextId, 1) + 1;	/* shortcut: wraps after 2^32 inits per boot */
-	lock();
-	c->cx[0] = (struct g3ctx){ .live = true, .prio = GPU3D_PRIORITY_NORMAL };
-	unlock();
 	c->features = ci.features_requested & FEATURES;
 	ci.features_granted = c->features;
 	ci.kernel_api_version = GPU3D_API_VERSION;

@@ -18,7 +18,8 @@
 #   8 every undefined symbol of radeon_dcn.accelerant is a libroot.so export;
 #     the host selftest (tests/host_selftest.c, native cc or $HOSTCC) passes, its GFX firmware
 #     parser cases on the fetched blobs ($FW, default firmware/, fetched by
-#     tools/fetch_firmware.sh when missing); a SKIPPED case fails the check
+#     tools/fetch_firmware.sh when missing); a SKIPPED case fails the check;
+#     tests/host_gpu3d_dev.c (ioctls of gpu3d_dev.c on a stand-in kernel) passes
 set -u
 B=$1
 S=$2
@@ -97,6 +98,13 @@ r=$?
 grep -E '^(FAIL|SKIPPED|     want)|error' "$T/hst"
 grep -q '^SKIPPED' "$T/hst" && r=1
 [ $r -eq 0 ] && ok "$(tail -n 1 "$T/hst")" || bad "host selftest: $(tail -n 1 "$T/hst")"
+${HOSTCC:-cc} -std=gnu11 -O2 -fwrapv -Iinclude -Isrc/kernel -Itests/haiku tests/host_gpu3d_dev.c \
+	src/kernel/gpu3d_fence.c src/kernel/gpu3d_heap.c src/kernel/gpu3d_vm.c src/kernel/gpu3d_submit.c \
+	src/kernel/gpu3d_ring.c src/kernel/gpu3d_info.c src/kernel/gfx_ring.c src/kernel/gfx_fw.c \
+	-o "$T/host_gpu3d_dev" > "$T/hgd" 2>&1 && "$T/host_gpu3d_dev" >> "$T/hgd" 2>&1
+r=$?
+grep -E '^FAIL|error' "$T/hgd"
+[ $r -eq 0 ] && ok "$(tail -n 1 "$T/hgd")" || bad "host gpu3d dev: $(tail -n 1 "$T/hgd")"
 
 echo "== DC alone (before dm-lite)"
 roots=$(grep -v '^#' tools/dc_roots.txt | grep -v '^worker_start$' | sed 's/^/-Wl,-u,/' | tr '\n' ' ')

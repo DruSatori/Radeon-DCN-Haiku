@@ -18,7 +18,8 @@
 #   8 every undefined symbol of radeon_dcn.accelerant is a libroot.so export;
 #     the host selftest (tests/host_selftest.c, native cc or $HOSTCC) passes, its GFX firmware
 #     parser cases on the fetched blobs ($FW, default firmware/, fetched by
-#     tools/fetch_firmware.sh when missing); a SKIPPED case fails the check
+#     tools/fetch_firmware.sh when missing); a SKIPPED case fails the check;
+#     tests/host_mesa_sync.c (the Mesa backend's transfers over the kernel's fence code) passes
 set -u
 B=$1
 S=$2
@@ -97,6 +98,13 @@ r=$?
 grep -E '^(FAIL|SKIPPED|     want)|error' "$T/hst"
 grep -q '^SKIPPED' "$T/hst" && r=1
 [ $r -eq 0 ] && ok "$(tail -n 1 "$T/hst")" || bad "host selftest: $(tail -n 1 "$T/hst")"
+${HOSTCC:-cc} -std=gnu11 -O2 -Wall -Wextra -Wno-unused-parameter -Wno-missing-field-initializers \
+	-Wno-sign-compare -Werror -Itests/mesa -Itests/haiku -Iinclude -Isrc/kernel -Imesa/files/src/amd/common/haiku \
+	tests/host_mesa_sync.c mesa/files/src/amd/common/haiku/ac_haiku_sync.c src/kernel/gpu3d_fence.c -pthread \
+	-o "$T/host_mesa_sync" > "$T/hms" 2>&1 && "$T/host_mesa_sync" >> "$T/hms" 2>&1
+r=$?
+grep -E '^FAIL|error' "$T/hms"
+[ $r -eq 0 ] && ok "$(tail -n 1 "$T/hms")" || bad "host mesa sync: $(tail -n 1 "$T/hms")"
 
 echo "== DC alone (before dm-lite)"
 roots=$(grep -v '^#' tools/dc_roots.txt | grep -v '^worker_start$' | sed 's/^/-Wl,-u,/' | tr '\n' ' ')

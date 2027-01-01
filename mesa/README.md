@@ -60,7 +60,8 @@ CPU per frame and area count (stage B5: a 10-minute run with no growth in either
 `radv_compute_test` (step 13 C6, needs the driver setting `gpu3d_user_compute true`) creates a device with the
 graphics and the compute-only family (1) and checks on the CPU: dispatches by gid, a prefix sum and reduction, copy +
 transform, push constants with four bindings, 64 dispatches with barriers, indirect dispatch (host- and GPU-written),
-a timeline semaphore between the two queues both ways, and fill/copy/update on the compute queue; then the SUBMIT cost
+a timeline semaphore between the two queues both ways, fill/copy/update on the compute queue, and a headless
+present that waits for two semaphores; then the SUBMIT cost
 on each queue and the throughput of both. Its shaders are GLSL in comments, compiled offline to SPIR-V with
 glslangValidator. `loop <s>` repeats the checks; `submit <k>` times one command buffer of k dispatches (the kernel's
 compute IB check refuses a job over 64 Ki dwords, about 2,840 dispatch + barrier pairs).

@@ -36,7 +36,7 @@ Hold Shift while the computer starts and choose "Use fail-safe video mode". To u
 
 ## What works
 
-In the current download (version 0.4.0-1):
+In the current download (version 0.4.1-1):
 
 * Your desktop at the resolutions your monitor offers, up to about 1920x1080 at 60 Hz. 1440p and 4K are not fully supported yet.
 * Changing resolution in Screen preferences.
@@ -56,6 +56,7 @@ To turn one on, add its line to the text file `/boot/home/config/settings/kernel
 * November 23: first preview for testers.
 * November 28: version 0.3.0-3, the first to install on a standard Haiku R1/beta6.
 * December: early 3D graphics, then on December 29 version 0.4.0, with monitor sleep, plugging and two monitors.
+* January 2027: version 0.4.1, which fixes bugs in the early 3D support.
 
 ## What is left to do
 

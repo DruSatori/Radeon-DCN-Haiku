@@ -100,6 +100,8 @@ cc -Iinclude -Isrc/kernel -Itests/haiku tests/host_selftest.c src/kernel/modeset
 ./a.out tests/fixtures firmware/amdgpu     # the fetched blobs (tools/fetch_firmware.sh firmware); without them the GFX firmware cases are SKIPPED
 ```
 
+`tests/host_gpu3d_dev.c` runs ioctls of `gpu3d_dev.c` itself on a stand-in kernel: replies that cannot be copied out while another thread uses the handle, and wait times near the limit. `check_build.sh` runs it too; the command is at the top of the file.
+
 `tests/host_mesa_sync.c` runs the fence transfers of the Mesa backend's sync provider (`ac_haiku_sync.c`) over the kernel's fence code; `tests/mesa` holds stand-ins for the Mesa headers it needs. `check_build.sh` runs it too; by hand:
 
 ```

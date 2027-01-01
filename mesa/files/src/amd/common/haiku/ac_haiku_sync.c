@@ -306,6 +306,14 @@ sync_transfer(struct util_sync_provider *p, uint32_t dst_handle, uint64_t dst_po
    int r = resolve(dev, dst_handle, dst_point, true, &dst);
    if (!r)
       r = resolve(dev, src_handle, src_point, true, &src);
+   if (!r && src_point == 0 && dev->sync[src_handle - 1].type == SYNC_TIMELINE) {
+      /* DRM reads a timeline at point 0 as all that is queued on it, and Mesa merges several waits that
+       * way (vk_drm_syncobj_transfer_payloads); to the kernel point 0 is signalled already */
+      struct gpu3d_fence_query q = { (uintptr_t)&src, (uintptr_t)&src_point, 1, GPU3D_QUERY_LAST_QUEUED };
+      r = gpu3d_ioctl(dev->fd, GPU3D_FENCE_QUERY, &q, sizeof(q));
+      if (!r && src_point == 0)
+         r = -EINVAL;	/* nothing queued: no payload to take, as in DRM */
+   }
    pthread_mutex_unlock(&dev->lock);
    if (r)
       return gpu3d_set_errno(r);

@@ -15,11 +15,13 @@
  *   (f) vkCmdDispatchIndirect, from a host-written and from a GPU-written command
  *   (g) one timeline semaphore across the queues: producer on compute, consumer on graphics and the reverse
  *   (h) vkCmdFillBuffer / CopyBuffer / UpdateBuffer on the compute queue (RADV meta compute shaders, CP DMA)
+ *   (i) a present that waits for two semaphores, on a headless swapchain: it must not finish before the slower one
+ *       (skipped without VK_EXT_headless_surface or VK_KHR_present_wait)
  *
  * then the SUBMIT cost of the same command buffer on each queue and the async-compute throughput.
  *
- *   radv_compute_test               (a)-(h) once, then the timings; exit 0 when every check passed
- *   radv_compute_test loop <s>      (a)-(h) repeated for s seconds, a line every 10 s
+ *   radv_compute_test               (a)-(i) once, then the timings; exit 0 when every check passed
+ *   radv_compute_test loop <s>      (a)-(i) repeated for s seconds, a line every 10 s
  *   radv_compute_test submit <k>    only the SUBMIT cost, of a command buffer of k dispatches
  *
  * The shaders are GLSL compiled offline (glslangValidator 15 -V --target-env vulkan1.2 -x); the source is in the
@@ -713,6 +715,8 @@ struct buf {
 };
 
 static int verbose = 1, failures;
+static VkInstance inst;
+static bool headless;    /* (i) can run: the surface and present-wait extensions are on */
 static VkPhysicalDevice pd;
 static VkDevice dev;
 static uint32_t fam[2];  /* [0] graphics (family 0), [1] the compute-only family */
@@ -1124,6 +1128,112 @@ test_transfer(int f)
    rmbuf(&b);
 }
 
+/* (i) a present waits for a slow job on the compute queue and for a quick one on graphics. The WSI merges the two
+ * semaphores into the one its blit (on SDMA) waits for; vkWaitForPresentKHR returns when the blit is done, so the
+ * slow job must be done by then */
+static void
+test_present(void)
+{
+   if (!headless) {
+      if (verbose)
+         printf("  (i) present with two wait semaphores: SKIPPED (no headless surface or present wait)\n");
+      return;
+   }
+   PFN_vkCreateHeadlessSurfaceEXT create_surface =
+      (PFN_vkCreateHeadlessSurfaceEXT)vkGetInstanceProcAddr(inst, "vkCreateHeadlessSurfaceEXT");
+   PFN_vkWaitForPresentKHR wait_for_present =
+      (PFN_vkWaitForPresentKHR)vkGetDeviceProcAddr(dev, "vkWaitForPresentKHR");
+   const VkHeadlessSurfaceCreateInfoEXT hci = {VK_STRUCTURE_TYPE_HEADLESS_SURFACE_CREATE_INFO_EXT};
+   VkSurfaceKHR surface;
+   CHECK(create_surface(inst, &hci, NULL, &surface));
+   VkBool32 supported = VK_FALSE;
+   CHECK(vkGetPhysicalDeviceSurfaceSupportKHR(pd, fam[0], surface, &supported));
+   VkSurfaceCapabilitiesKHR caps;
+   CHECK(vkGetPhysicalDeviceSurfaceCapabilitiesKHR(pd, surface, &caps));
+   VkSurfaceFormatKHR format;
+   uint32_t n = 1;
+   VkResult r = vkGetPhysicalDeviceSurfaceFormatsKHR(pd, surface, &n, &format);
+   if (!supported || (r != VK_SUCCESS && r != VK_INCOMPLETE) || n == 0) {
+      result("(i) headless surface usable on the graphics queue", 1, 1, 0, 0, 1);
+      vkDestroySurfaceKHR(inst, surface, NULL);
+      return;
+   }
+   const VkSwapchainCreateInfoKHR sci = {.sType = VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR,
+                                         .surface = surface,
+                                         .minImageCount = caps.minImageCount,
+                                         .imageFormat = format.format,
+                                         .imageColorSpace = format.colorSpace,
+                                         .imageExtent = {64, 64},
+                                         .imageArrayLayers = 1,
+                                         .imageUsage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
+                                         .imageSharingMode = VK_SHARING_MODE_EXCLUSIVE,
+                                         .preTransform = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR,
+                                         .compositeAlpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR,
+                                         .presentMode = VK_PRESENT_MODE_FIFO_KHR,
+                                         .clipped = VK_TRUE};
+   VkSwapchainKHR chain;
+   CHECK(vkCreateSwapchainKHR(dev, &sci, NULL, &chain));
+   VkImage images[16];
+   uint32_t count = 16, index = 0;
+   CHECK(vkGetSwapchainImagesKHR(dev, chain, &count, images));
+
+   const VkFenceCreateInfo fci = {VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+   const VkSemaphoreCreateInfo semci = {VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
+   VkFence acquired, slow_done;
+   VkSemaphore sem[2];  /* [0] slow, [1] quick */
+   CHECK(vkCreateFence(dev, &fci, NULL, &acquired));
+   CHECK(vkCreateFence(dev, &fci, NULL, &slow_done));
+   CHECK(vkCreateSemaphore(dev, &semci, NULL, &sem[0]));
+   CHECK(vkCreateSemaphore(dev, &semci, NULL, &sem[1]));
+   CHECK(vkAcquireNextImageKHR(dev, chain, TIMEOUT, VK_NULL_HANDLE, acquired, &index));
+   CHECK(vkWaitForFences(dev, 1, &acquired, VK_TRUE, TIMEOUT));
+
+   /* slow: 256 passes over 8 MiB; the kernel resets a job that runs for 2 s */
+   const uint32_t words = 2u << 20;
+   struct buf a = mkbuf(words * 4);
+   VkDescriptorSet ds = set(&a, NULL, NULL);
+   VkCommandBuffer slow = begin(1), quick = begin(0);
+   for (int i = 0; i < 256; i++) {
+      disp(slow, P_AFFINE, ds, 1, 1, words, words / 64);
+      barrier(slow);
+   }
+   const VkImageMemoryBarrier ib = {VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, NULL, 0, 0, VK_IMAGE_LAYOUT_UNDEFINED,
+                                    VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED,
+                                    images[index], {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
+   vkCmdPipelineBarrier(quick, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0, 0, NULL, 0,
+                        NULL, 1, &ib);
+   CHECK(vkEndCommandBuffer(slow));
+   CHECK(vkEndCommandBuffer(quick));
+   VkSubmitInfo si = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &slow,
+                      .signalSemaphoreCount = 1, .pSignalSemaphores = &sem[0]};
+   CHECK(vkQueueSubmit(q[1], 1, &si, slow_done));
+   si.pCommandBuffers = &quick;
+   si.pSignalSemaphores = &sem[1];
+   CHECK(vkQueueSubmit(q[0], 1, &si, VK_NULL_HANDLE));
+
+   const uint64_t id = 1;
+   const VkPresentIdKHR pid = {VK_STRUCTURE_TYPE_PRESENT_ID_KHR, NULL, 1, &id};
+   const VkPresentInfoKHR pi = {VK_STRUCTURE_TYPE_PRESENT_INFO_KHR, &pid, 2, sem, 1, &chain, &index, NULL};
+   CHECK(vkQueuePresentKHR(q[0], &pi));
+   const VkResult before = vkGetFenceStatus(dev, slow_done);
+   CHECK(wait_for_present(dev, chain, id, TIMEOUT));
+   const VkResult after = vkGetFenceStatus(dev, slow_done);
+   /* a slow job already done here would make the next check pass whatever the driver does */
+   result("(i) the slow job still runs after vkQueuePresentKHR", before != VK_NOT_READY, 1, 0, (uint32_t)before,
+          (uint32_t)VK_NOT_READY);
+   result("(i) a present with two wait semaphores waits for both", after != VK_SUCCESS, 1, 0, (uint32_t)after,
+          (uint32_t)VK_SUCCESS);
+
+   CHECK(vkDeviceWaitIdle(dev));
+   vkDestroySwapchainKHR(dev, chain, NULL);
+   vkDestroySurfaceKHR(inst, surface, NULL);
+   vkDestroySemaphore(dev, sem[0], NULL);
+   vkDestroySemaphore(dev, sem[1], NULL);
+   vkDestroyFence(dev, acquired, NULL);
+   vkDestroyFence(dev, slow_done, NULL);
+   rmbuf(&a);
+}
+
 static void
 pools(bool make)
 {
@@ -1144,7 +1254,7 @@ pools(bool make)
    CHECK(vkCreateDescriptorPool(dev, &dpi, NULL, &dpool));
 }
 
-/* one round of (a)-(h) on the compute queue, (a) also on graphics and compared */
+/* one round of (a)-(i) on the compute queue, (a) also on graphics and compared */
 static void
 round_all(void)
 {
@@ -1160,6 +1270,7 @@ round_all(void)
    test_indirect(1);
    test_xqueue();
    test_transfer(1);
+   test_present();
    pools(false);
 }
 
@@ -1269,6 +1380,18 @@ has_ext(const char *name)
    return false;
 }
 
+static bool
+has_instance_ext(const char *name)
+{
+   static VkExtensionProperties e[128];
+   uint32_t n = 128;
+   vkEnumerateInstanceExtensionProperties(NULL, &n, e);
+   for (uint32_t i = 0; i < n; i++)
+      if (!strcmp(e[i].extensionName, name))
+         return true;
+   return false;
+}
+
 int
 main(int argc, char **argv)
 {
@@ -1276,8 +1399,10 @@ main(int argc, char **argv)
    const double secs = loop ? atof(argv[2]) : 0;
    const VkApplicationInfo app = {VK_STRUCTURE_TYPE_APPLICATION_INFO, NULL, "radv_compute_test", 1, NULL, 0,
                                   VK_API_VERSION_1_3};
-   const VkInstanceCreateInfo ici = {.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, .pApplicationInfo = &app};
-   VkInstance inst;
+   const char *const iext[2] = {"VK_KHR_surface", "VK_EXT_headless_surface"};
+   headless = has_instance_ext(iext[0]) && has_instance_ext(iext[1]);
+   const VkInstanceCreateInfo ici = {.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, .pApplicationInfo = &app,
+                                     .enabledExtensionCount = headless ? 2 : 0, .ppEnabledExtensionNames = iext};
    CHECK(vkCreateInstance(&ici, NULL, &inst));
    VkPhysicalDevice pds[8];
    uint32_t n = 8;
@@ -1318,8 +1443,17 @@ main(int argc, char **argv)
                                            {VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, NULL, 0, fam[1], 1, &prio}};
    VkPhysicalDeviceVulkan12Features f12 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES,
                                            .timelineSemaphore = VK_TRUE};
+   const char *const dext[3] = {"VK_KHR_swapchain", "VK_KHR_present_id", "VK_KHR_present_wait"};
+   headless = headless && has_ext(dext[0]) && has_ext(dext[1]) && has_ext(dext[2]);
+   VkPhysicalDevicePresentWaitFeaturesKHR fpw = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_WAIT_FEATURES_KHR, NULL,
+                                                 VK_TRUE};
+   VkPhysicalDevicePresentIdFeaturesKHR fpi = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_ID_FEATURES_KHR, &fpw,
+                                               VK_TRUE};
+   if (headless)
+      f12.pNext = &fpi;
    const VkDeviceCreateInfo dci = {.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, .pNext = &f12,
-                                   .queueCreateInfoCount = 2, .pQueueCreateInfos = qci};
+                                   .queueCreateInfoCount = 2, .pQueueCreateInfos = qci,
+                                   .enabledExtensionCount = headless ? 3 : 0, .ppEnabledExtensionNames = dext};
    CHECK(vkCreateDevice(pd, &dci, NULL, &dev));
    for (int f = 0; f < 2; f++)
       vkGetDeviceQueue(dev, fam[f], 0, &q[f]);
@@ -1354,7 +1488,7 @@ main(int argc, char **argv)
       verbose = 1;
       bench_submit(atoi(argv[2]));
    } else if (!loop) {
-      printf("-- (a)-(h) on the compute queue\n");
+      printf("-- (a)-(i) on the compute queue\n");
       verbose = 1;
       round_all();
       printf("-- SUBMIT cost (same command buffer on each queue)\n");

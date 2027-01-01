@@ -100,6 +100,14 @@ cc -Iinclude -Isrc/kernel -Itests/haiku tests/host_selftest.c src/kernel/modeset
 ./a.out tests/fixtures firmware/amdgpu     # the fetched blobs (tools/fetch_firmware.sh firmware); without them the GFX firmware cases are SKIPPED
 ```
 
+`tests/host_gpu3d_dev.c` runs ioctls of `gpu3d_dev.c` itself on a stand-in kernel: replies that cannot be copied out while another thread uses the handle, and wait times near the limit. `check_build.sh` runs it too; the command is at the top of the file.
+
+`tests/host_mesa_sync.c` runs the fence transfers of the Mesa backend's sync provider (`ac_haiku_sync.c`) over the kernel's fence code; `tests/mesa` holds stand-ins for the Mesa headers it needs. `check_build.sh` runs it too; by hand:
+
+```
+cc -Itests/mesa -Itests/haiku -Iinclude -Isrc/kernel -Imesa/files/src/amd/common/haiku tests/host_mesa_sync.c mesa/files/src/amd/common/haiku/ac_haiku_sync.c src/kernel/gpu3d_fence.c && ./a.out
+```
+
 The default fixture directory is `tests/fixtures`. It holds the EDID dumps and the dry-plan files the test replays. To test a new chip's gate tables you record dry plans on the box (section 8) and add them here.
 
 `tools/capture_check.py` (with its test `tools/test_capture_check.py`) decodes frames from an HDMI capture device to verify that a given mode really reaches the monitor with the expected size and refresh. It needs ffmpeg and was written for one specific capture device; treat it as an example.
